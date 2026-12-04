@@ -18,6 +18,14 @@
  *    驱动自带的存储是"单条覆盖"语义，且和 hosted 的 NVS 分区布局耦合；
  *    自己用 namespace "wifi" 存三样东西，想忘就忘、想改就改，还能同时
  *    记录"用户是不是把开关关了"。
+ *
+ *    但"自己不存"不等于"对端没存"：P4 和 C6 是两颗独立芯片、各挂一片 flash，
+ *    P4 这边 erase-flash 碰不到 C6。而 esp_wifi_init() 的 nvs_enable 会随之
+ *    下发（WIFI_INIT_CONFIG_DEFAULT 里就是 CONFIG_ESP_WIFI_NVS_ENABLED=y），
+ *    C6 于是在 init 时把它自己 NVS 里那条 STA 配置读回驱动，STA_START 一到就
+ *    自动关联 —— 表现是"P4 全擦了，开机照样连上旧 WiFi，界面还有 IP 和 RSSI"，
+ *    而 host 侧 s_have_cfg 一直是 false、从未下发过任何凭据。
+ *    所以本机没有凭据时必须显式清对端，见 clear_peer_cfg()。
  */
 #include <stdio.h>
 #include <string.h>
@@ -124,6 +132,12 @@ static bool s_init       = false;   /* net_wifi_init 调用过 */
 static bool s_task_up    = false;   /* wifi_task 已经创建过（只允许一次） */
 static bool s_enabled    = false;   /* 用户开关 */
 static bool s_driver_up  = false;   /* esp_wifi_start() 成功且未 stop */
+/* SoftAP 是否开着（本机 OTA 的升级热点，见 net_wifi_ap_start）。
+ * 它影响两处：wifi_task 起驱动时选 APSTA 还是纯 STA；set_enabled(false)
+ * 要不要拒绝 —— 升级热点不能被设置页的 WiFi 开关顺手关掉。 */
+static bool s_ap_on      = false;
+static esp_netif_t *s_ap_netif = NULL;
+static char s_ap_ip[16]  = "192.168.4.1";
 static volatile bool s_want = false;/* 期望维持连接（决定要不要重连） */
 static bool s_have_cfg   = false;   /* NVS 里有可用 SSID */
 
@@ -782,6 +796,76 @@ static void fill_cfg(wifi_config_t *wc, const char *ssid, const char *pass)
     wc->sta.threshold.authmode = WIFI_AUTH_OPEN;
 }
 
+/* 本机没有任何凭据时，把对端（C6）保存的那份 Wi-Fi 配置抹掉。
+ *
+ * 为什么非做不可：见文件头第 3 条的补充说明。一句话——P4 的 erase-flash
+ * 擦不到 C6 的 flash，C6 会在 STA_START 时用它 NVS 里的旧配置自动关联，
+ * 于是"新刷的固件连着从没配置过的网络"。
+ *
+ * 走 esp_wifi_restore()：host 侧 esp_wifi_remote_restore() 是一个 RPC，
+ * 落到 C6 的 req_wifi_restore() → esp_wifi_restore()，把对端的 config/mode
+ * 这几项 persistent settings 清回默认值。比"下发一个空 SSID"可靠——空 SSID
+ * 会被 esp_wifi_set_config 以 ESP_ERR_WIFI_SSID 拒掉（C6 侧是老 IDF），
+ * 那样等于什么都没做。
+ *
+ * **必须在 esp_wifi_set_mode()/set_config() 之前调用**：restore 会把 mode
+ * 一并重置，顺序反了就会把本机刚设好的模式冲掉。
+ */
+static esp_err_t clear_peer_cfg(void)
+{
+    esp_err_t err = esp_wifi_restore();
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "本机无凭据，已清空对端（C6）保存的 WiFi 配置");
+        return ESP_OK;
+    }
+
+    /* 兜底：C6 跑的是 2.3.2 的 slave 固件（本机 host 侧是 3.0.10），
+     * 老版本未必实现这条 RPC。退而求其次——下发一份合法但不可能连上的
+     * 占位配置，把驱动内存里那份顶掉。SSID 以 0x01 开头，正常路由器取不出
+     * 这种名字，扫描永远 NO_AP_FOUND。代价只是开机时 C6 空扫一次：
+     * 此时 s_want 为 false，host 收到 DISCONNECTED 只会回 IDLE，不会跟着重连。
+     *
+     * 这一步特意用 FLASH storage：让占位配置**写进 C6 的 NVS**，把里面那条
+     * 真凭据覆盖掉。否则它只活在内存里，下次上电 C6 init 时又把旧 SSID 读回来，
+     * 等于每次开机都得靠 host 再拦一次。写完由调用方（start_task）把 storage
+     * 切回 RAM。 */
+    ESP_LOGW(TAG, "清空对端 WiFi 配置失败：%s，改用占位配置覆盖", esp_err_to_name(err));
+
+    esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+    wifi_config_t wc;
+    fill_cfg(&wc, "\001__net_wifi_unset__", "");
+    err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "占位配置下发失败：%s（对端旧凭据仍可能自动生效）",
+                 esp_err_to_name(err));
+        return err;
+    }
+    return ESP_OK;
+}
+
+/* 运行中清对端配置 —— 用户点"忘记网络"时用。
+ *
+ * 只清本机 NVS 是不够的：对端那份还在，下次开机会被它带回旧网络，
+ * 用户看到的就是"忘了又自己连回去"。
+ *
+ * restore 会把 mode 一起重置，所以清完必须补回 set_mode，
+ * 否则紧接着的 esp_wifi_set_config 会以 ESP_ERR_WIFI_MODE 失败。
+ * 升级热点开着时整段跳过：restore 会清掉 AP 的配置，正在上传的固件直接断。
+ */
+static void peer_cfg_forget_live(void)
+{
+    if (!s_driver_up || s_ap_on) {
+        return;
+    }
+    if (clear_peer_cfg() != ESP_OK) {
+        return;
+    }
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    /* 兜底分支会把 storage 切成 FLASH（为了让占位配置落盘），这里恢复成
+     * RAM —— 凭据仍然只由本文件的 namespace "wifi" 管，不交给驱动。 */
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+}
+
 /* 把 s_ssid/s_pass 下发给驱动并发起连接。
  *
  * **只调 esp_wifi_connect() 是不够的。** 这是这块板子上最要命的一条经验：
@@ -1012,9 +1096,17 @@ static void wifi_task(void *arg)
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL);
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_ip_event, NULL);
 
+    /* 本机没有凭据 → 先把对端那份清掉，否则 C6 会在 STA_START 时拿它自动关联
+     * （见文件头第 3 条 / clear_peer_cfg）。restore 会重置 mode，所以排在
+     * set_storage / set_mode 之前。 */
+    if (!s_have_cfg) {
+        clear_peer_cfg();
+    }
+
     /* 凭据自己管（见文件头第 3 条） */
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
-    esp_wifi_set_mode(WIFI_MODE_STA);
+    /* 升级热点开着时要保留 AP 接口，否则把 AP 一起切没了 */
+    esp_wifi_set_mode(s_ap_on ? WIFI_MODE_APSTA : WIFI_MODE_STA);
 
     if (s_have_cfg) {
         wifi_config_t wc;
@@ -1290,6 +1382,36 @@ static void wifi_task(void *arg)
             if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
                 link_miss = 0;
                 s_rssi = ap.rssi;
+
+                /* 链路探活成功 = 现在确实连着某个 AP。顺手把驱动侧的 SSID
+                 * 对回软件侧：s_ssid 记的是"目标"，正常应与 ap.ssid 一致；
+                 * 不一致说明中间某条路径留了脏值（忘记网络后驱动没断干净、
+                 * 配置下发被 RPC 丢了…），界面就会显示一个空名字 —— 看着
+                 * 像"连了个没名字的网络"，甚至像状态读错了。
+                 * ap.ssid 不是 C 字符串（定长字节数组），按长度拷。 */
+                if (ap.ssid[0] != '\0') {
+                    size_t len = strnlen((const char *)ap.ssid, sizeof(ap.ssid));
+                    if (len > NET_WIFI_SSID_MAX - 1) {
+                        len = NET_WIFI_SSID_MAX - 1;
+                    }
+                    char cur[NET_WIFI_SSID_MAX];
+                    memcpy(cur, ap.ssid, len);
+                    cur[len] = '\0';
+
+                    if (strncmp(cur, s_ssid, NET_WIFI_SSID_MAX - 1) != 0) {
+                        ESP_LOGW(TAG, "链路 SSID \"%s\" 与目标 \"%s\" 不一致，按链路显示",
+                                 cur, s_ssid[0] != '\0' ? s_ssid : "（无）");
+                        memcpy(s_ssid, cur, len + 1);
+                        /* 连上的不是我们下发的那一组：这条链路可能是对端用
+                         * 它自己残留的配置建的（见 clear_peer_cfg）。此时
+                         * s_ssid 刚被改成链路真实值，但 s_pass 并不是它的密码，
+                         * 绝不能让 s_save_ok 把它当"验证过的凭据"写进已知网络，
+                         * 否则列表里会出现一条密码为空的假记录，下次开机还拿它
+                         * 当目标白试一轮。 */
+                        s_save_ok = false;
+                    }
+                }
+
                 notify();
             } else if (++link_miss >= 2) {
                 link_miss = 0;
@@ -1400,6 +1522,141 @@ static esp_err_t ensure_driver_up(void)
     return err;
 }
 
+/* ---------------- SoftAP：本机 OTA 的升级热点 ----------------
+ *
+ * 为什么由这个模块来开热点，而不是 ota_server.c 自己调 esp_wifi_*：
+ * P4 只有一份远程 esp_wifi（C6 上那份），STA 的模式、驱动起停、"WiFi 开关"
+ * 的状态全在这里。别处直接 set_mode() 会和 wifi_task 打架 —— 它下次起驱动
+ * 时会把模式设回 STA，热点就悄悄没了。
+ *
+ * 用 APSTA 而不是纯 AP：升级期间不断开用户已经连着的路由器，界面上的
+ * WiFi 状态 / RSSI / IP 都不会因为开热点被清零。
+ */
+esp_err_t net_wifi_ap_start(const char *ssid, const char *pass)
+{
+    if (!s_init) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (ssid == NULL || ssid[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_ap_on) {
+        return ESP_OK;
+    }
+
+    /* 1) 驱动必须在跑。WiFi 开关关着也照样拉起来：升级热点不需要 STA 连接，
+     *    但需要 esp_wifi 实例。先置 s_ap_on —— 万一此刻 wifi_task 正在起驱动，
+     *    它会按 APSTA 设模式。 */
+    s_ap_on = true;
+    if (!s_driver_up) {
+        esp_err_t err = s_task_up ? esp_wifi_start() : start_task();
+        if (err == ESP_ERR_WIFI_STATE) {
+            err = ESP_OK;               /* 上一次其实已生效（hosted 超时误报） */
+        }
+        if (err == ESP_OK) {
+            /* s_driver_up 在 STA_START 事件里置位，C6 慢的时候要等几秒 */
+            for (int i = 0; i < 120 && !s_driver_up; i++) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
+        if (err != ESP_OK || !s_driver_up) {
+            s_ap_on = false;
+            ESP_LOGE(TAG, "升级热点：WiFi 驱动起不来（%s）", esp_err_to_name(err));
+            return err != ESP_OK ? err : ESP_ERR_TIMEOUT;
+        }
+    }
+
+    /* 2) AP netif 只建一次。它自带 192.168.4.1 与 DHCP Server，
+     *    连上来的手机由它分配 192.168.4.x。 */
+    if (s_ap_netif == NULL) {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+        if (s_ap_netif == NULL) {
+            ESP_LOGE(TAG, "创建 AP netif 失败（内存不足？）");
+            s_ap_on = false;
+            return ESP_FAIL;
+        }
+    }
+
+    /* 3) 切 APSTA 再下发热点参数 */
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "切换 APSTA 失败：%s（C6 的 hosted 固件没编进 AP 支持？）",
+                 esp_err_to_name(err));
+        s_ap_on = false;
+        return err;
+    }
+
+    wifi_config_t wc = { 0 };
+    /* 精度写死：SSID 最多 32 字节、密码最多 63 个可见字符。
+     * 用 "%.31s" 而不是 "%s" 是为了堵 -Wformat-truncation —— 编译器不知道
+     * 调用方传进来的字符串有多长，会直接按"可能截断"报错（本项目 -Werror）。 */
+    snprintf((char *)wc.ap.ssid, sizeof(wc.ap.ssid), "%.31s", ssid);
+    wc.ap.ssid_len = (uint8_t)strlen((char *)wc.ap.ssid);
+    if (pass != NULL && strlen(pass) >= 8) {
+        snprintf((char *)wc.ap.password, sizeof(wc.ap.password), "%.63s", pass);
+        wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    } else {
+        wc.ap.authmode = WIFI_AUTH_OPEN;
+    }
+    wc.ap.channel          = 0;        /* 跟随 STA 频道，不因为开热点把 STA 挤掉线 */
+    wc.ap.max_connection   = 2;
+    wc.ap.pmf_cfg.required = false;    /* 老手机会因为强制 PMF 连不上 */
+
+    err = esp_wifi_set_config(WIFI_IF_AP, &wc);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "下发热点配置失败：%s", esp_err_to_name(err));
+        s_ap_on = false;
+        return err;
+    }
+
+    /* 4) 读回实际 IP（默认 192.168.4.1；万一有人改过以实际为准） */
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(s_ap_netif, &ip) == ESP_OK && ip.ip.addr != 0) {
+        snprintf(s_ap_ip, sizeof(s_ap_ip), IPSTR, IP2STR(&ip.ip));
+    }
+
+    ESP_LOGI(TAG, "升级热点已开启：SSID=\"%s\" 密码=\"%s\" 地址 http://%s",
+             ssid, (pass != NULL && pass[0] != '\0') ? pass : "(开放)", s_ap_ip);
+    return ESP_OK;
+}
+
+esp_err_t net_wifi_ap_stop(void)
+{
+    if (!s_ap_on) {
+        return ESP_OK;
+    }
+    s_ap_on = false;
+
+    if (s_enabled) {
+        /* 回纯 STA。set_mode 会重启接口，STA 会短暂断开再自动连回来。 */
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        ESP_LOGI(TAG, "升级热点已关闭，恢复 STA");
+    } else {
+        if (s_driver_up) {
+            esp_wifi_stop();
+            s_driver_up = false;
+        }
+        set_state(NET_WIFI_OFF);
+        ESP_LOGI(TAG, "升级热点已关闭，WiFi 驱动一并停掉（开关本来是关的）");
+    }
+    return ESP_OK;
+}
+
+bool net_wifi_ap_active(void)
+{
+    return s_ap_on;
+}
+
+const char *net_wifi_ap_ip(void)
+{
+    return s_ap_ip;
+}
+
+esp_netif_t *net_wifi_ap_netif(void)
+{
+    return s_ap_on ? s_ap_netif : NULL;
+}
+
 esp_err_t net_wifi_set_enabled(bool on)
 {
     if (!s_init) {
@@ -1407,6 +1664,12 @@ esp_err_t net_wifi_set_enabled(bool on)
     }
     if (on == s_enabled) {
         return ESP_OK;
+    }
+    /* 升级热点开着时不让关 WiFi：关掉会把驱动停掉，正在上传的固件直接断。
+     * 要关先退出升级页（那里会调 net_wifi_ap_stop）。 */
+    if (!on && s_ap_on) {
+        ESP_LOGW(TAG, "升级热点开着，拒绝关闭 WiFi");
+        return ESP_ERR_INVALID_STATE;
     }
 
     s_enabled = on;
@@ -1699,6 +1962,7 @@ esp_err_t net_wifi_forget_one(const char *ssid)
         s_have_cfg = false;
         s_ssid[0]  = '\0';
         s_pass[0]  = '\0';
+        peer_cfg_forget_live();     /* 对端那份也清，否则下次开机被它带回去 */
     }
 
     /* 尾部整体前移：表是有序的"新旧"队列，留空洞会让 saved_save 写回时错位 */
@@ -1725,6 +1989,7 @@ esp_err_t net_wifi_forget(void)
     s_have_cfg = false;
     s_ssid[0] = '\0';
     s_pass[0] = '\0';
+    peer_cfg_forget_live();         /* 对端那份也清，否则下次开机被它带回去 */
 
     /* 整表清空：用户点"忘记"是彻底不想留痕，只删当前一条会留下别的网络 */
     for (int i = 0; i < NET_WIFI_SAVED_MAX; i++) {

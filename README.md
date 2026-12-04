@@ -122,14 +122,127 @@ idf_build_set_property(MINIMAL_BUILD ON)
 | 分区 | 偏移 | 大小 | 用途 |
 |---|---|---|---|
 | （分区表） | 0x10000 | 4K | 占用 0x10000~0x11000 |
-| nvs | 0x11000 | 24K | 参数存储 |
-| phy_init | 0x17000 | 4K | PHY 校准数据 |
-| factory | 0x20000 | **3M** | 应用本体（当前用 364KB，余 88%） |
-| storage | 0x320000 | **11M** | 固件仓库（阶段 7 导入的待升级固件） |
+| nvs | 0x11000 | 24K | 参数存储（界面语言、WiFi 凭据） |
+| otadata | 0x17000 | 8K | 两个 OTA 槽的选择记录（IDF 固定 8K） |
+| phy_init | 0x19000 | 4K | 射频校准数据 |
+| ota_0 | 0x20000 | 3M | 应用 A（原来的 factory 位置，镜像 1.6 MB 左右） |
+| ota_1 | 0x320000 | 3M | 应用 B（本机 OTA 写到"当前没在跑"的那个） |
+| storage | 0x620000 | 8M | 固件仓库（导入的待升级固件 .fwp） |
 
-改分区表涉及链接脚本，`idf.py build` 会自动重新 configure + 重新生成 `sections.ld`，不需要 `fullclean`。
+`main` 组件依赖变化（新增 `esp_http_server` / `app_update`）后 `idf.py build` 会自动重新 configure，
+不需要 `fullclean`。
 
 > 早期那个 `partitions.csv`（0x8000 布局）已作废，不要再用；`sdkconfig` 指向的是 `partitions_p4.csv`。
+
+#### 换过这张表之后怎么烧
+
+分区表从「factory + storage」变成「ota_0 + ota_1」是**一次性**的破坏性变更，第一次务必全擦：
+
+```bat
+idf.py erase-flash
+idf.py flash monitor
+```
+
+之后日常重新烧录（`idf.py flash`）有两个坑：
+
+1. **otadata 不会被重置**。如果设备上一次本机 OTA 写的是 `ota_1`，你在 USB 上把新固件烧进
+   `ota_0`，bootloader 仍然从 `ota_1` 启动 —— 看起来像"烧了没生效"。要烧回 A 槽就顺带擦掉
+   otadata：`esptool.py erase_region 0x17000 0x2000`，或者干脆 `idf.py erase-flash`。
+2. `idf.py flash` 烧的是分区表里**第一个 app 分区**（现在是 `ota_0`），这一点和以前烧 factory 时
+   地址相同（0x20000），不用改参数。
+
+#### ⚠ `erase-flash` 擦不掉 C6：WiFi 凭据在另一片 flash 上
+
+P4 本身没有射频，WiFi 由板载 ESP32-C6 通过 SDIO（esp_hosted）提供，
+**两颗芯片各挂一片独立 flash**。`idf.py erase-flash` 只擦 P4 那片 16 MB
+（nvs 在 0x11000），C6 里那份 STA 配置原样留着。
+
+而 `esp_wifi_init()` 会把 `nvs_enable = 1` 一起下发给 C6
+（`WIFI_INIT_CONFIG_DEFAULT()` 里就是 `CONFIG_ESP_WIFI_NVS_ENABLED=y`），
+C6 于是在 init 时把自己 NVS 里那条配置读回驱动，`WIFI_EVENT_STA_START` 一到
+就自动关联 —— 现象就是「P4 全擦了、固件也是新编的，开机照样连上以前的 WiFi，
+界面还有 IP 和 RSSI」，而 host 侧 `s_have_cfg` 一直是 false、从未下发过凭据。
+
+`main/net_wifi.c` 的处理：
+
+| 场景 | 行为 |
+|---|---|
+| 开机时本机无凭据（`!s_have_cfg`） | `clear_peer_cfg()`：`esp_wifi_restore()` 经 RPC 落到 C6 的 `req_wifi_restore()` 清掉对端配置；失败则下发占位 SSID（`\001__net_wifi_unset__`）并**落盘**覆盖 |
+| 用户点「忘记网络」 | 清本机 NVS 之外，`peer_cfg_forget_live()` 同时清对端，否则下次开机又被带回去 |
+
+对应日志：
+
+```
+I wifi: 本机无凭据，已清空对端（C6）保存的 WiFi 配置
+W wifi: 清空对端 WiFi 配置失败：ESP_ERR_NOT_SUPPORTED，改用占位配置覆盖
+```
+
+C6 上跑的是 esp_hosted 2.3.2 的 slave 固件（host 侧组件 3.0.10，版本不匹配），
+老版本未必实现 restore 这条 RPC，所以两条路都留着。占位配置会写进 C6 的 NVS，
+把旧凭据覆盖掉，之后开机它连的是一个不存在的开放网络（NO_AP_FOUND），
+不会再去碰真 AP。
+
+
+## 本机 OTA（设置 → 关于 → 固件升级）
+
+工具可以给自己刷机，不需要连 USB：
+
+1. 屏幕进入 **设置 → 关于**（整张卡片可点），热点随之开启；
+2. 手机连 `WAC_OTA_TOOL_XXXX`，密码 `12345678`；
+3. **正常情况下手机会自己弹出升级页**（见下面的强制门户）；没弹就浏览器手动打开
+   `http://192.168.4.1`；
+4. 页面右上角可切中英文，选 `.bin`，点「Upload and install / 上传并升级」；
+   选中后虚线框会变成实线框，里面直接显示**文件名 + 大小**，再点一次可换文件；
+   **文件名必须是 `<工程名>_v<主>.<次>.<修订>.bin`**（如 `esp32p4_otatool_v1.0.2.bin`），
+   不合规会弹窗说明并清空选择，按钮保持禁用；
+   选中的固件**版本与当前相同或更旧**时会再弹一次确认框（可取消，也可「仍要升级」，
+   继续后框体变橙色并标注版本差）；
+   超过 3 MB 或不是 `.bin` 时标红并禁用按钮；
+5. 页面显示上传进度，设备校验镜像后自动重启（约 10 s）。
+   **上传一开始设备屏幕就会主动熄灭**，属正常现象（原因见下表「熄屏」一行）；
+   升级失败或取消会立刻恢复，成功则一直黑到新固件画出首帧。
+
+实现要点：
+
+| 环节 | 做法 |
+|---|---|
+| 热点 | `net_wifi_ap_start()` 切 APSTA，STA 连接保留；IP 固定 192.168.4.1，DHCP 由 AP netif 自带 |
+| 自动弹窗 | DHCP option 114 给出门户地址 + 53 端口迷你 DNS（所有 A 记录答 192.168.4.1）+ 除 `/`、`/upload` 外一律 302 回升级页，三件套凑齐手机才会弹"登录到网络" |
+| 前端拦截 | 选中文件后只切前 96 字节，按 `esp_app_desc`（镜像偏移 32，magic `0xABCD5432`）读版本号：文件名不符 `<工程名>_vX.Y.Z.bin` 直接拦下，版本 ≤ 当前则弹确认框。工程名由 `index_get()` 从 `esp_app_desc.project_name` 注入（`#pn`），不写死 |
+| 上传 | `POST /upload`，body 就是原始 .bin（不走 multipart），先攒满 32 KB 再 `esp_ota_write()` 一次 |
+| 熄屏 | 上传/校验期间 `bsp_display_brightness_set(0)`。屏是 1024×600 RGB565，单帧缓冲 1.2 MB 内部 RAM 装不下，只能放 PSRAM；而 P4 的 PSRAM 与 flash 共用 MSPI，每次 `esp_ota_write` 关 cache 时 DSI 取不到帧，屏幕必花一下。攒大块只能把「一直抽」降到「偶尔顿」，只要 framebuffer 在 PSRAM 就消不掉 —— 所以直接关背光盖住。失败/取消由 UI 恢复成用户亮度（`s_bright`），成功则保持黑到新固件首帧 |
+| 目标槽 | `esp_ota_get_next_update_partition()` —— 永远写"当前没在跑"的那个 |
+| 粗筛 | 收到前 32 KB 先看镜像头首字节是不是 `0xE9`，不是就直接 400，不擦 flash（分区表是 `0xAA 0x50`，`.fwp` 是 `WF`） |
+| 校验 | `esp_ota_end()` → `esp_image_verify()`：magic / 段数 / 芯片型号与最小晶圆版本 / 每段地址长度 / 整镜像 checksum / 尾部 SHA-256。**不比对 project name，也不验签名**（未开 Secure Boot） |
+| 兜底 | 结构合法但内容不对的镜像能通过校验，靠下面这条回滚挡住 |
+| 回滚 | `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`；新固件首次启动由 `app_main` 确认，起不来自动回滚 |
+| 退出 | 离开"关于"页即 `ota_server_stop()`；上传/校验期间禁止返回 |
+
+关于强制门户（captive portal）的三件事，缺一件手机就不会自动跳：
+
+- **DHCP option 114**（`esp_netif_dhcps_option(..., ESP_NETIF_CAPTIVEPORTAL_URI, ...)`）：
+  直接告诉客户端"这个网段有门户"。注意这个接口只存指针不拷贝，URI 得放在静态区。
+- **DNS 劫持**：手机探测前会先解析 `connectivitycheck.gstatic.com` / `captive.apple.com`
+  之类的域名，解析失败就直接判定"没网"，连 HTTP 都不会发。所以 53 端口上有个迷你
+  DNS，A 查询一律答热点地址，AAAA 等答空。
+- **HTTP 302**：`static const httpd_uri_t URI_CAPTIVE = { .uri = "/*", .method = HTTP_ANY }`
+  必须最后注册，并且要把 `cfg.uri_match_fn` 设成 `httpd_uri_match_wildcard` ——
+  默认的 `uri_match_simple` 只做 strcmp，不认通配模板。
+
+命令行等价操作（rssi/进度看不到，但方便批量）：
+
+```bash
+# 上传 build/ 下带版本号的那份（版本号取自 main/app_info.h 的 APP_VERSION）
+curl --data-binary @build/esp32p4_otatool_v1.0.2.bin http://192.168.4.1/upload
+```
+
+`idf.py build` 会同时产出两份内容相同的 app 镜像：`build/esp32p4_otatool.bin`
+（原文件名，`idf.py flash` / `flasher_args.json` 仍指向它）和
+`build/esp32p4_otatool_<版本>.bin`（专给网页上传用，多版本对照时不会认错）。
+
+热点起不来时界面会显示「热点启动失败：WiFi 不可用」——最常见的原因是 C6 上的 hosted
+slave 固件没编进 AP 模式（`esp_wifi_set_mode(WIFI_APSTA)` 返回 `ESP_ERR_NOT_SUPPORTED`），
+这种情况只能改用网线 + 现有以太网升级通道。
 
 ## 设备发现（阶段 4，UDP 4010）
 

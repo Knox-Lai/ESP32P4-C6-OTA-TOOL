@@ -2,6 +2,10 @@
 CONFIG_IDF_TARGET="esp32p4"
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# 本板 flash 是 BOYA（启动日志：Detected boya flash chip but using generic driver）。
+# 不开这项只能走通用时序，4 线页编程/擦除的指令与参数按通用值发 —— 平时读写能用，
+# 但本机 OTA 一次要整片擦写 3 MB，偶发的写失败会直接变成"升级后启动校验失败"。
+CONFIG_SPI_FLASH_SUPPORT_BOYA_CHIP=y
 
 # 分区表：默认 singleapp 只给 factory 1MB；且默认偏移 0x8000 装不下 P4 的 bootloader
 # （实测 0x6140 = 24896 B > 0x6000 上限）。必须偏移 0x10000，见 partitions_p4.csv
@@ -29,7 +33,13 @@ CONFIG_CACHE_L2_CACHE_256KB=y
 CONFIG_CACHE_L2_CACHE_LINE_128B=y
 
 # 任务栈：事件循环与主任务
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+#
+# main 任务必须是 8 KB，不能只留 4 KB：ui_app_start() 末尾的 lv_refr_now(NULL)
+# 会在 **main 上下文**里同步跑一次完整首帧渲染，栈深度和 LVGL 自己那个任务
+# （bsp_display.c 里 task_stack = 8192）是同一量级。给 4 KB 时实测 SP 落到
+# 0x4ff69ff0、栈底 0x4ff6a000 —— 只差 16 字节就 Guru Meditation
+# （Stack protection fault，崩在 lv_obj_style.c 的 get_prop_core）。
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 CONFIG_FREERTOS_HZ=1000
 
@@ -74,3 +84,9 @@ CONFIG_SLAVE_IDF_TARGET_ESP32C6=y
 # slot1 不能和 TF 卡（SDMMC slot0）抢同一个控制器。
 # 若某天换板子，只改 CONFIG_ESP_HOSTED_HOST_SDIO_PIN_* / _RESET_GPIO 即可。
 CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+
+# ---------------- 本机 OTA（设置 → 关于 → 固件升级） ----------------
+# 升级成功后新固件先以"待确认"状态启动：app_main 里确认系统正常
+# （显示、以太网、WiFi 都起来了）才调 esp_ota_mark_app_valid_cancel_rollback()。
+# 如果新固件启动就崩，或 3 次重启内没确认，bootloader 自动回滚到上一个槽。
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

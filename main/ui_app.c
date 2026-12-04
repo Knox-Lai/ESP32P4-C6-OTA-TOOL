@@ -30,6 +30,7 @@
 #include "esp_flash.h"      /* 本机 Flash 容量（信息页显示） */
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_mac.h"        /* 关于页显示 MAC（也是热点名后缀的来源） */
 #include "esp_netif.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -39,6 +40,7 @@
 #include "lvgl.h"
 
 #include "app_config.h"
+#include "app_info.h"       /* APP_NAME / APP_VERSION：界面和网页共用一份 */
 #include "bsp_display.h"
 #include "bsp_sdcard.h"
 #include "dev_table.h"
@@ -49,14 +51,13 @@
 #include "ota_client.h"
 #include "ota_image.h"
 #include "ota_proto.h"
+#include "ota_server.h"     /* 本机 OTA：设置 → 关于 → 固件升级 */
 #include "ui_app.h"
 
 static const char *TAG = "ui";
 
-/* 工具名/版本：桌面浮条和设置页关于都用这两个宏，改版本只改这里。
+/* 工具名/版本在 app_info.h 里（网页 ota_server.c 也用同一份，见那里的注释）。
  * 名字本身是产品名不翻译；tagline 走 i18n（内容是"以太网 + WiFi"两条通道）。 */
-#define APP_NAME     "Automatic Firmware Update Tool"
-#define APP_VERSION  "v1.0.0"
 
 /* ---------------- 配色（取自 iOS 系统色） ---------------- */
 /* 壁纸：淡蓝紫渐变（原版是 0x5B8DEF → 0x9B6FE0，偏浓；这里整体提亮降饱和，
@@ -94,6 +95,7 @@ typedef enum {
     APP_LANG,          /* 设置 → 语言（子页，不是桌面 App） */
     APP_BRIGHT,        /* 设置 → 亮度（子页，滑块） */
     APP_WIFI,          /* 设置 → WiFi（子页，扫描 + 密码键盘） */
+    APP_ABOUT,         /* 设置 → 关于（设备信息 + 本机固件升级） */
     APP_COUNT,
 } app_id_t;
 
@@ -199,7 +201,25 @@ static lv_obj_t *s_w_state      = NULL;  /* 状态行（已连接 SSID / IP / �
 static lv_obj_t *s_w_scan_lbl   = NULL;  /* "扫描"按钮上的字，扫描中改成"扫描中…" */
 static lv_obj_t *s_w_disc       = NULL;  /* "断开"按钮：已连/连接中/失败时显示 */
 static lv_obj_t *s_w_list       = NULL;  /* 网络列表容器 */
+static lv_obj_t *s_w_spin       = NULL;  /* 扫描转圈（列表区中心，扫描时顶掉列表） */
 static lv_obj_t *s_set_wifi_val = NULL;  /* 设置页"WiFi"行右侧的状态 */
+
+/* 设置 → 关于：设备信息 + 本机固件升级（ota_server） */
+static lv_obj_t *s_ab_ssid  = NULL;      /* 热点名 */
+static lv_obj_t *s_ab_url   = NULL;      /* 网页地址 */
+static lv_obj_t *s_ab_state = NULL;      /* "等待手机连接…" 这类状态行 */
+static lv_obj_t *s_ab_bar   = NULL;      /* 上传进度条 */
+static lv_obj_t *s_ab_mask  = NULL;      /* "正在重启"全屏遮罩，只建一次 */
+static uint32_t  s_ab_col   = 0xFFFFFFFFu; /* 状态行当前色，避免每 1% 重设一次 */
+static int       s_ab_shown = -1;        /* 判重签名：state | err | progress */
+/* 升级写 flash 期间是否由我们接管了背光（熄屏中）。
+ * 熄屏的原因见 OTA 刷新段里的长注释：framebuffer 在 PSRAM，写 flash 时
+ * DSI 取不到帧，屏幕必闪，只能靠关背光遮住。 */
+static bool      s_ab_blank = false;
+
+/* 关于页里不会变的 MAC。build 时读一次写进静态区，之后每 400 ms 的刷新
+ * 不再碰 —— 它跟着芯片走，运行期不可能改变。 */
+static char      s_ab_mac[18];           /* "AA:BB:CC:DD:EE:FF" */
 
 static net_wifi_ap_t s_w_aps[NET_WIFI_SCAN_MAX];
 static int       s_w_apn        = 0;
@@ -220,6 +240,24 @@ static lv_obj_t *s_pw_modal = NULL;
 static lv_obj_t *s_pw_ta    = NULL;
 static lv_obj_t *s_pw_kb    = NULL;
 static char      s_pw_ssid[NET_WIFI_SSID_MAX];
+
+/* 连接反馈浮层（点行/点"连接"之后压在最上层的那层白雾）。
+ *
+ * 参考 esp_brookesia 的 Setting 应用（apps/setting/Setting.cpp 的
+ * processWifiConnect + wifiConnectTask）：按下之后先盖一层半透明遮罩转圈，
+ * 拿到结果再换成对勾/叉，停 1 s 收掉。差别在于它是**同步等**结果
+ * （xEventGroupWaitBits 阻塞任务），本工程 net_wifi 是异步状态机
+ * （退避重连、密码错停试都在里面），所以这里改成 100 ms 轮询状态：
+ * 只观测，不参与决策，也不改 net_wifi 的任何行为。 */
+static lv_obj_t *s_cn_mask   = NULL;   /* 全屏遮罩，NULL = 没开 */
+static lv_obj_t *s_cn_spin   = NULL;   /* 转圈（结果未出时可见） */
+static lv_obj_t *s_cn_glyph  = NULL;   /* 结果图标：对勾 / 叉（自绘） */
+static lv_obj_t *s_cn_msg    = NULL;   /* 图标下方一句话 */
+static lv_timer_t *s_cn_timer = NULL;  /* 100 ms 状态轮询 */
+static int      s_cn_result  = 0;      /* 0 = 还在连，1 = 成功，2 = 失败 */
+static bool     s_cn_from_pw = false;  /* 从密码浮层发起的：成功要顺手关掉它 */
+static int64_t  s_cn_t0_us   = 0;      /* 按下时刻（超时兜底用） */
+static int64_t  s_cn_hold_us = 0;      /* 结果已亮出，到这个时刻收掉 */
 
 /* ------------------------------------------------------------------
  * 刷新判重缓存。
@@ -665,6 +703,19 @@ static void page_show(app_id_t id, bool animate)
         return;
     }
 
+    /* 本机升级页：进页面才开热点（"点进这里才走流程"），切到别的页就关 ——
+     * 热点不该在后台白开着，而且 AP 会占着 C6 的射频资源。
+     * start/stop 都由 ota_server 自己异步做，这里不会阻塞翻页动画。
+     * 上传/校验进行中时 stop 会被 ota_server 拒绝，那是故意的：别把写到
+     * 一半的镜像留在槽里。 */
+    if (id != s_cur) {
+        if (id == APP_ABOUT) {
+            ota_server_start();
+        } else if (s_cur == APP_ABOUT) {
+            ota_server_stop();
+        }
+    }
+
     /* 入栈：只有和栈顶不同才压入，避免重复打开同一页把栈撑爆 */
     if (s_depth + 1 < NAV_MAX && (s_depth == 0 || s_stack[s_depth] != id)) {
         s_stack[++s_depth] = id;
@@ -705,8 +756,21 @@ static void page_back(void)
         return;
     }
 
+    /* 本机升级正在写 flash：返回键/侧滑一律不放行。
+     * ota_server_stop() 本身也会拒绝，但页面一旦切走，用户就看不到进度和
+     * 失败原因了，等于把升级扔在后台 —— 那种"滑走了但设备在偷偷重启"
+     * 的状态比"滑不动"更让人困惑。写完/校验完立刻恢复。 */
+    if (s_cur == APP_ABOUT) {
+        const ota_srv_state_t os = ota_server_state();
+        if (os == OTA_SRV_UPLOAD || os == OTA_SRV_VERIFY) {
+            return;
+        }
+    }
+
     app_id_t prev = s_stack[s_depth - 1];
     s_depth--;
+
+    const app_id_t leaving = s_cur;
 
     lv_obj_t *cur = s_page[s_cur];
 
@@ -728,6 +792,11 @@ static void page_back(void)
     s_cur = prev;
     sb_to_front();
     sb_restyle();
+
+    /* 从"关于"退回设置页：关掉热点（返回不走 page_show，单独处理） */
+    if (leaving == APP_ABOUT && prev != APP_ABOUT) {
+        ota_server_stop();
+    }
 }
 
 /* ---------------- 滑动返回 ---------------- */
@@ -1038,13 +1107,17 @@ static void build_home(lv_obj_t *page)
     lv_obj_set_style_bg_color(dsep, lv_color_hex(C_LINE), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(dsep, LV_OPA_COVER, LV_PART_MAIN);
 
-    /* 内存行：标签 + 右侧百分比（同一行），进度条单独占下一行。
+    /* 内部 RAM 行：标签 + 右侧百分比（同一行），进度条单独占下一行。
      *
      * 原来三者挤在一行：标签 x=24、进度条 x=78。中文"内存"只有 32 px 还看不出来，
      * 英文 "MEMORY" 在 16 px 下约 66 px，直接压到进度条头上。
      * 这一行的高度是随语言浮动的（"TF CARD" 也比 "TF 卡" 宽），
      * 横向顺排就得先量文字宽度，量早了 coords 还没算出来；
-     * 改成上下两行最稳：进度条固定 x=24、占满卡片内宽，任何语言都不会撞。 */
+     * 改成上下两行最稳：进度条固定 x=24、占满卡片内宽，任何语言都不会撞。
+     *
+     * 标签叫 "INTERNAL RAM" / "内部 RAM" 而不是 "MEMORY"：这块板子上同时有
+     * 32 MB PSRAM 和 8 MB flash 分区，"MEMORY" 到底是哪一个说不清；而这条
+     * 数字只统计片内堆（MALLOC_CAP_INTERNAL），和信息页那行同名同源。 */
     text(c2, i18n_t(H_MEM), UI_F_SMALL, C_SUB, 24, 138);
 
     s_home_mem_pct = text(c2, "--", UI_F_SMALL, C_TXT, 0, 138);
@@ -1766,7 +1839,10 @@ static void bright_apply(int pct, bool save)
     }
     s_bright = pct;
 
-    bsp_display_brightness_set(pct);
+    /* 升级熄屏期间（s_ab_blank）只记新档位，不真去点灯：这时屏幕是被我们
+     * 主动关掉的，误触滑块把它点亮就会立刻露出 flash 写的花屏。
+     * 升级结束按新的 s_bright 恢复。 */
+    bsp_display_brightness_set(s_ab_blank ? 0 : pct);
 
     if (s_br_pct != NULL) {
         set_txt_fmt(s_br_pct, "%d%%", pct);
@@ -1869,10 +1945,11 @@ static void build_bright(lv_obj_t *page)
 #define WIFI_GROUP_H   34       /* 分组标题行（"已知网络" / "其他网络"） */
 #define WIFI_LIST_H    320      /* 5 行可见，再多靠滚动 */
 
-/* 给 swipe_poll_cb 用（它在文件前面，只能靠前向声明） */
+/* 给 swipe_poll_cb 用（它在文件前面，只能靠前向声明）。
+ * 连接遮罩也算"模态"：连的过程中被侧滑退回桌面，结果就没人看了。 */
 static bool wifi_modal_open(void)
 {
-    return s_pw_modal != NULL;
+    return s_pw_modal != NULL || s_cn_mask != NULL;
 }
 
 /* 失败原因的一句话文案。
@@ -1892,6 +1969,93 @@ static const char *wifi_fail_text(void)
     }
 }
 
+/* ---------------- SSID 显示兜底 ----------------
+ *
+ * SSID 是**任意字节串**：中文、日文、emoji、控制字符都可能有；而界面字库
+ * 是固定字符集 —— 英文 en_14/20/28 只有 0x20-0x7E，中文 zh_16/22/30 只有
+ * 243 个常用字（见 tools/fontgen/gen_fonts.py 的码位表）。字库外的码位
+ * LVGL 找不到字形，画成缺字方块；一整串都在字库外时，那一行看着就是**空白**。
+ *
+ * 现场表现：WiFi 明明连着（有 IP、有 dBm），名字却什么都没有 —— 看起来像
+ * "连了个没名字的网络"，或者干脆像状态读错了。
+ *
+ * 所以显示前过一遍：字形存在就原样保留，不存在折成一个 '?'；整串为空就写
+ * "(no name)"。宁可见几个问号，也不要一片空白 —— 空白让人怀疑状态，问号
+ * 至少说明"名字有，只是这套字库画不出来"。
+ */
+
+/* 解一个 UTF-8 码位，返回消耗的字节数。非法序列按 U+FFFD 处理并跳 1 字节，
+ * 保证循环一定前进 —— SSID 来自驱动，正常是合法 UTF-8，但别让异常字节
+ * 把界面卡死在这里。 */
+static size_t utf8_next(const char *s, uint32_t *cp)
+{
+    const unsigned char *p = (const unsigned char *)s;
+
+    if (p[0] < 0x80) {
+        *cp = p[0];
+        return 1;
+    }
+
+    size_t   len;
+    uint32_t c;
+    if ((p[0] & 0xE0) == 0xC0) {
+        len = 2;
+        c   = p[0] & 0x1F;
+    } else if ((p[0] & 0xF0) == 0xE0) {
+        len = 3;
+        c   = p[0] & 0x0F;
+    } else if ((p[0] & 0xF8) == 0xF0) {
+        len = 4;
+        c   = p[0] & 0x07;
+    } else {
+        *cp = 0xFFFD;
+        return 1;
+    }
+
+    for (size_t i = 1; i < len; i++) {
+        if ((p[i] & 0xC0) != 0x80) {    /* 被截断的序列 */
+            *cp = 0xFFFD;
+            return i;
+        }
+        c = (c << 6) | (p[i] & 0x3F);
+    }
+
+    *cp = c;
+    return len;
+}
+
+/* 把 SSID 转成"这套字体画得出来"的形式。font 必须传该行**实际使用**的那套
+ * 字体：中英两套字库覆盖范围不同，同一个名字在两种语言下结果可能不一样。 */
+static void ssid_disp(char *dst, size_t n, const char *src, const lv_font_t *font)
+{
+    if (n == 0) {
+        return;
+    }
+    if (src == NULL || src[0] == '\0') {
+        snprintf(dst, n, "%s", i18n_t(W_UNNAMED));
+        return;
+    }
+
+    size_t o = 0;
+    for (const char *s = src; *s != '\0' && o + 1 < n;) {
+        uint32_t cp;
+        size_t   len = utf8_next(s, &cp);
+
+        lv_font_glyph_dsc_t dsc;
+        /* cp < 0x20 是控制字符：字库里没有，画出来也是方块 */
+        const bool ok = (cp >= 0x20) && lv_font_get_glyph_dsc(font, &dsc, cp, 0);
+
+        if (ok && len <= n - 1 - o) {
+            memcpy(dst + o, s, len);
+            o += len;
+        } else {
+            dst[o++] = '?';
+        }
+        s += len;
+    }
+    dst[o] = '\0';
+}
+
 /* 设置页那一行右侧的短状态 */
 static void wifi_short_state(char *buf, size_t n)
 {
@@ -1899,7 +2063,7 @@ static void wifi_short_state(char *buf, size_t n)
     case NET_WIFI_OFF:         snprintf(buf, n, "%s", i18n_t(W_OFF));         break;
     case NET_WIFI_UNAVAILABLE: snprintf(buf, n, "%s", i18n_t(W_UNAVAILABLE)); break;
     case NET_WIFI_CONNECTING:  snprintf(buf, n, "%s", i18n_t(W_CONNECTING));  break;
-    case NET_WIFI_CONNECTED:   snprintf(buf, n, "%s", net_wifi_ssid());       break;
+    case NET_WIFI_CONNECTED:   ssid_disp(buf, n, net_wifi_ssid(), UI_F_SMALL); break;
     case NET_WIFI_FAILED: {
         /* 刚进 FAILED 的一秒内先按"连接中"显示：切网/重配可能只是过渡态，
          * 钉上"连接失败"再跳回"已连接"很难看。根因在 net_wifi 的
@@ -1932,6 +2096,11 @@ static void wifi_detail_state(char *buf, size_t n)
 {
     net_wifi_state_t st = net_wifi_state();
 
+    /* 连接相关的几个状态都要摆出 SSID，统一先折叠一次：字库画不出来的
+     * 名字会在这一行变空白（详见 ssid_disp 的注释）。 */
+    char nm[NET_WIFI_SSID_MAX * 2];
+    ssid_disp(nm, sizeof(nm), net_wifi_ssid(), UI_F_SMALL);
+
     switch (st) {
     case NET_WIFI_OFF:
         snprintf(buf, n, "%s", i18n_t(W_OFF));
@@ -1955,15 +2124,14 @@ static void wifi_detail_state(char *buf, size_t n)
          * 只显示 SSID + IP。 */
         int8_t r = net_wifi_rssi();
         if (r <= -127) {
-            snprintf(buf, n, "%s%s%s", net_wifi_ssid(), sep, net_wifi_ip());
+            snprintf(buf, n, "%s%s%s", nm, sep, net_wifi_ip());
         } else {
-            snprintf(buf, n, "%s%s%s%s%d dBm",
-                     net_wifi_ssid(), sep, net_wifi_ip(), sep, (int)r);
+            snprintf(buf, n, "%s%s%s%s%d dBm", nm, sep, net_wifi_ip(), sep, (int)r);
         }
         break;
     }
     case NET_WIFI_CONNECTING:
-        snprintf(buf, n, "%s %s", i18n_t(W_CONNECTING), net_wifi_ssid());
+        snprintf(buf, n, "%s %s", i18n_t(W_CONNECTING), nm);
         break;
     case NET_WIFI_FAILED: {
         /* 同 wifi_short_state：第一秒按"连接中"显示，别闪失败。
@@ -1972,7 +2140,7 @@ static void wifi_detail_state(char *buf, size_t n)
          * SSID 顶到屏幕外。 */
         int32_t age = net_wifi_fail_age_s();
         if (age >= 0 && age < 1) {
-            snprintf(buf, n, "%s %s", i18n_t(W_CONNECTING), net_wifi_ssid());
+            snprintf(buf, n, "%s %s", i18n_t(W_CONNECTING), nm);
         } else if (!net_wifi_retry_pending()) {
             /* 重连用完了：把"停了"说出来，否则用户会一直等它自己好。
              * 行的宽度够（712 px），"原因 + 已停止重试"一行放得下。 */
@@ -1980,7 +2148,7 @@ static void wifi_detail_state(char *buf, size_t n)
         } else if (age >= 5) {
             snprintf(buf, n, i18n_t(W_RETRY_REASON_FMT), wifi_fail_text());
         } else {
-            snprintf(buf, n, "%s: %s", wifi_fail_text(), net_wifi_ssid());
+            snprintf(buf, n, "%s: %s", wifi_fail_text(), nm);
         }
         break;
     }
@@ -2007,33 +2175,102 @@ static int wifi_sig_level(int8_t rssi)
     return 1;                       /* 一格：勉强能扫到 */
 }
 
-static uint32_t wifi_sig_color(int8_t rssi)
+/* 信号档位只用来挑字形（e6a1..e6a4），**不再参与颜色**。
+ * 以前这里还有一档 wifi_sig_color()：满格深灰、一格浅灰，结果同一张列表里
+ * 每一行的 dBm 深浅都不一样，弱信号那几行看着像被置灰了（用户反馈"文字
+ * 颜色会变淡"）。强度是图形该表达的事，文字就该是一个颜色。 */
+
+/* ---- 连接结果徽标：88 px 实心圆 + 白勾/白叉 ----
+ *
+ * 勾和叉不进 iconfont：iconfont 里没有这两个字形，补字形要重生成整套
+ * ui_icon_{24,40}.c（几十 KB 的表格），而这里只要一个 88 px 的圆徽标，
+ * 两段折线就够了。 */
+
+/* 画布：透明底 + 无边框 + 无点击，尺寸就是纯坐标系 */
+static lv_obj_t *glyph_canvas(lv_obj_t *parent, int w, int h, uint32_t color,
+                              lv_event_cb_t cb)
 {
-    switch (wifi_sig_level(rssi)) {
-    case 4:  return C_TXT;
-    case 3:  return 0x5A5A66;
-    case 2:  return C_SUB;
-    default: return 0xA8A8B2;
-    }
+    lv_obj_t *o = lv_obj_create(parent);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(o, 0, LV_PART_MAIN);
+    lv_obj_set_style_text_color(o, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_size(o, w, h);
+    lv_obj_add_event_cb(o, cb, LV_EVENT_DRAW_MAIN, NULL);
+    return o;
 }
 
-/* 四段竖条，底边对齐：亮起的格数 = 档位；没亮的那几格用浅灰画出来
- * （不画的话"1 格"和"根本没画图标"分不清）。 */
-static void wifi_sig_bars(lv_obj_t *row, int8_t rssi)
+/* ---------------- 加载转圈 ---------------- */
+/*
+ * 匀速转圈：固定 90° 的弧段绕圈，弧长和角速度都不变。
+ *
+ * 不用 lv_spinner：它内部跑**两个**动画 —— end_angle 走线性、start_angle 走
+ * 贝塞尔 (0.42, 0.58, 0, 1)（见 lv_spinner.c 的 lv_spinner_set_anim_params）。
+ * 两条边的速度曲线不一样，弧长就会在 90°~360° 之间来回伸缩，观感是
+ * "甩一下 → 停一下 → 再甩一下"，在 600 px 的屏上非常明显。
+ * 这里只保留一个线性动画，弧长钉死 90°。
+ *
+ * 背景整圈留浅灰轨道：没有轨道时，一段孤零零的蓝弧在空白里转，看不出是
+ * "在等结果"；有轨道一眼就是 loading。
+ */
+static void spin_anim_cb(void *var, int32_t v)
 {
-    static const int8_t hgt[4] = { 8, 12, 16, 20 };
-    const int lvl  = wifi_sig_level(rssi);
-    const uint32_t on = wifi_sig_color(rssi);
-    const int base = (WIFI_ROW_H - 22) / 2;      /* 22 = 最高那格，整体垂直居中 */
+    lv_arc_set_angles((lv_obj_t *)var, v, v + 90);
+}
 
-    for (int i = 0; i < 4; i++) {
-        lv_obj_t *b = plain(row);
-        lv_obj_set_size(b, 5, hgt[i]);
-        lv_obj_set_pos(b, 2 + i * 8, base + (22 - hgt[i]));
-        lv_obj_set_style_radius(b, 2, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(b, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(b, lv_color_hex(i < lvl ? on : 0xE2E2E8), LV_PART_MAIN);
+static lv_obj_t *spin_create(lv_obj_t *parent, int size, int width)
+{
+    lv_obj_t *a = lv_arc_create(parent);
+    lv_obj_remove_flag(a, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_style(a, NULL, LV_PART_KNOB);      /* 不要那个可拖的圆点 */
+
+    lv_obj_set_size(a, size, size);
+    lv_obj_set_style_bg_opa(a, LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_border_width(a, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_all(a, 0, LV_PART_MAIN);
+
+    lv_obj_set_style_arc_width(a, width, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(a, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_set_style_arc_rounded(a, true, LV_PART_MAIN);
+
+    lv_obj_set_style_arc_width(a, width, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(a, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(a, true, LV_PART_INDICATOR);
+
+    lv_arc_set_bg_angles(a, 0, 360);
+    lv_arc_set_rotation(a, 270);                     /* 0° 指向 12 点 */
+    lv_arc_set_angles(a, 0, 90);                     /* 首帧就是这个样子，不用等动画 */
+
+    lv_anim_t an;
+    lv_anim_init(&an);
+    lv_anim_set_var(&an, a);
+    lv_anim_set_exec_cb(&an, spin_anim_cb);
+    lv_anim_set_values(&an, 0, 360);
+    lv_anim_set_duration(&an, 1100);                 /* 比原来的 1000 略慢，稳一点 */
+    lv_anim_set_path_cb(&an, lv_anim_path_linear);
+    lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
+    lv_anim_start(&an);
+    return a;
+}
+
+/* 行左侧的信号图标：直接用设计稿的四档字形 e6a1-e6a4，
+ * 和状态栏那套弧线是同源图形（同一份 SVG），两块地方说的是同一件事。
+ * 原来手画的四段竖条撤掉了 —— 竖条和状态栏的弧线在两个地方用了两种语言。 */
+static void wifi_sig_glyph(lv_obj_t *row, int8_t rssi)
+{
+    static const char *const ico[4] = { ICO_SIG1, ICO_SIG2, ICO_SIG3, ICO_SIG4 };
+    int lvl = wifi_sig_level(rssi);
+
+    if (lvl < 1) {
+        lvl = 1;
+    } else if (lvl > 4) {
+        lvl = 4;
     }
+
+    lv_obj_t *g = icon_glyph(row, ico[lvl - 1], C_TXT, &ui_icon_24);
+    lv_obj_align(g, LV_ALIGN_LEFT_MID, 0, 0);
 }
 
 /* 点击某一行的动作分三种：已连接 → 忽略；存过密码 → 直接连；
@@ -2083,6 +2320,220 @@ static bool wifi_connect_async(const char *ssid, const char *pass, bool use_save
     return true;
 }
 
+/* ---------------- 连接反馈浮层 ----------------
+ *
+ * 参考 esp_brookesia 的 Setting 应用（apps/setting/Setting.cpp：
+ * processWifiConnect + wifiConnectTask + 全屏 _panel_wifi_connect）：
+ * 按下之后先盖一层半透明遮罩转圈，拿到结果换成对勾/叉，各停 1 s 再收。
+ *
+ * 差别在于那边是**同步等**（xEventGroupWaitBits 阻塞一个任务，10 s 超时），
+ * 本工程的 net_wifi 是异步状态机（退避重连、密码错停试、失败后回落 IDLE
+ * 都在它里面）。所以这里只做"观察者"：100 ms 轮询 net_wifi_state()，
+ * 不参与任何决策，也不改动 net_wifi 的重试策略 —— 否则两套状态机会打架。 */
+
+#define CONN_POLL_MS      100    /* 状态轮询周期 */
+#define CONN_SETTLE_MS    800    /* 这之前不判失败：刚下发配置时状态还是上一轮的 */
+#define CONN_HOLD_OK_MS   1200   /* 对勾停留 */
+#define CONN_HOLD_FAIL_MS 1600   /* 叉停留（多给一点，用户要看清原因） */
+#define CONN_TIMEOUT_MS   25000  /* 兜底：状态机一直在重试也不能无限挡屏 */
+
+static void close_password(void);
+static void conn_teardown(void);
+
+/* 结果徽标：实心圆 + 白色笔画，88×88。
+ * 颜色跟着结果走，形状复用锁/勾/叉那套 lv_draw_* 画法。 */
+static void conn_badge_draw_cb(lv_event_t *e)
+{
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_obj_t   *o = lv_event_get_target(e);
+    lv_area_t   c;
+    lv_obj_get_coords(o, &c);
+
+    const bool ok = (s_cn_result == 1);
+
+    lv_draw_rect_dsc_t rd;
+    lv_draw_rect_dsc_init(&rd);
+    rd.bg_color = lv_color_hex(ok ? C_GREEN : C_RED);
+    rd.bg_opa   = LV_OPA_COVER;
+    rd.radius   = LV_RADIUS_CIRCLE;
+    lv_draw_rect(layer, &rd, &c);
+
+    lv_draw_line_dsc_t ld;
+    lv_draw_line_dsc_init(&ld);
+    ld.color       = lv_color_hex(0xFFFFFF);
+    ld.width       = 5;
+    ld.round_start = 1;
+    ld.round_end   = 1;
+
+    if (ok) {
+        ld.p1 = (lv_point_precise_t){ .x = c.x1 + 26, .y = c.y1 + 45 };
+        ld.p2 = (lv_point_precise_t){ .x = c.x1 + 38, .y = c.y1 + 58 };
+        lv_draw_line(layer, &ld);
+        ld.p1 = (lv_point_precise_t){ .x = c.x1 + 38, .y = c.y1 + 58 };
+        ld.p2 = (lv_point_precise_t){ .x = c.x1 + 63, .y = c.y1 + 30 };
+        lv_draw_line(layer, &ld);
+    } else {
+        ld.p1 = (lv_point_precise_t){ .x = c.x1 + 30, .y = c.y1 + 30 };
+        ld.p2 = (lv_point_precise_t){ .x = c.x1 + 58, .y = c.y1 + 58 };
+        lv_draw_line(layer, &ld);
+        ld.p1 = (lv_point_precise_t){ .x = c.x1 + 58, .y = c.y1 + 30 };
+        ld.p2 = (lv_point_precise_t){ .x = c.x1 + 30, .y = c.y1 + 58 };
+        lv_draw_line(layer, &ld);
+    }
+}
+
+/* 拆遮罩（幂等：没开也能调）。子对象（卡片/转圈/图标）随 mask 一起删。 */
+static void conn_teardown(void)
+{
+    if (s_cn_timer != NULL) {
+        lv_timer_delete(s_cn_timer);
+        s_cn_timer = NULL;
+    }
+    if (s_cn_mask != NULL) {
+        lv_obj_delete(s_cn_mask);
+        s_cn_mask = NULL;
+    }
+    s_cn_spin   = NULL;
+    s_cn_glyph  = NULL;
+    s_cn_msg    = NULL;
+    s_cn_result = 0;
+    s_cn_hold_us = 0;
+}
+
+/* 出结果：转圈换成徽标 + 一句话，并记下"停到什么时候" */
+static void conn_show_result(int r)
+{
+    s_cn_result = r;
+
+    if (s_cn_spin != NULL) {
+        lv_obj_add_flag(s_cn_spin, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_cn_glyph != NULL) {
+        lv_obj_remove_flag(s_cn_glyph, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_invalidate(s_cn_glyph);      /* 徽标颜色由 s_cn_result 决定，必须重画 */
+    }
+    if (s_cn_msg != NULL) {
+        set_txt(s_cn_msg, r == 1 ? i18n_t(W_CONNECTED) : wifi_fail_text());
+        lv_obj_set_style_text_color(s_cn_msg, lv_color_hex(r == 1 ? C_GREEN : C_RED),
+                                    LV_PART_MAIN);
+    }
+
+    s_cn_hold_us = esp_timer_get_time() +
+                   (int64_t)(r == 1 ? CONN_HOLD_OK_MS : CONN_HOLD_FAIL_MS) * 1000;
+}
+
+static void conn_poll_cb(lv_timer_t *t)
+{
+    (void)t;
+
+    if (s_cn_mask == NULL) {
+        return;
+    }
+
+    const int64_t now = esp_timer_get_time();
+
+    if (s_cn_result == 0) {
+        net_wifi_state_t st = net_wifi_state();
+        const bool settled  = (now - s_cn_t0_us) / 1000 >= CONN_SETTLE_MS;
+
+        if (st == NET_WIFI_CONNECTED) {
+            conn_show_result(1);
+        } else if (settled &&
+                   (st == NET_WIFI_IDLE || st == NET_WIFI_OFF ||
+                    st == NET_WIFI_UNAVAILABLE ||
+                    (st == NET_WIFI_FAILED && !net_wifi_retry_pending()))) {
+            /* 三种"结束了"的形态：
+             *   IDLE   —— 重试预算用完，net_wifi 自己回落了（密码错走这条）
+             *   FAILED 且不再重试 —— 同上的另一种观察时刻
+             *   OFF / UNAVAILABLE —— 用户中途关了开关，或 C6 掉线
+             * 带 settled 判断是因为：刚下发配置的那几百毫秒里状态还停在
+             * 上一轮的 FAILED，不判延迟会"一按就报错"。 */
+            conn_show_result(2);
+        } else if ((now - s_cn_t0_us) / 1000 >= CONN_TIMEOUT_MS) {
+            /* 状态机还在退避里打转（比如 AP 一直 205 拒），不能让遮罩
+             * 无限期挡住整页，25 s 后按失败收场，原因照实显示。 */
+            conn_show_result(2);
+        }
+        return;
+    }
+
+    /* 结果已亮够时间：先记下成功与否再拆（拆的时候会把 s_cn_result 清零） */
+    if (s_cn_hold_us != 0 && now >= s_cn_hold_us) {
+        const bool ok = (s_cn_result == 1);
+        const bool from_pw = s_cn_from_pw;
+
+        conn_teardown();
+        s_cn_from_pw = false;
+
+        if (ok && from_pw) {
+            close_password();           /* 连上了才把密码浮层收掉：失败要留着改 */
+        }
+    }
+}
+
+/* 开遮罩。from_pw = 从密码浮层发起的（成功后要顺手关掉它）。 */
+static void conn_open(const char *ssid, bool from_pw)
+{
+    conn_teardown();                    /* 上一轮没收干净的先拆，避免叠两层 */
+
+    s_cn_from_pw = from_pw;
+    s_cn_result  = 0;
+    s_cn_t0_us   = esp_timer_get_time();
+    s_cn_hold_us = 0;
+
+    /* 白雾而不是黑雾：整机是浅色系，压黑会把页面"关灯"，观感突兀。
+     * 这层同时负责吃掉点击 —— 连接过程中别让用户又点开另一个网络。 */
+    lv_obj_t *mask = plain(lv_layer_top());
+    lv_obj_set_pos(mask, 0, 0);
+    lv_obj_set_size(mask, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_bg_color(mask, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(mask, LV_OPA_70, LV_PART_MAIN);
+    lv_obj_add_flag(mask, LV_OBJ_FLAG_CLICKABLE);
+    s_cn_mask = mask;
+
+    /* 420×250 居中：SSID / 图标 / 一句话三行，留白比密码框小一号 */
+    lv_obj_t *c = card(mask, (BSP_LCD_H_RES - 420) / 2, (BSP_LCD_V_RES - 250) / 2,
+                       420, 250, 26);
+
+    /* 弹窗标题也是 SSID：同样要过一遍字库检查，否则连"在连哪个网"都看不清 */
+    char nmbuf[NET_WIFI_SSID_MAX * 2];
+    ssid_disp(nmbuf, sizeof(nmbuf), ssid, UI_F_BASE);
+
+    lv_obj_t *nm = text(c, nmbuf, UI_F_BASE, C_TXT, 0, 0);
+    lv_obj_set_width(nm, 372);
+    lv_label_set_long_mode(nm, LV_LABEL_LONG_MODE_DOTS);
+    lv_obj_set_style_text_align(nm, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_align(nm, LV_ALIGN_TOP_MID, 0, 24);
+
+    /* 转圈与徽标占同一个位置，靠显隐切换（同尺寸居中，切换时不会跳） */
+    s_cn_spin = spin_create(c, 56, 5);
+    lv_obj_align(s_cn_spin, LV_ALIGN_TOP_MID, 0, 96);
+
+    s_cn_glyph = glyph_canvas(c, 88, 88, 0xFFFFFF, conn_badge_draw_cb);
+    lv_obj_align(s_cn_glyph, LV_ALIGN_TOP_MID, 0, 80);
+    lv_obj_add_flag(s_cn_glyph, LV_OBJ_FLAG_HIDDEN);
+
+    s_cn_msg = text(c, "", UI_F_SMALL, C_SUB, 0, 0);
+    lv_obj_set_width(s_cn_msg, 372);
+    lv_obj_set_style_text_align(s_cn_msg, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_align(s_cn_msg, LV_ALIGN_TOP_MID, 0, 194);
+    set_txt(s_cn_msg, i18n_t(W_CONNECTING));
+
+    s_cn_timer = lv_timer_create(conn_poll_cb, CONN_POLL_MS, NULL);
+}
+
+/* 统一入口：连谁 + 界面反馈绑在一起，调用点只关心语义。
+ * 返回 false 只代表"任务没建起来"，不代表连接失败。 */
+static bool wifi_connect_ui(const char *ssid, const char *pass, bool use_saved,
+                            bool from_pw)
+{
+    if (!wifi_connect_async(ssid, pass, use_saved)) {
+        return false;
+    }
+    conn_open(ssid, from_pw);
+    return true;
+}
+
 static void wifi_row_cb(lv_event_t *e)
 {
     if (s_row_long) {
@@ -2117,11 +2568,11 @@ static void wifi_row_cb(lv_event_t *e)
             open_password(a->ssid);
             return;
         }
-        wifi_connect_async(a->ssid, NULL, true);   /* 走已存密码 */
+        wifi_connect_ui(a->ssid, NULL, true, false);   /* 走已存密码 */
         return;
     }
     if (a->authmode == 0) {                        /* WIFI_AUTH_OPEN */
-        wifi_connect_async(a->ssid, "", false);
+        wifi_connect_ui(a->ssid, "", false, false);
         return;
     }
     open_password(a->ssid);
@@ -2217,8 +2668,12 @@ static void pw_connect_cb(lv_event_t *e)
     const char *pass = lv_textarea_get_text(s_pw_ta);
     /* 空密码也放行：有的是"开放但广播了加密类型"的怪 AP，
      * 真连不上会走失败重试，用户能看到结果 */
-    wifi_connect_async(s_pw_ssid, pass, false);
-    close_password();
+    if (!wifi_connect_ui(s_pw_ssid, pass, false, true)) {
+        ESP_LOGW(TAG, "连接任务创建失败：\"%s\"", s_pw_ssid);
+        return;
+    }
+    /* 这里**不关**浮层：连接遮罩会压在上面转圈，结果出来才决定收不收
+     * （成功 → 自动关浮层回到列表；失败 → 浮层留着，用户直接改密码重试）。 */
 }
 
 static void pw_kb_cb(lv_event_t *e)
@@ -2287,7 +2742,10 @@ static void open_password(const char *ssid)
      * 留在 600 的屏里还有 38 px 余量，不会压到屏幕边缘。 */
     lv_obj_t *c = card(modal, 32, 40, 960, 210, 24);
 
-    lv_obj_t *t = text(c, s_pw_ssid, UI_F_BASE, C_TXT, 28, 14);
+    char tbuf[NET_WIFI_SSID_MAX * 2];
+    ssid_disp(tbuf, sizeof(tbuf), s_pw_ssid, UI_F_BASE);
+
+    lv_obj_t *t = text(c, tbuf, UI_F_BASE, C_TXT, 28, 14);
     lv_obj_set_width(t, 900);
     lv_label_set_long_mode(t, LV_LABEL_LONG_MODE_DOTS);
 
@@ -2490,36 +2948,43 @@ static void wifi_list_row(lv_obj_t *parent, int y, int idx, bool connected)
     lv_obj_set_style_bg_color(r, lv_color_hex(0xE9E9EE), LV_STATE_PRESSED);
     lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_STATE_PRESSED);
 
-    wifi_sig_bars(r, a->rssi);                     /* 左侧四段信号格 */
+    /* 左侧信号图标（四档字形），SSID 紧跟其后 */
+    wifi_sig_glyph(r, a->rssi);
 
-    lv_obj_t *nm = text(r, a->ssid, UI_F_BASE, C_TXT, 0, 0);
-    lv_obj_set_width(nm, 520);
+    /* SSID 原样塞进 label，中文网络名在英文界面下必成一片空白 —— 列表里
+     * 连名字都看不到，等于没法选网络（详见 ssid_disp）。 */
+    char nmbuf[NET_WIFI_SSID_MAX * 2];
+    ssid_disp(nmbuf, sizeof(nmbuf), a->ssid, UI_F_BASE);
+
+    lv_obj_t *nm = text(r, nmbuf, UI_F_BASE, C_TXT, 0, 0);
+    lv_obj_set_width(nm, 500);
     lv_label_set_long_mode(nm, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_align(nm, LV_ALIGN_LEFT_MID, 42, 0);   /* 定宽之后再对齐，否则按文本宽度算 */
+    lv_obj_align(nm, LV_ALIGN_LEFT_MID, 34, 0);   /* 定宽之后再对齐，否则按文本宽度算 */
 
-    /* 右侧先摆 dBm 数字（固定贴最右，宽度随机变化），
-     * 后面的"已连接 / 已保存 / 开放"标记再从它左边往外排 —— 这样
-     * SSID 长短、标记有无都不会让 dBm 的位置左右跳。 */
+    /* 右侧三件套从右往左：文字标记（仅当前连接）/ dBm 数字 / 锁（加密网络）。
+     * dBm 和文字用**固定右边距**，不会因 SSID 长短左右跳；锁挂在 dBm 左侧
+     * 跟着它走，这样 dBm 位数变化时两者也咬得住、不会叠在一起。 */
+    const bool is_cur = connected &&
+                        strncmp(a->ssid, net_wifi_ssid(), NET_WIFI_SSID_MAX - 1) == 0;
+
     char dbm[16];
     snprintf(dbm, sizeof(dbm), "%d dBm", (int)a->rssi);
-    lv_obj_t *dv = text(r, dbm, UI_F_SMALL, wifi_sig_color(a->rssi), 0, 0);
-    lv_obj_align(dv, LV_ALIGN_RIGHT_MID, -8, 0);
+    lv_obj_t *dv = text(r, dbm, UI_F_SMALL, C_SUB, 0, 0);
+    lv_obj_align(dv, LV_ALIGN_RIGHT_MID, -100, 0);
 
-    /* 右侧标记，优先级：已连接 > 已保存 > 开放网络 > （加密，不标） */
-    const char *tag = NULL;
-    uint32_t    tag_c = C_SUB;
-    if (connected && strncmp(a->ssid, net_wifi_ssid(), NET_WIFI_SSID_MAX - 1) == 0) {
-        tag   = i18n_t(W_CONNECTED);
-        tag_c = C_BLUE;
-    } else if (a->saved) {
-        tag = i18n_t(W_SAVED);
-    } else if (a->authmode == 0) {
-        tag = i18n_t(W_OPEN);
+    /* 锁只画在加密网络上：开放网络不画，看一眼就知道不用密码。
+     * authmode 0 = WIFI_AUTH_OPEN（net_wifi.c 里映射的 wifi_auth_mode_t 原值）。
+     * 字形是 iconfont 的 U+F00C9（suoding），24 px 那套字库里单独补了这个码位。 */
+    if (a->authmode != 0) {
+        lv_obj_t *lk = icon_glyph(r, ICO_LOCK, C_SUB, &ui_icon_24);
+        lv_obj_align_to(lk, dv, LV_ALIGN_OUT_LEFT_MID, -14, 0);
     }
 
-    if (tag != NULL) {
-        lv_obj_t *tv = text(r, tag, UI_F_SMALL, tag_c, 0, 0);
-        lv_obj_align_to(tv, dv, LV_ALIGN_OUT_LEFT_MID, -14, 0);
+    /* "已连接"文字只用一行字，比自绘对勾克制的多 —— 勾在 20 px 上笔画细，
+     * 而且和右侧 dBm 的视觉重量不匹配，看起来像个漏画的符号。 */
+    if (is_cur) {
+        lv_obj_t *tv = text(r, i18n_t(W_CONNECTED), UI_F_SMALL, C_BLUE, 0, 0);
+        lv_obj_align(tv, LV_ALIGN_RIGHT_MID, -10, 0);
     }
 }
 
@@ -2675,6 +3140,13 @@ static void build_wifi(lv_obj_t *page)
     lv_obj_set_scroll_dir(s_w_list, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(s_w_list, LV_SCROLLBAR_MODE_OFF);
     lv_obj_set_style_bg_opa(s_w_list, LV_OPA_TRANSP, LV_PART_MAIN);
+
+    /* 扫描转圈：占列表区中心，扫描期间顶掉列表（参考实现也是这个行为：
+     * 转圈与列表互斥）。不放在页面上方是因为视线本来就落在列表上，
+     * 转圈出现在"正在变的地方"才不用到处找。 */
+    s_w_spin = spin_create(box, 64, 5);
+    lv_obj_align(s_w_spin, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_add_flag(s_w_spin, LV_OBJ_FLAG_HIDDEN);
 }
 
 /* 点"语言"进子页。page_show 会压栈，返回时回设置页而不是桌面。 */
@@ -2715,6 +3187,124 @@ static void lang_row(lv_obj_t *parent, int y, int w, const char *ico, i18n_str_t
     lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_width(dot, 2, LV_PART_MAIN);
     lv_obj_set_style_border_color(dot, lv_color_hex(sel ? C_BLUE : C_LINE), LV_PART_MAIN);
+}
+
+/* 设置 → 关于：设备信息 + 本机固件升级（热点 + 网页上传）。
+ *
+ * 进这一页才会开热点，退回设置页立刻关掉 —— 触发点在 page_show / page_back，
+ * 这里只负责画。数据全部来自 ota_server_*() 的只读接口，每 400 ms 刷新一次。
+ * 密码是固定值（见 ota_server.c 的 OTA_AP_PASS），不需要跟着状态刷新。 */
+static void about_open_cb(lv_event_t *e)
+{
+    (void)e;
+    page_show(APP_ABOUT, true);
+}
+
+/* 关于页的一行：左标签、右取值。排布照参考实现（SquareLine 的 Setting → About：
+ * 一张白卡里竖排若干行，行间一条细线，标签在左、取值右对齐）。
+ * 参考里每行 82 px、标签和值同字号；这里屏幕还要留给下面的升级卡，
+ * 行高压到 50（四行等分，不再给某一行特殊字号），字号沿用全工程的
+ * "标签 BASE / 取值 SMALL"。
+ * 用容器而不是直接摆坐标，是为了让 LVGL 自己把两种字号在行内垂直居中。 */
+static void ab_row(lv_obj_t *parent, int y, int h, const char *label,
+                   const char *value, const lv_font_t *vf, uint32_t vc)
+{
+    lv_obj_t *r = plain(parent);
+    lv_obj_set_pos(r, 24, y);
+    lv_obj_set_size(r, 936, h);
+
+    lv_obj_t *l = text(r, label, UI_F_BASE, C_TXT, 0, 0);
+    lv_obj_align(l, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t *v = text(r, value, vf, vc, 0, 0);
+    lv_obj_align(v, LV_ALIGN_RIGHT_MID, 0, 0);
+}
+
+static void build_about(lv_obj_t *page)
+{
+    /* ---- 关于信息：产品名 / 版本 / MAC ----
+     *
+     * 顺序照参考实现的清单来：产品名打头（设备是谁），版本紧随其后
+     * （它现在是哪一版），最后是 MAC。三行同为 50 px、同一套字号 ——
+     * 统一成一列取值后，整块读起来才像一张清单。
+     *
+     * 三行的取舍：
+     *   - 产品名：设备的身份，和桌面浮条同一个宏；
+     *   - 版本：刷完机回来看这个值变了，就说明新镜像确实生效了；
+     *   - MAC：多台同型机并排时唯一的区分方式，也是热点名后缀的来源 ——
+     *     WAC_OTA_TOOL_ 后面两字节就是它的末两字节，对得上才敢确认连的是哪台。
+     *
+     * 芯片型号原来也有一行，去掉了：P4 的 IDF 移植里 esp_chip_info() 的 model
+     * 是写死的、features 恒为 0，只有 revision 是真从 eFuse 读的 —— 显示一行
+     * "ESP32-P4 rev vX.Y" 信息量太低，还得为它手写型号字符串。
+     * 运行槽（ota_0 / ota_1）和编译时间也不显示：前者是内部实现细节，
+     * 后者容易被误读成"上次升级时间"。 */
+    uint8_t mac[6] = { 0 };
+    if (esp_read_mac(mac, ESP_MAC_BASE) == ESP_OK) {
+        snprintf(s_ab_mac, sizeof(s_ab_mac), "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+        snprintf(s_ab_mac, sizeof(s_ab_mac), "-");
+    }
+
+    lv_obj_t *a = card(page, 20, CONTENT_Y, 984, 150, 20);
+
+    ab_row(a, 0, 50, i18n_t(AB_PRODUCT), APP_NAME, UI_F_SMALL, C_SUB);
+    row_sep(a, 50, 936, 24);
+    ab_row(a, 50, 50, i18n_t(AB_VERSION), APP_VERSION, UI_F_SMALL, C_SUB);
+    row_sep(a, 100, 936, 24);
+    ab_row(a, 100, 50, i18n_t(DT_MAC), s_ab_mac, UI_F_SMALL, C_SUB);
+
+    /* ---- 本机固件升级 ----
+     * 操作提示并进这张卡的底部（原来是独立一张卡）：三行信息 + 分组标题 +
+     * 升级卡之后底部只剩 22 px，再单独给提示一张卡就溢出了。
+     * 提示讲的本来就是"怎么用这个网页"，并进来更紧凑。
+     *
+     * 间距和设置页的分组标题保持一致：上距上一张卡 20 px、标题占 24 px、
+     * 下距卡片 5 px（标题贴着自己的卡，20 px 用来分隔两组）。
+     * 上一版是"上 4 / 下 5"，标题像被两张卡夹住，看着别扭就是因为这个。 */
+    text(page, i18n_t(AB_SELF_OTA), UI_F_SMALL, C_SUB, 32, CONTENT_Y + 170);
+
+    lv_obj_t *c = card(page, 20, CONTENT_Y + 194, 984, 292, 20);
+
+    text(c, i18n_t(AB_AP_SSID), UI_F_SMALL, C_SUB, 24, 22);
+    s_ab_ssid = text(c, "", UI_F_SMALL, C_TXT, 0, 22);
+    lv_obj_align(s_ab_ssid, LV_ALIGN_TOP_RIGHT, -24, 22);
+
+    text(c, i18n_t(AB_AP_PASS), UI_F_SMALL, C_SUB, 24, 64);
+    lv_obj_t *pv = text(c, ota_server_pass(), UI_F_SMALL, C_TXT, 0, 64);
+    lv_obj_align(pv, LV_ALIGN_TOP_RIGHT, -24, 64);
+
+    text(c, i18n_t(AB_AP_URL), UI_F_SMALL, C_SUB, 24, 106);
+    s_ab_url = text(c, "", UI_F_SMALL, C_BLUE, 0, 106);
+    lv_obj_align(s_ab_url, LV_ALIGN_TOP_RIGHT, -24, 106);
+
+    /* 状态行：等手机连接 / 接收中 / 校验中 / 完成 / 失败原因 */
+    s_ab_state = text(c, "", UI_F_SMALL, C_SUB, 24, 152);
+    lv_obj_set_width(s_ab_state, 936);
+    lv_label_set_long_mode(s_ab_state, LV_LABEL_LONG_MODE_DOTS);
+
+    /* 上传进度：只在 UPLOAD/VERIFY/DONE 时有意义，其余时候是 0，
+     * 但一直显示 —— 一会儿出现一会儿消失会让人分不清是没开始还是已经结束。 */
+    s_ab_bar = lv_bar_create(c);
+    lv_obj_remove_flag(s_ab_bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(s_ab_bar, 24, 190);
+    lv_obj_set_size(s_ab_bar, 936, 8);
+    lv_bar_set_range(s_ab_bar, 0, 100);
+    lv_bar_set_value(s_ab_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_radius(s_ab_bar, 4, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_ab_bar, lv_color_hex(0xE9E9EE), LV_PART_MAIN);
+    lv_obj_set_style_radius(s_ab_bar, 4, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_ab_bar, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
+
+    /* 操作提示：并进升级卡的底部 */
+    lv_obj_t *tip = mk_label(c);
+    lv_label_set_text(tip, i18n_t(AB_TIP));
+    lv_obj_set_style_text_font(tip, UI_F_SMALL, LV_PART_MAIN);
+    lv_obj_set_style_text_color(tip, lv_color_hex(C_SUB), LV_PART_MAIN);
+    lv_obj_set_width(tip, 936);
+    lv_label_set_long_mode(tip, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_pos(tip, 24, 214);
 }
 
 /* 设置主页：手机式的竖向单列。分组标题在卡片外（iOS 的做法），
@@ -2762,12 +3352,29 @@ static void build_settings(lv_obj_t *page)
     text(page, i18n_t(SET_ABOUT), UI_F_SMALL, C_SUB, 32, y);
     y += 24;
 
-    /* 名字改长（Automatic Firmware Update Tool）之后这张卡压到 76：
-     * 名字 20 号 + 版本 14 号，上下各留 10 px 就够，省下的高度留给下面的说明。 */
-    lv_obj_t *a = card(page, 20, y, 984, 76, 20);
-    text(a, APP_NAME, UI_F_BASE, C_TXT, 24, 10);
-    text(a, APP_VERSION, UI_F_SMALL, C_SUB, 24, 44);
-    y += 76 + 16;
+    /* 名字很长（Automatic Firmware Update Tool），但一行放得下：名字 BASE 22 px
+     * 约 330 px，版本只有 6 个字符，右边对齐在箭头左侧就够，不必再分两行。
+     * 高度用 64 —— 和 WiFi 那种标准行一致，名字在行内垂直居中。 */
+    lv_obj_t *a = card(page, 20, y, 984, 64, 20);
+    /* 整张卡可点：点进去是本机固件升级页（设备信息 + 热点 + 网页上传）。
+     * 按压反馈沿用列表行那套（整块变浅灰 + 圆角），和 WiFi 的行一致。 */
+    lv_obj_add_flag(a, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(a, about_open_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_set_style_radius(a, 16, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(a, lv_color_hex(0xE9E9EE), LV_STATE_PRESSED);
+
+    lv_obj_t *nm = text(a, APP_NAME, UI_F_BASE, C_TXT, 0, 0);
+    lv_obj_align(nm, LV_ALIGN_LEFT_MID, 24, 0);
+
+    /* 版本放右侧当"取值"，和本页其它行（语言、WiFi）的右对齐取值一致；
+     * 右移 48 是给箭头留位置（箭头贴在 -24）。 */
+    lv_obj_t *vr = text(a, APP_VERSION, UI_F_SMALL, C_SUB, 0, 0);
+    lv_obj_align(vr, LV_ALIGN_RIGHT_MID, -48, 0);
+
+    lv_obj_t *ar = text(a, ">", UI_F_SMALL, C_LINE, 0, 0);
+    lv_obj_align(ar, LV_ALIGN_RIGHT_MID, -24, 0);
+
+    y += 64 + 16;
 
     /* ---- 说明 ---- */
     lv_obj_t *h = card(page, 20, y, 984, 64, 20);
@@ -2791,6 +3398,46 @@ static void build_lang(lv_obj_t *page)
 }
 
 /* ---------------- 刷新 ---------------- */
+
+/* 升级完成 → 重启前那 2.5 秒的过渡画面。
+ *
+ * 为什么要它：校验通过后设备不会立刻复位（OTA_REBOOT_MS = 2.5 s，留给浏览器
+ * 渲染"校验通过"）。这期间如果什么都不做，用户看到的是进度条停在 100% 的
+ * 旧界面，紧接着屏幕突然一黑（重启前会关背光）—— 像卡死之后被拔电。
+ * 加一层遮罩 + 一个转圈，这段时间就有明确交代：它在重启，不是死了。
+ *
+ * 只建一次：refresh_cb 每 400 ms 都会进 DONE 分支，靠 s_ab_mask 判空挡住。 */
+static void ab_reboot_mask(void)
+{
+    if (s_ab_mask != NULL || s_page[APP_ABOUT] == NULL) {
+        return;
+    }
+
+    /* 挂 lv_layer_top()，不要挂在页面上。
+     *
+     * 状态栏 s_sb 是 scr 的直属子对象，还被 lv_obj_move_to_index(-1) 压在
+     * 所有页面之上（见 build_status_bar）。遮罩如果建在页面里，就只盖得住
+     * 页面本身 —— 右上角网线 / WiFi 那两个图标仍然全亮，看着就像"重启时
+     * 图标没灭干净"。挂到 top layer 才能真正压住一切（页面、状态栏、浮层）。
+     *
+     * 且不透明：半透明会留个暗影，一样是没灭干净。这一层出现后设备只剩
+     * 2.5 s 寿命，页面内容看不看得见都无所谓，转圈 + "正在重启"足够。 */
+    lv_obj_t *m = plain(lv_layer_top());
+    lv_obj_set_pos(m, 0, 0);
+    lv_obj_set_size(m, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_bg_color(m, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(m, LV_OPA_COVER, LV_PART_MAIN);
+    /* 盖住整屏之后旧控件就点不到了，这里再显式拦一次点击 */
+    lv_obj_add_flag(m, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *sp = spin_create(m, 64, 6);
+    lv_obj_align(sp, LV_ALIGN_CENTER, 0, -38);
+
+    lv_obj_t *t = text(m, i18n_t(ST_REBOOTING), UI_F_BASE, 0xFFFFFF, 0, 0);
+    lv_obj_align(t, LV_ALIGN_CENTER, 0, 46);
+
+    s_ab_mask = m;
+}
 
 /* OTA 状态 → 界面文字。中英文都在 i18n 表里，这里只做状态到 ID 的映射。 */
 static const char *state_txt(ota_state_t s)
@@ -2901,6 +3548,23 @@ static void refresh_cb(lv_timer_t *t)
         }
         if (s_w_scan_lbl != NULL) {
             set_txt(s_w_scan_lbl, i18n_t(net_wifi_scanning() ? W_SCANNING : W_SCAN));
+        }
+
+        /* 扫描中：列表让位给转圈。两者互斥（参考实现同样如此），
+         * 照旧先比标志位再动对象 —— 每 400 ms 无脑 add/remove 会持续
+         * 触发无效区重绘，就是"主页一直闪"那个老毛病。 */
+        if (s_w_spin != NULL && s_w_list != NULL) {
+            const bool scan = net_wifi_scanning();
+            const bool spin_shown = !lv_obj_has_flag(s_w_spin, LV_OBJ_FLAG_HIDDEN);
+            if (spin_shown != scan) {
+                if (scan) {
+                    lv_obj_remove_flag(s_w_spin, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_add_flag(s_w_list, LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    lv_obj_add_flag(s_w_spin, LV_OBJ_FLAG_HIDDEN);
+                    lv_obj_remove_flag(s_w_list, LV_OBJ_FLAG_HIDDEN);
+                }
+            }
         }
 
         /* "断开"只在有意义的状态下露出来。用 has_flag 比对再动对象：
@@ -3228,6 +3892,105 @@ static void refresh_cb(lv_timer_t *t)
          * 设备数量在桌面和升级页都看得到，升级进度在升级页更准，
          * CPU 占用率属于开发期数据，日常没人看。 */
     }
+
+    /* ---- 关于页 / 本机固件升级 ---- */
+    /* 兜底：不在关于页就别继续黑屏。正常升级中返回键是被拦住的（见
+     * page_back），这条只是防止以后动了导航逻辑把屏留在黑着没人恢复。 */
+    if (s_ab_blank && s_cur != APP_ABOUT) {
+        s_ab_blank = false;
+        bsp_display_brightness_set(s_bright);
+    }
+
+    if (s_cur == APP_ABOUT) {
+        /* 自愈：页面还在这儿，热点就该在。启动任务有可能因为"进出关于页太快"
+         * 自己收尾退出（见 ota_server.c 里的 s_want_on），这里补一次启动，
+         * 免得页面永远停在"正在启动热点…"。start() 是幂等的，已经在跑就只
+         * 表达一下意愿，不会重复建任务。 */
+        if (ota_server_state() == OTA_SRV_IDLE) {
+            ota_server_start();
+        }
+
+        const ota_srv_state_t st  = ota_server_state();
+        const ota_srv_err_t   err = ota_server_error();
+        const int             pct = ota_server_progress();
+
+        /* ---- 上传/校验期间熄屏，遮住 flash 写造成的花屏 ----
+         *
+         * 屏的 framebuffer 是 1024x600 RGB565 = 1.2 MB，内部 RAM 装不下，
+         * 只能放 PSRAM（见 bsp_display.c 的 num_fbs=1）。而 P4 的 PSRAM 与
+         * flash 共用 MSPI：每调一次 esp_ota_write，IDF 都要关 cache 去操作
+         * flash，这段时间 DSI 从 PSRAM 取帧会被整段堵住，帧补不上 → 屏幕
+         * 花一下。1.6 MB 镜像约 50 次写（32 KB 一块，见 ota_server.c 的
+         * OTA_BUF_SIZE），攒大块只能把"一直抽"降到"偶尔顿"，消不掉 ——
+         * 只要 framebuffer 还在 PSRAM，写 flash 就一定会闪。
+         *
+         * 所以干脆把背光关掉：面板还在扫，但用户看不见；失败、取消或
+         * 校验通过立刻恢复成用户设定的亮度（s_bright）。升级时用户看的是
+         * 手机上的进度条，屏黑着不影响任何操作。 */
+        const bool ab_busy = (st == OTA_SRV_UPLOAD || st == OTA_SRV_VERIFY);
+        if (ab_busy != s_ab_blank) {
+            s_ab_blank = ab_busy;
+            bsp_display_brightness_set(ab_busy ? 0 : s_bright);
+            ESP_LOGI(TAG, "升级%s：%s", ab_busy ? "开始" : "结束",
+                     ab_busy ? "关背光遮住 flash 写导致的闪屏" : "背光恢复");
+        }
+
+        /* 签名 = 状态 | 错误 | 进度。三者都没变就一个字都不写 —— 这一页
+         * 在等手机连接的几分钟里是完全静止的，不该每 400 ms 重排一次文字。
+         *
+         * 熄屏期间（ab_busy）一个字都不用写：用户看不见，而每次局部重绘都要
+         * 往 PSRAM 里的 framebuffer 写数据，和 flash 写抢同一条 MSPI，纯属
+         * 自己踩自己。状态一变 sig 必变，升级结束那一下会把最终画面一次画全。 */
+        const int sig = ((int)st << 20) | ((int)err << 12) | pct;
+        if (sig != s_ab_shown && !ab_busy) {
+            s_ab_shown = sig;
+
+            const char *txt;
+            uint32_t    col = C_SUB;
+
+            switch (st) {
+            case OTA_SRV_STARTING: txt = i18n_t(AB_ST_STARTING); break;
+            case OTA_SRV_WAIT:     txt = i18n_t(AB_ST_WAIT);     break;
+            case OTA_SRV_UPLOAD:   txt = i18n_t(AB_ST_UPLOAD);   break;
+            case OTA_SRV_VERIFY:   txt = i18n_t(AB_ST_VERIFY);   break;
+            case OTA_SRV_DONE:
+                txt = i18n_t(AB_ST_DONE);
+                col = C_GREEN;
+                /* 校验通过之后还有 2.5 s 才复位，这期间盖一层"正在重启"遮罩 */
+                ab_reboot_mask();
+                break;
+            case OTA_SRV_FAIL:
+                switch (err) {
+                case OTA_SRV_ERR_AP:      txt = i18n_t(AB_ERR_AP);      break;
+                case OTA_SRV_ERR_HTTP:    txt = i18n_t(AB_ERR_HTTP);    break;
+                case OTA_SRV_ERR_NO_PART: txt = i18n_t(AB_ERR_NO_PART); break;
+                case OTA_SRV_ERR_BEGIN:   txt = i18n_t(AB_ERR_BEGIN);   break;
+                case OTA_SRV_ERR_WRITE:   txt = i18n_t(AB_ERR_WRITE);   break;
+                case OTA_SRV_ERR_IMAGE:   txt = i18n_t(AB_ERR_IMAGE);   break;
+                default:                  txt = i18n_t(AB_ST_FAIL);     break;
+                }
+                col = C_RED;
+                break;
+            case OTA_SRV_IDLE:
+            default:
+                txt = i18n_t(AB_ST_STARTING);
+                break;
+            }
+
+            set_txt(s_ab_state, txt);
+            /* 颜色只在真变时才写。sig 里带了进度，上传时每涨 1% 都会进这个
+             * 分支；无条件 set_style 会让状态行跟着重绘一次，纯粹是浪费 ——
+             * 升级期间 flash 操作本来就在抢显示带宽，能省一次是一次。 */
+            if (col != s_ab_col) {
+                s_ab_col = col;
+                lv_obj_set_style_text_color(s_ab_state, lv_color_hex(col), LV_PART_MAIN);
+            }
+            /* 热点名和地址在 start() 里才生成，跟着状态一起刷一次就够 */
+            set_txt(s_ab_ssid, ota_server_ssid());
+            set_txt(s_ab_url, ota_server_url());
+            lv_bar_set_value(s_ab_bar, pct, LV_ANIM_OFF);
+        }
+    }
 }
 
 /* ---------------- 组装 ---------------- */
@@ -3334,6 +4097,10 @@ static void build_all(void)
     header(s_page[APP_WIFI], i18n_t(W_WIFI), NULL);
     build_wifi(s_page[APP_WIFI]);
 
+    /* 关于子页：应用信息 + 本机固件升级（进页面才开热点） */
+    header(s_page[APP_ABOUT], i18n_t(SET_ABOUT), NULL);
+    build_about(s_page[APP_ABOUT]);
+
     /* 状态栏最后创建：屏幕的最后一个子对象 → 永远画在页面之上 */
     build_status_bar(scr);
 }
@@ -3391,7 +4158,27 @@ static void ui_app_rebuild(void)
     s_w_scan_lbl   = NULL;
     s_w_disc       = NULL;
     s_w_list       = NULL;
+    s_w_spin       = NULL;
     s_set_wifi_val = NULL;
+
+    /* 关于页（本机升级）：label 全换了，判重签名也要归位。
+     * s_ab_mask 挂在 lv_layer_top() 上，lv_obj_clean(screen) 清不到它 ——
+     * 必须显式删掉。只清指针的话它会一直盖在屏幕上，而且挡掉所有触摸。 */
+    s_ab_ssid      = NULL;
+    s_ab_url       = NULL;
+    s_ab_state     = NULL;
+    s_ab_bar       = NULL;
+    if (s_ab_mask != NULL) {
+        lv_obj_delete(s_ab_mask);
+    }
+    s_ab_mask      = NULL;
+    s_ab_col       = 0xFFFFFFFFu;   /* 新 label，颜色要重写一次 */
+    s_ab_shown     = -1;
+    /* 连接遮罩同理挂在 lv_layer_top() 上，lv_obj_clean(screen) 清不到，
+     * 必须显式拆掉：不拆的话 wifi_modal_open() 永远为真，整机侧滑返回
+     * 永久失效，而且 100 ms 轮询定时器会一直活到下次开机。 */
+    conn_teardown();
+    s_cn_from_pw   = false;
     close_password();
     s_pw_modal     = NULL;
     s_pw_ta        = NULL;
@@ -3427,14 +4214,16 @@ esp_err_t ui_app_start(void)
      * 建完再改只能整页重建。 */
     i18n_init();
 
-    /* 亮度同理：bsp_display_init 上电时把背光点到了 100%，
-     * 这里读回用户上次设的档位覆盖掉（LEDC 已就绪）。 */
+    /* 亮度：只读回用户上次设的档位，**先不点**。
+     * bsp_display_init() 现在也不点背光，要等到首帧画进 FB 之后（函数末尾）
+     * 才一起点亮 —— 否则会先露出一屏 PSRAM 里的随机像素，就是开机那片蓝。 */
     bright_load();
-    bsp_display_brightness_set(s_bright);
 
     /* 超时必须给非 0：lvgl_port_lock(0) 是"不等待"，会直接失败 */
     if (!bsp_display_lock(5000)) {
         ESP_LOGE(TAG, "5 秒内拿不到 LVGL 锁");
+        /* 界面没起来也得让屏亮，否则跟死机没区别 */
+        bsp_display_brightness_set(s_bright);
         return ESP_FAIL;
     }
 
@@ -3455,7 +4244,17 @@ esp_err_t ui_app_start(void)
         lv_display_add_event_cb(disp, disp_flush_stat_cb, LV_EVENT_FLUSH_START, NULL);
     }
 
+    /* 首帧立刻渲染进 FB，然后才解锁、点亮背光。
+     * 顺序反过来（先点背光再画）就会先看到一片蓝 —— 那是 PSRAM 里 FB 的
+     * 上电随机值，不是画面。lv_refr_now 在锁内同步跑完这一帧，返回时
+     * FB 已经是完整的首屏了。 */
+    lv_refr_now(NULL);
+
     bsp_display_unlock();
+
+    /* 等最后一次 DMA 把脏区真正搬进面板，再开背光（30 ms 是留的余量） */
+    vTaskDelay(pdMS_TO_TICKS(30));
+    bsp_display_brightness_set(s_bright);
 
     ESP_LOGI(TAG, "界面就绪：桌面 + 设备 / 升级 / 信息 / 设置（%s，400 ms 刷新）",
              i18n_lang() == LANG_ZH ? "中文" : "English");

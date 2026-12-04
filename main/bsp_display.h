@@ -54,6 +54,17 @@ extern "C" {
 #define BSP_UI_SWAP_XY          0
 
 /**
+ * @brief 尽早点灭背光（app_main 的第一行就该调）。
+ *
+ * 复位后引脚是高阻，板上背光使能电路会把它顶成高电平，面板在收到第一帧
+ * DSI 数据前就亮了 —— 那就是开机瞬间那一片蓝（面板无信号时的默认底色）。
+ * 这里只把引脚钉成输出低电平，不等 LEDC，也不动 DSI/LVGL。
+ *
+ * @note 之后 bsp_display_init() 里的 LEDC 会把同一引脚接管，重复调无害。
+ */
+esp_err_t bsp_display_backlight_early_off(void);
+
+/**
  * @brief 初始化背光、DSI、面板、触摸，并把显示与输入设备挂到 LVGL。
  * @note  内部会初始化 LVGL 端口任务；调用前不要自己调 lv_init()。
  */

@@ -8,7 +8,7 @@
  *
  * 初始化顺序不能变：
  *   LEDC 背光(占空比先 0) -> DSI PHY LDO 上电 -> DSI 总线 -> DBI -> 面板复位/初始化
- *   -> LVGL 端口 -> 挂显示 -> 挂触摸 -> 最后再把背光拉亮
+ *   -> LVGL 端口 -> 挂显示 -> 挂触摸 -> 背光保持熄灭（等 ui_app_start 首帧后点亮）
  * 顺序错最典型的表现是白屏或花屏（PHY 没上电就建总线）。
  */
 #include <inttypes.h>
@@ -18,6 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/i2c_master.h"
 
@@ -245,6 +246,32 @@ static const jd9165_lcd_init_cmd_t s_lcd_cmd[] = {
 /* ---------------- 背光 ---------------- */
 
 static int s_bright_percent = 100;   /* 当前背光档位，bl dc off 时用来恢复 */
+
+/* 尽早点灭背光。要在 app_main 的第一行调 —— 那时引脚还没被任何驱动配置过。
+ *
+ * 为什么需要这个：复位后 GPIO 是输入态（高阻），板上的背光使能电路把引脚
+ * 顶成高电平，于是面板在还没收到任何 DSI 数据时就亮了，显示的正是面板
+ * "无信号"时的默认底色 —— 也就是开机那一片蓝。这段蓝一直持续到
+ * bsp_display_init() 配置 LEDC 为止，而它排在以太网、WiFi、SD 卡之后，
+ * 少则几百毫秒、多则一两秒。
+ *
+ * 这里不碰 LEDC，只把引脚钉成输出低电平，把蓝缩到"复位到 app_main"之间
+ * （也就是 bootloader 那段时间，应用代码管不到）。之后 backlight_init()
+ * 会把同一个引脚接管给 LEDC，两者不冲突。
+ */
+esp_err_t bsp_display_backlight_early_off(void)
+{
+    const gpio_config_t cfg = {
+        .pin_bit_mask = 1ULL << BSP_LCD_BACKLIGHT_GPIO,
+        .mode         = GPIO_MODE_OUTPUT,
+        .pull_up_en   = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type    = GPIO_INTR_DISABLE,
+    };
+    ESP_RETURN_ON_ERROR(gpio_config(&cfg), TAG, "背光引脚配置失败");
+    ESP_RETURN_ON_ERROR(gpio_set_level(BSP_LCD_BACKLIGHT_GPIO, 0), TAG, "背光拉低失败");
+    return ESP_OK;
+}
 
 static esp_err_t backlight_init(void)
 {
@@ -760,9 +787,16 @@ esp_err_t bsp_display_init(void)
         ESP_LOGW(TAG, "无触摸输入，界面仅显示");
     }
 
-    ESP_RETURN_ON_ERROR(bsp_display_brightness_set(100), TAG, "背光点亮失败");
+    /* 这里**故意不点背光**。
+     *
+     * 走到这一步 DSI 已经开始扫描 framebuffer 了，但 FB 里是 PSRAM 上电后的
+     * 随机内容；这时候把背光点亮，用户看到的就是开机瞬间那一片蓝/花。
+     * 背光交给 ui_app_start()：等首帧真正画进 FB 之后再点。
+     *
+     * 代价是"显示就绪"到"界面出现"之间屏幕是黑的 —— 它本来就是黑的
+     * （bootloader 阶段背光也没开），比露一屏随机像素强得多。 */
     s_ready = true;
-    ESP_LOGI(TAG, "显示就绪");
+    ESP_LOGI(TAG, "显示就绪（背光等首帧画完再点亮）");
     return ESP_OK;
 }
 

@@ -21,6 +21,7 @@
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_eth.h"
+#include "esp_ota_ops.h"    /* 新固件首次启动的"确认有效"（取消回滚） */
 #include "esp_system.h"
 #include "esp_timer.h"      /* esp_timer_get_time：DHCP 自愈重试的限频时间戳 */
 #include "nvs_flash.h"      /* 界面语言偏好持久化 */
@@ -182,6 +183,15 @@ static void monitor_task(void *arg)
 
 void app_main(void)
 {
+    /* 第一件事：把背光钉死。
+     *
+     * 复位后 GPIO23 是高阻，板上电路把它顶成高 → 背光亮着，而面板/DSI 还
+     * 没初始化，屏上就是"无信号"的那片蓝。display 初始化排在以太网、WiFi、
+     * SD 卡之后（几百毫秒到一两秒），这段时间本来全是蓝的。
+     * 提前到 app_main 第一行，蓝只剩 bootloader 那一段（应用代码管不到）。
+     * 详见 bsp_display_backlight_early_off() 的注释。 */
+    (void)bsp_display_backlight_early_off();
+
     ESP_LOGI(TAG, "===== ESP32-P4 Ethernet OTA 工具 / DHCP Server POC =====");
     ESP_LOGI(TAG, "PHY=IP101 addr=%d MDC=GPIO%d MDIO=GPIO%d nRST=GPIO%d",
              APP_PHY_ADDR, APP_ETH_MDC_GPIO, APP_ETH_MDIO_GPIO, APP_PHY_RST_GPIO);
@@ -261,6 +271,27 @@ void app_main(void)
 
     xTaskCreate(monitor_task, "eth_monitor", 4096, net_eth_netif(),
                 tskIDLE_PRIORITY + 3, NULL);
+
+    /* 9) 确认这次启动的固件是好的（CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE）。
+     *
+     * 本机 OTA 刷进来的固件第一次启动时处于 ESP_OTA_IMG_PENDING_VERIFY：
+     * 跑到这里说明 NVS、时钟、TF、固件仓库、WiFi、以太网、显示全部初始化过
+     * 一遍没崩，才敢把这颗"待确认"标记落实。不确认的话下次重启 bootloader
+     * 会自动回滚到上一个槽 —— 那是给真正起不来的固件兜底的，不是给正常
+     * 启动的固件用的。
+     *
+     * 成功路径上是空操作（不是 PENDING 状态时返回 ESP_ERR_INVALID_STATE），
+     * 所以每次开机调用都安全。 */
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (running != NULL) {
+        esp_ota_img_states_t ost = ESP_OTA_IMG_UNDEFINED;
+        if (esp_ota_get_state_partition(running, &ost) == ESP_OK &&
+            ost == ESP_OTA_IMG_PENDING_VERIFY) {
+            esp_err_t ok = esp_ota_mark_app_valid_cancel_rollback();
+            ESP_LOGI(TAG, "新固件首次启动，确认有效（%s，槽 %s）",
+                     esp_err_to_name(ok), running->label);
+        }
+    }
 
     ESP_LOGI(TAG, "等待 PC 接入：插网线 → PC 网卡设为自动获取 IP");
     ESP_LOGI(TAG, "PC 侧验证：ipconfig /all 里 \"DHCP 服务器\" 应为 %d.%d.%d.%d",

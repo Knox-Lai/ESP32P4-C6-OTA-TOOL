@@ -16,6 +16,7 @@ idf_component_register(
          "ota_frame.c"
          "ota_image.c"
          "ota_proto.c"
+         "ota_server.c"
          "ota_sha256.c"
          "ota_shell.c"
          "sys_clock.c"
@@ -59,6 +60,9 @@ idf_component_register(
     # SHA-256 是自己实现的（ota_sha256.c），不引入 mbedtls：
     # IDF 6.x 是 mbedtls 4.x，`mbedtls/sha256.h` 已删除，只剩 PSA 一套，
     # 为一个整包摘要去初始化 PSA 不值得，也会把组件依赖面扩大。
+    # 本机 OTA（ota_server.c）：
+    #   esp_http_server : 内嵌升级网页与 POST /upload
+    #   app_update      : esp_ota_begin/write/end/set_boot_partition（分区表已改双槽）
     # spi_flash：esp_flash_get_size() 读本机 Flash 实际容量（信息页显示）
     # 阶段 9 TF 卡（bsp_sdcard.c）：
     #   esp_driver_sdmmc : SDMMC 主机驱动（SDMMC_HOST_DEFAULT / 槽位配置）
@@ -75,4 +79,5 @@ idf_component_register(
              esp_lcd esp_lcd_jd9165 esp_lcd_touch esp_lcd_touch_gt911
              esp_lvgl_port lvgl esp_driver_ledc esp_driver_i2c esp_hw_support
              spi_flash esp_driver_sdmmc sdmmc fatfs wear_levelling esp_wifi
+             esp_http_server app_update
 )

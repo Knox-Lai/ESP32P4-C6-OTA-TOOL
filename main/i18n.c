@@ -25,7 +25,10 @@ static const char *TAG = "i18n";
 static ui_lang_t s_lang = LANG_EN;
 
 /* clang-format off */
-static const char *const k_str[I18N_STR_MAX][2] = {
+/* 尺寸由初始化列表**自动推导**，下面再用 _Static_assert 和枚举数量对齐：
+ * 写成 [I18N_STR_MAX][2] 时，少写一条只会静默补 NULL（运行时 i18n_t 返回
+ * NULL 再被 lv_label_set_text 接住就崩），编译器一声不响。 */
+static const char *const k_str[][2] = {
 /*                        English                                    中文 */
 /* S_BACK            */ { "< Back",                                  "< 返回" },
 /* S_DEV_COUNT       */ { "%d device%s",                              "%d 台设备" },
@@ -122,7 +125,7 @@ static const char *const k_str[I18N_STR_MAX][2] = {
 
 /* H_SYS_STATUS      */ { "SYSTEM",                                   "系统状态" },
 /* H_CPU             */ { "CPU",                                      "CPU" },
-/* H_MEM             */ { "MEMORY",                                   "内存" },
+/* H_MEM             */ { "INTERNAL RAM",                              "内部 RAM" },
 /* H_TF              */ { "TF CARD",                                  "TF 卡" },
 /* H_TF_NONE         */ { "not inserted",                             "未插入" },
 
@@ -171,7 +174,37 @@ static const char *const k_str[I18N_STR_MAX][2] = {
 
 /* 长按已知网络 → 确认删除（框里再显示 SSID，所以标题只说"忘记网络"） */
 /* W_FORGET_TITLE    */ { "Forget network",                            "忘记网络" },
+
+/* ---- 设置 → 关于 → 本机固件升级 ---- */
+/* AB_DEVICE         */ { "DEVICE",                                     "设备信息" },
+/* AB_VERSION        */ { "current version",                            "当前版本" },
+/* AB_PRODUCT        */ { "product",                                    "产品名称" },
+/* AB_SELF_OTA       */ { "LOCAL UPDATE",                               "本机固件升级" },
+/* AB_AP_SSID        */ { "hotspot",                                    "无线热点" },
+/* AB_AP_PASS        */ { "password",                                   "热点密码" },
+/* AB_AP_URL         */ { "web page",                                   "网页地址" },
+/* AB_ST_STARTING    */ { "starting hotspot...",                        "正在启动热点…" },
+/* AB_ST_WAIT        */ { "waiting for phone...",                       "等待手机连接…" },
+/* AB_ST_UPLOAD      */ { "receiving firmware...",                      "正在接收固件…" },
+/* AB_ST_VERIFY      */ { "verifying image...",                         "正在校验固件…" },
+/* AB_ST_DONE        */ { "done, rebooting...",                         "升级完成，正在重启…" },
+/* AB_ST_FAIL        */ { "update failed",                              "升级失败" },
+/* AB_ERR_AP         */ { "hotspot failed: WiFi unavailable",           "热点启动失败：WiFi 不可用" },
+/* AB_ERR_HTTP       */ { "web server failed",                          "网页服务启动失败" },
+/* AB_ERR_NO_PART    */ { "no OTA slot available",                      "没有可用的 OTA 分区" },
+/* AB_ERR_BEGIN      */ { "cannot open OTA slot",                       "无法打开 OTA 分区" },
+/* AB_ERR_WRITE      */ { "write failed, try again",                    "写入失败，请重试" },
+/* AB_ERR_IMAGE      */ { "invalid image, not for this device",         "固件不匹配本机" },
+/* AB_TIP            */ { "Join the hotspot, open the address above in a phone browser, pick the .bin file and upload. Do not power off during the update.",
+                         "手机连上热点后，用浏览器打开上面的地址，选择 .bin 固件上传。升级过程中请勿断电。" },
+/* W_UNNAMED         */ { "(no name)",                                  "(无名称)" },
 };
+/* clang-format on */
+
+/* 条目数必须和 i18n.h 里的枚举一一对应。漏一条 → 编译期就报，
+ * 而不是等到运行时 lv_label_set_text(NULL)。 */
+_Static_assert(sizeof(k_str) / sizeof(k_str[0]) == I18N_STR_MAX,
+               "i18n 表条目数与 i18n_str_t 不一致（加文案时漏了某一条）");
 /* clang-format on */
 
 void i18n_init(void)

@@ -191,6 +191,33 @@ typedef enum {
     /* 忘记单个已知网络的确认框（长按列表行触发） */
     W_FORGET_TITLE,       /* "忘记网络" */
 
+    /* 设置 → 关于 → 本机固件升级（ota_server）。
+     * 追加在末尾：枚举前面任何一条移动都会让 i18n.c 的顺序表整体错位。 */
+    AB_DEVICE,            /* 卡片标题"设备信息"（本机升级页没用到，留着给以后的设备页） */
+    AB_VERSION,           /* "当前版本" —— 关于页最重要的一行 */
+    AB_PRODUCT,           /* "产品名称"（右侧是 APP_NAME）；MAC 那行复用 DT_MAC */
+    AB_SELF_OTA,          /* 卡片标题"本机固件升级" */
+    AB_AP_SSID,           /* "无线热点" */
+    AB_AP_PASS,           /* "热点密码" */
+    AB_AP_URL,            /* "网页地址" */
+    AB_ST_STARTING,       /* 正在启动热点… */
+    AB_ST_WAIT,           /* 等待手机连接… */
+    AB_ST_UPLOAD,         /* 正在接收固件… */
+    AB_ST_VERIFY,         /* 正在校验固件… */
+    AB_ST_DONE,           /* 升级完成，正在重启… */
+    AB_ST_FAIL,           /* 升级失败 */
+    AB_ERR_AP,            /* 热点起不来（WiFi 硬件不可用） */
+    AB_ERR_HTTP,          /* 网页服务起不来 */
+    AB_ERR_NO_PART,       /* 没有可用的 OTA 分区 */
+    AB_ERR_BEGIN,         /* 无法打开 OTA 分区 */
+    AB_ERR_WRITE,         /* 写入失败 */
+    AB_ERR_IMAGE,         /* 镜像校验失败 */
+    AB_TIP,               /* 底部操作提示（两行） */
+
+    /* SSID 显示兜底：网络名是任意字节串，字库画不出来时折叠成 '?'，
+     * 整串都画不出来或是空串时用这一条，别让界面留一片空白。 */
+    W_UNNAMED,            /* "(no name)" / "(无名称)" */
+
     I18N_STR_MAX
 } i18n_str_t;
 
@@ -242,6 +269,10 @@ typedef enum {
 #define ICO_LANG_ZH     "\xEE\xAF\xA2"   /* ebe2 中文        */
 #define ICO_BRIGHT      "\xEE\x9A\x9B"   /* e69b brightness1（太阳左半填充，24 px 下比空心的 e698 更有分量） */
 #define ICO_WIFI        "\xEE\x9F\xA0"   /* e7e0 wifi（状态栏 / 设置里的 WiFi 行） */
+#define ICO_LOCK        "\xF3\xB0\x83\x89"   /* f00c9 suoding（锁定，加密网络标记）
+                                              * 注意是 4 字节 UTF-8：这个码位在**补充私有区**
+                                              * （U+F00C9），超出 BMP，不在 e6xx-ecxx 那一段。
+                                              * gen_fonts.py 里要单独 --range 0xF00C9 补进字库。 */
 
 /* e6a1-e6a4：状态栏用的 4 档信号强度字形，由设计稿的 4 个 SVG
  * （design/icon/a-wifixinhaoqiangdu1..4.svg）生成，见 tools/fontgen/gen_fonts.py。

@@ -1,5 +1,7 @@
 # ---- 构建产物 ----
 build/
+# tools/pack_flash.py 的输出（每次编译都会重新生成，不入库）
+dist/
 
 # ---- IDF 组件管理器拉取的依赖（idf.py reconfigure 可重新下载，218 MB）----
 managed_components/

@@ -8,14 +8,31 @@
 #      开发板自带 ethernet 示例同样用 0x10000，不是随意定的。
 #   2. app 分区起始必须按 0x10000 对齐。
 #
-# 阶段 8 起引入 LVGL 9.5 + esp_lvgl_port，镜像从 389 KB 涨到 2.5~3.5 MB，
-# 原来 3 MB 的 factory 会不够，因此调整为 6 MB，storage 留 8 MB。
+# 阶段 8 起引入 LVGL 9.5 + esp_lvgl_port，镜像从 389 KB 涨到 2.5~3.5 MB。
+# 阶段 11 起要支持**本机 OTA**（浏览器上传 .bin 给自己刷机），必须有 A/B 两个
+# app 槽，因此去掉 factory，改成 ota_0 / ota_1：
+#   - 没有 factory 时，otadata 为空/损坏，bootloader 会回落到 ota_0；
+#   - 每次升级写"当前没在跑"的那个槽（esp_ota_get_next_update_partition），
+#     刷坏了还能从上一次的槽启动，配合 rollback 不会变砖。
 #
 # 布局（分区表本身占 0x10000 ~ 0x11000）：
 #   0x11000   24K   nvs
-#   0x17000    4K   phy_init
-#   0x20000    6M   factory   —— 应用本体（LVGL + UI）
-#   0x620000   8M   storage   —— 固件仓库（.fwp），阶段 7 使用
+#   0x17000    8K   otadata   —— 两个 OTA 槽的选择记录（IDF 固定 0x2000）
+#   0x19000    4K   phy_init
+#   0x20000    3M   ota_0     —— 应用本体（原来是 factory，起始地址不变）
+#   0x320000   3M   ota_1
+#   0x620000   8M   storage   —— 固件仓库（.fwp），偏移刻意保持不变
+#
+# 为什么 storage 一点不动、两个槽只给 3 MB：
+#   16 MB 总量里 storage 占 8 MB，剩下 8 MB 要装两份 app。把槽做成 3.75 MB
+#   就得把 storage 往后挪，已入库的固件包会全部丢失并重新格式化 —— 不值得。
+#   当前镜像 1.5 MB，3 MB 有一倍余量，够跑很久。
+#
+# ⚠ 换这张表后**必须 erase-flash 一次**（或至少擦 0x17000 起 8 KB）：
+#   那段以前是 phy_init 的数据，现在被 otadata 占用，残留的随机内容会被
+#   bootloader 当成一条无效 otadata（有 CRC 兜底，不会选错槽，但仍建议擦干净）。
+#   nvs(0x11000) 和 storage(0x620000) 的偏移没变，WiFi 凭据、界面语言、
+#   已导入的固件包都不会丢。
 #
 # storage 用 fat 而不是 spiffs：
 #   fw_store 要把 1~4 MB 的 .fwp 写进去，spiffs 无目录、文件名上限 32 B、
@@ -25,6 +42,8 @@
 #
 # Name,     Type, SubType, Offset,    Size,      Flags
 nvs,        data, nvs,     0x11000,   0x6000,
-phy_init,   data, phy,     0x17000,   0x1000,
-factory,    app,  factory, 0x20000,   0x600000,
+otadata,    data, ota,     0x17000,   0x2000,
+phy_init,   data, phy,     0x19000,   0x1000,
+ota_0,      app,  ota_0,   0x20000,   0x300000,
+ota_1,      app,  ota_1,   0x320000,  0x300000,
 storage,    data, fat,     0x620000,  0x800000,

@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "esp_netif.h"   /* net_wifi_ap_netif()：给 DHCP option 114 用 */
 
 #ifdef __cplusplus
 extern "C" {
@@ -183,6 +184,39 @@ esp_err_t net_wifi_forget(void);
  *        内部要写 NVS，别在 LVGL 任务里直接调（用一次性任务包一层）。
  */
 esp_err_t net_wifi_forget_one(const char *ssid);
+
+/* ---------------- SoftAP（本机 OTA 的升级热点） ----------------
+ *
+ * 和 STA 共用同一个远程 esp_wifi 实例（P4 只有 C6 那一份射频），
+ * 所以必须走这里，不能由别的模块直接 esp_wifi_set_mode()——
+ * wifi_task 重建驱动时会把模式设回 STA，热点就没了。
+ */
+
+/**
+ * @brief 起升级热点。
+ * @param ssid  热点名，如 "WAC_OTA_TOOL_1A2B"
+ * @param pass  8 位以上走 WPA2；NULL 或不足 8 位 = 开放热点
+ * @note  驱动没起来会先拉起来（WiFi 开关关着也照样能开热点）；
+ *        模式切到 APSTA，STA 已有的连接保留。
+ *        热点固定 192.168.4.1，DHCP Server 由 AP netif 自带。
+ */
+esp_err_t net_wifi_ap_start(const char *ssid, const char *pass);
+
+/** @brief 关热点。开关本来是关的，会连驱动一起停掉。 */
+esp_err_t net_wifi_ap_stop(void);
+
+bool net_wifi_ap_active(void);
+
+/** @brief 热点网段里本机的地址（默认 "192.168.4.1"） */
+const char *net_wifi_ap_ip(void);
+
+/**
+ * @brief 热点对应的 netif（热点没起时返回 NULL）。
+ *
+ * 给 DHCP Server 的 option 114（Captive-Portal URI）用 —— 手机拿到这个
+ * 选项后会在连上热点时自己弹"登录到网络"，不用手输 192.168.4.1。
+ */
+esp_netif_t *net_wifi_ap_netif(void);
 
 /** @brief 状态变化回调。在 WiFi/IP 事件任务上下文被调用，只置标志，别碰 LVGL。 */
 typedef void (*net_wifi_cb_t)(void);
