@@ -5,25 +5,32 @@ idf_component_register(
          "bsp_sdcard.c"
          "dev_discovery.c"
          "dev_model.c"
+         "dev_rest.c"
          "dev_table.c"
-         "fw_pkg.c"
+         "fw_batch.c"
+         "fw_catalog.c"
+         "fw_md5.c"
+         "fw_manifest.c"
+         "fw_ota.c"
          "fw_store.c"
+         "fw_store_pick.c"
+         "fw_sync.c"
+         "fw_dl.c"
          "i18n.c"
          "net_dhcps.c"
          "net_eth.c"
          "net_wifi.c"
-         "ota_client.c"
          "ota_frame.c"
-         "ota_image.c"
-         "ota_proto.c"
          "ota_server.c"
-         "ota_sha256.c"
          "ota_shell.c"
          "sys_clock.c"
          "ui_app.c"
          # 生成的字库（tools/fontgen/gen_fonts.py 产出）：
          #   PingFang SC Regular 子集（16/22/30 px，中文）
-         #   SF Pro Text Regular 的 ASCII 子集（14/20/28 px，英文）
+         #   SF Pro Text Regular 的 ASCII 子集（14/20/28/34 px，英文）
+         #     —— 34 px 是 UI_TXT_XLARGE，只给详情页那两个 ASCII 字段用；
+         #        中文没有 36 px 档（全字库要多吃约 900 KB），靠 i18n.c 的
+         #        fallback 落到 zh_30。
          #   iconfont 子集
          # 改了 i18n.c 里的文案后必须重跑脚本，否则新字会直接显示成方块。
          "fonts/ui_font_zh_16.c"
@@ -32,6 +39,7 @@ idf_component_register(
          "fonts/ui_font_en_14.c"
          "fonts/ui_font_en_20.c"
          "fonts/ui_font_en_28.c"
+         "fonts/ui_font_en_34.c"
          "fonts/ui_icon_40.c"
          "fonts/ui_icon_24.c"
     INCLUDE_DIRS "."
@@ -70,6 +78,11 @@ idf_component_register(
     #   fatfs            : esp_vfs_fat_sdmmc_mount / esp_vfs_fat_info
     # 阶段 10 固件仓库（fw_store.c）：
     #   wear_levelling   : esp_vfs_fat_spiflash_mount_rw_wl（storage 分区 FAT + WL）
+    # REST 设备发现（dev_rest.c）：
+    #   mdns             : mdns_init / mdns_query_ptr / mdns_query_a，查 _easylink._tcp
+    #   esp_http_client  : POST /device，读设备信息 JSON
+    # 注意：IDF 6.1 已移除内置 cJSON 组件，/device 的顶层字段由 dev_rest.c
+    #       自己按 key 提取，不引入第三方 JSON 库。
     # WiFi（net_wifi.c）：
     #   esp_wifi         : esp_wifi.h / esp_wifi_default.h。P4 上没有本地射频，
     #                      该组件按 CONFIG_ESP_WIFI_REMOTE_LIBRARY_HOSTED 编译成
@@ -80,4 +93,11 @@ idf_component_register(
              esp_lvgl_port lvgl esp_driver_ledc esp_driver_i2c esp_hw_support
              spi_flash esp_driver_sdmmc sdmmc fatfs wear_levelling esp_wifi
              esp_http_server app_update
+             mdns esp_http_client
+             # fw_sync.c：esp_tls_errors.h 里的 ESP_ERR_ESP_TLS_BASE 系列码，用来把
+             # "DNS 失败 / 连不上 / 超时 / 证书握手失败"分开报给现场。
+             # 它是 esp_http_client 的私有依赖，不会传播，必须自己写。
+             esp-tls
+             # fw_sync.c 用 esp_crt_bundle_attach() 走系统根证书拉清单（HTTPS）
+             mbedtls
 )

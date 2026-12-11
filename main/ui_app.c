@@ -44,13 +44,15 @@
 #include "bsp_display.h"
 #include "bsp_sdcard.h"
 #include "dev_table.h"
+#include "fw_batch.h"
+#include "fw_catalog.h"
+#include "fw_dl.h"
+#include "fw_manifest.h"    /* fw_ver_from_name / fw_ver_cmp：升级页的版本对比 */
+#include "fw_store.h"
 #include "i18n.h"
 #include "net_dhcps.h"
 #include "net_eth.h"
 #include "net_wifi.h"
-#include "ota_client.h"
-#include "ota_image.h"
-#include "ota_proto.h"
 #include "ota_server.h"     /* 本机 OTA：设置 → 关于 → 固件升级 */
 #include "ui_app.h"
 
@@ -68,6 +70,9 @@ static const char *TAG = "ui";
 #define C_CARD       0xFFFFFF
 #define C_PAGE_BG    0xF2F2F7      /* 应用页浅灰底 */
 #define C_TXT        0x1C1C1E
+#define C_TXT2       0x5C5C61      /* 次主文字：比 C_SUB 深、比 C_TXT 浅。
+                                    * 用在 deviceName 这种"要读得清、但不能压过型号"的位置。
+                                    * 直接用 C_SUB 会和下一行的 IP/MAC 混成同一层。 */
 #define C_SUB        0x8E8E93
 #define C_LINE       0xE3E3E8
 #define C_BLUE       0x0A84FF
@@ -146,27 +151,123 @@ static bool      s_dev_last_link = false;   /* 链路断/通时空态文案不�
 
 /* 设备详情 */
 static int       s_detail_idx = -1;
-static lv_obj_t *s_dt_model = NULL;
-static lv_obj_t *s_dt_ip    = NULL;
-static lv_obj_t *s_dt_fw    = NULL;
-static lv_obj_t *s_dt_hw    = NULL;
-static lv_obj_t *s_dt_flash = NULL;
-static lv_obj_t *s_dt_caps  = NULL;
-static lv_obj_t *s_dt_uid   = NULL;
-static lv_obj_t *s_dt_host  = NULL;
-static lv_obj_t *s_dt_mac   = NULL;
 
-/* 升级页 */
-static int       s_upg_sel = -1;
-static lv_obj_t *s_upg_hdr   = NULL;   /* 左卡片标题 "SELECT DEVICE"，无设备时隐藏 */
-static lv_obj_t *s_upg_list  = NULL;
-static lv_obj_t *s_upg_arc   = NULL;
-static lv_obj_t *s_upg_pct   = NULL;
-static lv_obj_t *s_upg_state = NULL;
-static lv_obj_t *s_upg_sub   = NULL;
-static lv_obj_t *s_upg_btn   = NULL;
-static uint32_t  s_upg_sig   = 0;
-static bool      s_upg_have_sig = false;
+/* 设备表快照缓冲。
+ *
+ * dev_entry_t 一条约 200 B，16 槽就是 3.2 KB。原来每个函数各开一份**栈上**数组，
+ * refresh_cb 调 build_dev_list 时两份同时存在 —— 字段加到 6 个模块版本之后
+ * 峰值接近 7 KB，会顶穿 LVGL 的 8 KB 任务栈。
+ *
+ * 整个 UI 只有 LVGL 任务读它，一份静态缓冲就够。使用约定：
+ * 拿到指针后**不要再调用任何会取快照的函数**。现有调用都是单向的
+ * （refresh_cb 算完 sig 再往下建列表，之后不再用自己的快照），满足这条。
+ */
+static dev_entry_t s_dsnap[APP_DEV_MAX];
+
+static lv_obj_t *s_dt_ip    = NULL;   /* nwkState.ipAddr */
+/* 这里只放 controller 自己的东西：主控 IOTM、子板 SCM、三个外挂模组。
+ * RGBWW 那列已经去掉 —— 它是 controller 后面接的灯具，不属于这台设备。 */
+#define FW_SLOT_NUM  5
+
+static lv_obj_t *s_fw_slot[FW_SLOT_NUM] = {NULL};  /* IOTM / SCM / ELV / DMX / PANEL */
+static int       s_fw_has[FW_SLOT_NUM]  = {-1, -1, -1, -1, -1};  /* 该格是否有值，颜色只在翻转时改 */
+static lv_obj_t *s_dt_rest  = NULL;   /* restVer：REST 接口版本 */
+static lv_obj_t *s_dt_date  = NULL;   /* dateCode：生产日期 */
+static lv_obj_t *s_dt_acc   = NULL;   /* accessoryType：外接模块类型 */
+static lv_obj_t *s_dt_host  = NULL;   /* deviceName 的值（左上角大字） */
+static lv_obj_t *s_dt_model = NULL;   /* systemType 的值 */
+static lv_obj_t *s_dt_mac   = NULL;   /* staMac */
+static lv_obj_t *s_dt_apmac = NULL;   /* apMac */
+static lv_obj_t *s_dt_blemac = NULL;  /* bleMac */
+
+/* 升级页
+ *
+ * 交互回到"选一台 → 点升级"：多选设备和固件选择器都撤掉了（用户 2026-12-08 决定）。
+ * 固件目前取 TF 卡里排序第一的 .bin（见 upg_pick_fw）—— 还没有匹配规则，
+ * 以后要做"按型号/模块自动匹配固件"时只改那一个函数，界面和会话引擎都不用动。
+ *
+ * 选中态按 **IP** 记不按下标：设备表是槽位快照，掉线、新设备补空槽都会让
+ * 同一台换位置；只记下标会刷错设备，而刷错固件是不可逆的。
+ */
+static uint32_t    s_upg_sel_ip = 0;
+static int         s_upg_sel    = -1;
+static fw_module_t s_upg_module = FW_MOD_SCM;
+
+static fw_item_t   s_upg_fw;                 /* 自动选中的固件 */
+static bool        s_upg_fw_ok  = false;
+static char        s_upg_fw_ver[16];         /* 这个包的版本（从文件名推，空 = 推不出来） */
+
+static lv_obj_t *s_upg_hdr     = NULL;
+static lv_obj_t *s_upg_sep     = NULL;
+static lv_obj_t *s_upg_cnt     = NULL;
+static lv_obj_t *s_upg_list    = NULL;
+static lv_obj_t *s_upg_tgt     = NULL;
+static lv_obj_t *s_upg_ver_cur = NULL;       /* 设备当前运行的版本（值，右对齐） */
+static lv_obj_t *s_upg_ver_card = NULL;      /* TF 卡上这个包的版本（值，右对齐） */
+static lv_obj_t *s_upg_card_tag = NULL;      /* "卡上"那行的角标：最新 / 非最新（第一级结论） */
+static lv_obj_t *s_upg_ver_online = NULL;    /* 清单里这个模块的最新版本（值，右对齐） */
+static lv_obj_t *s_upg_ver_tag = NULL;       /* 结论：可升级 / 已是最新 / 版本更低（第二级） */
+static lv_obj_t *s_upg_dl_btn   = NULL;      /* 版本块右下角"下载最新"（卡上更旧时才出现） */
+static lv_obj_t *s_upg_dl_lbl   = NULL;
+static lv_obj_t *s_upg_hint     = NULL;      /* 降级提示行（说明"再点一次"确认的是什么） */
+static lv_obj_t *s_upg_bar     = NULL;
+static lv_obj_t *s_upg_pct     = NULL;
+static lv_obj_t *s_upg_state   = NULL;
+static lv_obj_t *s_upg_sub     = NULL;
+static lv_obj_t *s_upg_btn     = NULL;
+static lv_obj_t *s_upg_btn_lbl = NULL;
+static lv_obj_t *s_upg_mod_chip[FW_MOD_COUNT] = {NULL};
+static lv_obj_t *s_upg_mod_lbl[FW_MOD_COUNT]  = {NULL};
+
+/* 升级页上能选的模块 = controller 里的五颗芯片，顺序和详情页那五列一致：
+ * 主控 IOTM、子板 SCM，再三个外挂模组 DMX / ELV / PANEL。
+ * （DCM 是 controller 后面接的灯具驱动，不在这台设备里，所以不出现在这排按钮上。） */
+/* 目前只处理 colorscaping 这一个产品（其余产品的固件不在这台工具的范围内）。
+ * 以后要支持多产品，就把这里换成界面上的产品选择。 */
+#define UPG_PRODUCT  "colorscaping"
+
+static const fw_module_t UPG_MODS[] = {
+    FW_MOD_IOTM, FW_MOD_SCM, FW_MOD_DMX, FW_MOD_ELV, FW_MOD_PANEL,
+};
+#define UPG_MOD_N   ((int)(sizeof(UPG_MODS) / sizeof(UPG_MODS[0])))
+
+static uint32_t  s_upg_sig       = 0;
+static bool      s_upg_have_sig  = false;
+static uint32_t  s_upg_fw_gen    = 0;          /* 上次取固件时的扫描代次 */
+static bool      s_dl_was        = false;      /* 上一拍下载任务是否在跑（用于"下完就重扫"） */
+static bool      s_upg_scanned   = false;      /* 进页面后有没有主动扫过卡 */
+static int       s_pct_shown     = -1;         /* 上次画的百分比 */
+static uint32_t  s_upg_col_shown = 0xFFFFFFFFu;/* 上次画的状态文字色 */
+static uint32_t  s_upg_tag_col   = 0xFFFFFFFFu;/* 上次画的版本结论色 */
+static uint32_t  s_upg_card_tag_col = 0xFFFFFFFFu; /* 上次画的"卡上"角标色 */
+static uint32_t  s_upg_btn_key   = 0xFFFFFFFFu;/* 按钮样式判重 */
+static int       s_upg_hint_key  = -1;         /* 0=不显示 1=降级警告 2=待确认 */
+static bool      s_upg_dl_vis    = false;      /* "下载最新"当前是否显示 */
+static char      s_upg_latest[16];             /* 清单里这个模块的最新版本（空=没有清单） */
+static bool      s_upg_has_latest = false;
+
+/**
+ * 卡上这个包和设备当前版本的比较结论。
+ *
+ * -2 = 至少一边不知道（没挑到包 / 设备没报这个模块的版本）→ 不拦、不提示；
+ *  1 = 卡上更新（正常升级）；
+ *  0 = 一样（设备会回 result=-5，界面显示"已是最新"）；
+ * -1 = 卡上更**旧**（降级）→ 按钮要按第二次才真发。
+ */
+static int       s_upg_vcmp      = -2;
+static bool      s_upg_confirm   = false;      /* 降级二次确认已武装 */
+static uint32_t  s_upg_confirm_ms = 0;
+
+/* 批次结论（成功 / 失败 / 已是最新 / 已取消）的展示窗口。
+ * 为什么要有窗口：fw_batch 结束后状态快照里仍留着 DONE + 每台的终态，
+ * 界面照读就会把"成功"永远挂在右卡上；用户切回来看不出这是本次的结论
+ * 还是半小时前那批的残留，而且按钮一直是"开始升级"却顶着绿字，很怪。
+ * 到点后当作没有结果，界面自己回到"就绪 / 文件名"。
+ * 失败给更长窗口：原因那一行（result 码 / 连不上）需要时间看清。 */
+#define UPG_RES_HOLD_MS       9000u
+#define UPG_RES_HOLD_FAIL_MS  20000u
+static bool      s_upg_busy_was  = false;      /* 上一拍批次是否在跑（判下降沿） */
+static uint32_t  s_upg_res_ms    = 0;          /* 批次结束的时刻（ms），0 = 还没有 */
 
 /* 信息页 */
 static lv_obj_t *s_in_ip, *s_in_mask, *s_in_gw, *s_in_link, *s_in_lease;
@@ -270,12 +371,10 @@ static int      s_in_mem_shown   = -1;          /* 信息页内部 RAM 占用率
 static int      s_flash_shown    = -1;          /* 信息页 Flash 容量（-1 未读，只读一次） */
 static int      s_home_mem_shown = -1;          /* 桌面内存条百分比 */
 static int      s_tf_shown       = -2;          /* 桌面 TF 行：-2 未画，-1 无卡，1 有卡 */
-static int      s_arc_shown      = -1;          /* 升级页进度环 */
 static int      s_busy_shown     = -1;          /* 升级按钮显隐 */
 static int      s_lan_key        = -1;          /* 网线图标 (up|dark) */
 static int      s_lan_drawn      = -1;          /* 图标实际画出的状态（-1 未画） */
 static uint32_t s_lan_fg_drawn   = 0;           /* 图标实际画出的颜色 */
-static uint32_t s_upg_col_shown  = 0xFFFFFFFFu; /* 升级页状态文字色 */
 
 /* ---------------- 基础控件 ---------------- */
 
@@ -338,6 +437,18 @@ static lv_obj_t *pill(lv_obj_t *parent, int x, int y, int w, int h, uint32_t bg,
     lv_obj_set_style_bg_color(o, lv_color_hex(bg), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(o, opa, LV_PART_MAIN);
     return o;
+}
+
+/* 一段文字排出来有多宽（像素）。不设 letter_space，和 text() 一致。
+ * 不能用固定列宽代替：UI_F_BASE 是 i18n_font() 的运行时返回值，中文
+ * ui_font_zh_22 和英文 ui_font_en_20 两套字库对同一串字符的宽度不一样，
+ * 型号本身的长短也差一倍（"colorscaping" 12 字符 vs "Strut CPU" 9 字符），
+ * 写死像素会在其中一种语言/型号下错位。 */
+static int text_w(const char *s, const lv_font_t *f)
+{
+    lv_point_t sz;
+    lv_text_get_size(&sz, s, f, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_EXPAND);
+    return sz.x;
 }
 
 /* ---------------- 只在内容真的变了才写 label ---------------- */
@@ -961,16 +1072,46 @@ static lv_obj_t *app_tile(lv_obj_t *parent, int x, int y, i18n_str_t label,
 
 /* ---------------- 桌面系统状态：内存 / TF 卡 ---------------- */
 
-/* 内部 RAM 占用率。口径与信息页一致：默认堆里并了 32 MB PSRAM，
- * 按默认堆算永远是两位数以下，看不出运行时压力。 */
-static int mem_used_pct(void)
+/* 内部 RAM 三段统计 —— 主页占率条和信息页内存条**必须**走这一个函数。
+ *
+ * 以前两处各算一套：主页用 heap_caps 的 total/free（分母约 462 KB，
+ * 只算动态堆），信息页用硬件 768 KB 减去 free（分母含静态段 + 启动预留
+ * 那 306 KB）。同一时刻主页显示 50%、信息页显示 70%，看着就像两处数据打架。
+ * 现在统一按硬件容量算：预留也算"被占着"，因为它确实应用拿不到。
+ *
+ * 为什么分母不用默认堆：默认堆里并了 32 MB PSRAM，按它算永远是几个百分点，
+ * 完全看不出内部 RAM 的运行时压力。 */
+typedef struct {
+    unsigned hw_kb;      /* 硬件标称内部 RAM（SOC_DRAM_HIGH - SOC_DRAM_LOW） */
+    unsigned heap_kb;    /* heap_caps 实际管到的部分 */
+    unsigned free_kb;    /* 当前空闲 */
+    unsigned rsvd_kb;    /* hw - heap：静态段 + 启动预留，应用拿不到 */
+    unsigned used_kb;    /* hw - free：含预留 */
+    unsigned pct;        /* used / hw，四舍五入，0~100 */
+} mem_stat_t;
+
+static mem_stat_t mem_stat(void)
 {
+    mem_stat_t m = { 0 };
+
     const size_t total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const size_t fre   = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (total == 0) {
-        return -1;
+
+    m.hw_kb   = UI_RAM_HW_KB;
+    m.heap_kb = (unsigned)(total / 1024u);
+    m.free_kb = (unsigned)(fre / 1024u);
+    m.rsvd_kb = m.hw_kb > m.heap_kb ? m.hw_kb - m.heap_kb : 0u;
+    m.used_kb = m.hw_kb > m.free_kb ? m.hw_kb - m.free_kb : 0u;
+
+    if (m.hw_kb == 0u) {
+        return m;                   /* 调用方用 hw_kb == 0 判不可用 */
     }
-    return (int)(((total - fre) * 100u) / total);
+
+    m.pct = (unsigned)(((uint64_t)m.used_kb * 100u + m.hw_kb / 2u) / m.hw_kb);
+    if (m.pct > 100u) {
+        m.pct = 100u;
+    }
+    return m;
 }
 
 /* 容量格式化：大卡用 GB 一位小数，小卡用 MB 整数 */
@@ -1015,12 +1156,13 @@ static void home_stat_update(int64_t now_us)
         }
     }
 
-    /* ---- 内存：2% 死区（内部 RAM 的 1% ≈ 4 KB，稳态下进度条不重绘） ---- */
-    const int mp = mem_used_pct();
-    if (mp >= 0 && (s_home_mem_shown < 0 || abs(mp - s_home_mem_shown) >= 2)) {
-        s_home_mem_shown = mp;
-        set_txt_fmt(s_home_mem_pct, "%d%%", mp);
-        lv_bar_set_value(s_home_mem_bar, mp, LV_ANIM_OFF);
+    /* ---- 内存：2% 死区（内部 RAM 的 1% ≈ 7.7 KB，稳态下进度条不重绘） ---- */
+    const mem_stat_t ms = mem_stat();
+    if (ms.hw_kb > 0u
+        && (s_home_mem_shown < 0 || abs((int)ms.pct - s_home_mem_shown) >= 2)) {
+        s_home_mem_shown = (int)ms.pct;
+        set_txt_fmt(s_home_mem_pct, "%u%%", ms.pct);
+        lv_bar_set_value(s_home_mem_bar, (int32_t)ms.pct, LV_ANIM_OFF);
     }
 
     /* ---- TF 卡：只读 bsp_sdcard 的缓存，不碰文件系统 ---- */
@@ -1173,6 +1315,27 @@ static int ip_b(uint32_t ip) { return (int)((ip >> 8) & 0xFF); }
 static int ip_c(uint32_t ip) { return (int)((ip >> 16) & 0xFF); }
 static int ip_d(uint32_t ip) { return (int)((ip >> 24) & 0xFF); }
 
+/* 界面上显示的 MAC 用设备自报的 staMac（/device 的 staMac 字段），
+ * 不是 DHCP 租约里记的链路层 MAC —— 这台 colorscaping 两者不同：
+ * 以太网口 …:D3，WiFi STA …:D0（hostname WAC_CS_7E2FD0 也是 D0）。
+ * 文档 device 信息里只定义了 staMac，显示它才和文档/设备标签对得上。
+ *
+ * REST 通道把 staMac 放在 id.uid 前 6 字节、后 10 字节补 0；私有协议通道的
+ * uid 是 16 字节随机串，后 10 字节不会是全 0，所以用这个特征区分来源，
+ * 避免把随机 UID 当前 6 字节 MAC 画出来。识别不出就退回链路层 MAC。 */
+static const char *entry_mac_str(const dev_entry_t *e)
+{
+    if (e->identified) {
+        static const uint8_t zero[DEV_UID_LEN] = {0};
+        static const uint8_t tail[DEV_UID_LEN - 6] = {0};
+        if (memcmp(e->id.uid + 6, tail, sizeof(tail)) == 0 &&
+            memcmp(e->id.uid, zero, 6) != 0) {
+            return dev_mac_str(e->id.uid);
+        }
+    }
+    return dev_mac_str(e->mac);
+}
+
 static void open_detail(int idx)
 {
     s_detail_idx = idx;
@@ -1182,6 +1345,41 @@ static void open_detail(int idx)
 static void dev_row_cb(lv_event_t *e)
 {
     open_detail((int)(intptr_t)lv_event_get_user_data(e));
+}
+
+/* 「型号 | 设备名」一行三块：型号（主色）、竖线分隔符（C_SUB）、设备名（C_TXT2）。
+ *
+ * 竖线紧跟型号，位置按实测宽度算，不落在固定列上 —— 型号是自由文本，
+ * 长短差一倍，固定列会把竖线推到离型号很远的地方，那看起来像表格的列
+ * 分隔线，不像"这两个字段是一组"。
+ *
+ * 型号最多吃掉可用宽的 45%：超过就 DOTS 截断，把宽度让给设备名。
+ * 同型号接 4-8 台时，型号那一列逐行相同，认台全靠后面的设备名。 */
+static void draw_model_name(lv_obj_t *parent, const char *model, const char *name,
+                            int x, int y, int xright)
+{
+    const int gap = 8;
+    int mw = text_w(model, UI_F_BASE);
+    int cap = (xright - x) * 45 / 100;
+
+    if (mw > cap) {
+        mw = cap;
+    }
+
+    lv_obj_t *m = text(parent, model, UI_F_BASE, C_TXT, x, y);
+    /* +1：宽度恰好等于文本宽时，字体内部的进位差 1 px 就会触发换行，
+     * 换行后第二行压在 IP/MAC 上。DOTS 只在真的放不下时补省略号。 */
+    lv_obj_set_width(m, mw + 1);
+    lv_label_set_long_mode(m, LV_LABEL_LONG_MODE_DOTS);
+
+    int xb = x + mw + gap;
+    text(parent, "|", UI_F_BASE, C_SUB, xb, y);
+
+    int xn = xb + text_w("|", UI_F_BASE) + gap;
+    lv_obj_t *nm = text(parent, name[0] != '\0' ? name : "-", UI_F_BASE, C_TXT2, xn, y);
+    int wn = xright - xn;
+    lv_obj_set_width(nm, wn < 60 ? 60 : wn);
+    lv_label_set_long_mode(nm, LV_LABEL_LONG_MODE_DOTS);
 }
 
 static uint32_t dev_sig(const dev_entry_t *s, int n)
@@ -1203,7 +1401,7 @@ static uint32_t dev_sig(const dev_entry_t *s, int n)
 
 static void build_dev_list(void)
 {
-    dev_entry_t snap[APP_DEV_MAX];
+    dev_entry_t *snap = s_dsnap;
     int cnt = dev_table_snapshot(snap, APP_DEV_MAX);
 
     lv_obj_clean(s_dev_list);
@@ -1240,13 +1438,19 @@ static void build_dev_list(void)
         lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
 
         if (e->identified) {
-            /* 命中白名单显示规范名（"VENTRIX CPU"），否则原样显示设备自报的字符串 */
+            /* 顺序：**先 systemType（型号），再 deviceName**，中间用竖线分隔。
+             * 设备页和升级页同序；详情页仍是 deviceName 在前，这轮不动。
+             * 右边界 688 = 固件胶囊 x=700 再留 12 空隙。 */
             char mname[40];
-            text(r, dev_model_display(e->id.model, mname, sizeof(mname)), UI_F_BASE, C_TXT, 48, 18);
+            dev_model_display(e->id.model, mname, sizeof(mname));
+            if (mname[0] == '\0') {
+                snprintf(mname, sizeof(mname), "%s", i18n_t(S_UNKNOWN));
+            }
+            draw_model_name(r, mname, e->hostname, 48, 18, 688);
 
             char sub[64];
             snprintf(sub, sizeof(sub), "%d.%d.%d.%d    %s",
-                     ip_a(e->ip), ip_b(e->ip), ip_c(e->ip), ip_d(e->ip), dev_mac_str(e->mac));
+                     ip_a(e->ip), ip_b(e->ip), ip_c(e->ip), ip_d(e->ip), entry_mac_str(e));
             text(r, sub, UI_F_SMALL, C_SUB, 48, 50);
         } else {
             text(r, i18n_t(S_UNKNOWN_HOST), UI_F_BASE, C_SUB, 48, 18);
@@ -1277,46 +1481,95 @@ static void build_dev_list(void)
 
 /* ---------------- 设备详情 ---------------- */
 
+static void upg_select_ip(uint32_t ip);      /* 定义在升级页那一节 */
+
 static void dt_upgrade_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_detail_idx >= 0) {
-        s_upg_sel = s_detail_idx;
+
+    /* "升级这台"＝把它设成升级页的唯一目标（现在是单选，不是追加） */
+    dev_entry_t *snap = s_dsnap;
+    const int n = dev_table_snapshot(snap, APP_DEV_MAX);
+    if (s_detail_idx >= 0 && s_detail_idx < n && snap[s_detail_idx].ip != 0) {
+        upg_select_ip(snap[s_detail_idx].ip);
     }
     page_show(APP_UPGRADE, true);
 }
 
-static lv_obj_t *kv_row(lv_obj_t *parent, const char *k, int y, lv_obj_t **out)
+static lv_obj_t *kv_row_at(lv_obj_t *parent, const char *k, int xk, int xv, int y, lv_obj_t **out)
 {
-    text(parent, k, UI_F_SMALL, C_SUB, 24, y);
-    lv_obj_t *v = text(parent, "-", UI_F_BASE, C_TXT, 240, y - 4);
+    text(parent, k, UI_F_SMALL, C_SUB, xk, y);
+    lv_obj_t *v = text(parent, "-", UI_F_BASE, C_TXT, xv, y - 4);
     if (out) {
         *out = v;
     }
     return v;
 }
 
+/* 左列：标签 24、值 240；右列：标签 520、值 736。
+ * 值宽 240（左）/ 228（右），够放 17 字符的 MAC 和 12 字符的型号。 */
 static void build_detail(lv_obj_t *page)
 {
-    lv_obj_t *c = card(page, 20, CONTENT_Y, 640, 420, 20);
+    /* 上卡：这台设备是谁 + 5 个模块各自跑什么版本。
+     * 下卡：IP / MAC / restVer / dateCode / accessoryType —— 排障时才看的信息。
+     *
+     * 为什么这么分：判断"要不要升、升哪个模块"只看上卡；下卡是接线和身份核对。
+     * 原来 11 项平铺一列，型号和版本被 MAC 夹在中间，扫一眼找不到重点。 */
+    lv_obj_t *a = card(page, 20, CONTENT_Y, 984, 152, 20);
 
-    kv_row(c, i18n_t(DT_MODEL), 24, &s_dt_model);
-    kv_row(c, i18n_t(DT_IP), 70, &s_dt_ip);
-    kv_row(c, i18n_t(DT_FIRMWARE), 116, &s_dt_fw);
-    kv_row(c, i18n_t(DT_HARDWARE), 162, &s_dt_hw);
-    kv_row(c, i18n_t(DT_FLASH), 208, &s_dt_flash);
-    kv_row(c, i18n_t(DT_CAPS), 254, &s_dt_caps);
-    kv_row(c, i18n_t(DT_UID), 300, &s_dt_uid);
-    kv_row(c, i18n_t(DT_HOST), 346, &s_dt_host);
+    /* 标题区按"字段名小字在上、值在下"排，和下面那排模块版本用同一个逻辑：
+     * 左上角就是 deviceName，右边紧跟 systemType，扫一眼能对上自己是哪个字段，
+     * 不会把设备名和型号看混。
+     *
+     * 两个值同字号（UI_F_XLARGE，34 px ASCII）、同颜色（C_TXT）：字段名已经由
+     * 上面那行小字交代清楚了，值本身没有主次之分。中文设备名没有 34 px 字形，
+     * 会由 i18n.c 的 fallback 画成 30 px，不出方框。 */
+    text(a, "deviceName", UI_F_SMALL, C_SUB, 24, 8);
+    s_dt_host = text(a, "-", UI_F_XLARGE, C_TXT, 24, 30);
+    lv_obj_set_width(s_dt_host, 460);
+    lv_label_set_long_mode(s_dt_host, LV_LABEL_LONG_MODE_DOTS);
 
-    lv_obj_t *c2 = card(page, 680, CONTENT_Y, 324, 420, 20);
-    text(c2, i18n_t(DT_MAC), UI_F_SMALL, C_SUB, 24, 24);
-    s_dt_mac = text(c2, "-", UI_F_SMALL, C_TXT, 24, 52);
-    lv_obj_set_width(s_dt_mac, 276);
-    lv_label_set_long_mode(s_dt_mac, LV_LABEL_LONG_MODE_WRAP);
+    text(a, "systemType", UI_F_SMALL, C_SUB, 504, 8);
+    s_dt_model = text(a, "-", UI_F_XLARGE, C_TXT, 504, 30);
+    lv_obj_set_width(s_dt_model, 452);
+    lv_label_set_long_mode(s_dt_model, LV_LABEL_LONG_MODE_DOTS);
+
+    lv_obj_t *sep = plain(a);
+    lv_obj_set_pos(sep, 24, 80);
+    lv_obj_set_size(sep, 936, 1);
+    lv_obj_set_style_bg_color(sep, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(sep, LV_OPA_COVER, LV_PART_MAIN);
+
+    /* 5 列 controller 固件：主控 IOTM、子板 SCM，加三个外挂模组（DMX 排第三）。
+     * RGBWW 那列去掉了 —— 它是 controller 后面接的灯具，不是这台设备的一部分。
+     *
+     * 列宽 180（不是 936/5 的 187）：最后一列从 24+4*180=744 起，
+     * 加 174 的宽度是 918，落在卡片 944 的可用宽度里，不会压到右边框。 */
+    static const char *SLOT[FW_SLOT_NUM] = {"IOTM", "SCM", "DMX", "ELV", "PANEL"};
+
+    for (int i = 0; i < FW_SLOT_NUM; i++) {
+        const int x = 24 + i * 180;
+        text(a, SLOT[i], UI_F_SMALL, C_SUB, x, 92);
+        s_fw_slot[i] = text(a, "-", UI_F_BASE, C_SUB, x, 114);
+        lv_obj_set_width(s_fw_slot[i], 174);
+        lv_label_set_long_mode(s_fw_slot[i], LV_LABEL_LONG_MODE_DOTS);
+    }
+
+    /* 下卡：行距 42。左列 4 项（网络身份，IP 排第一 —— 敲 readdcm 选第几台、
+     * 对日志都用 IP 定位），右列 3 项（软硬件信息）。 */
+    lv_obj_t *b = card(page, 20, CONTENT_Y + 168, 984, 220, 20);
+
+    kv_row_at(b, i18n_t(DT_IP), 24, 240, 24, &s_dt_ip);
+    kv_row_at(b, i18n_t(DT_MAC), 24, 240, 66, &s_dt_mac);
+    kv_row_at(b, i18n_t(DT_AP_MAC), 24, 240, 108, &s_dt_apmac);
+    kv_row_at(b, i18n_t(DT_BLE_MAC), 24, 240, 150, &s_dt_blemac);
+
+    kv_row_at(b, i18n_t(DT_REST_VER), 520, 736, 24, &s_dt_rest);
+    kv_row_at(b, i18n_t(DT_DATE_CODE), 520, 736, 66, &s_dt_date);
+    kv_row_at(b, i18n_t(DT_ACC), 520, 736, 108, &s_dt_acc);
 
     lv_obj_t *btn = plain(page);
-    lv_obj_set_pos(btn, 20, 520);
+    lv_obj_set_pos(btn, 20, 500);
     lv_obj_set_size(btn, 320, 56);
     lv_obj_set_style_radius(btn, 16, LV_PART_MAIN);
     lv_obj_set_style_bg_color(btn, lv_color_hex(C_BLUE), LV_PART_MAIN);
@@ -1333,260 +1586,737 @@ static void build_detail(lv_obj_t *page)
     lv_obj_set_style_bg_color(btn, lv_color_hex(0x0060DF), LV_STATE_PRESSED);
 }
 
+/* 有值用主文字色、没有用次文字色。
+ * 后三列（ELV/DMX/PANEL）在模组没插或没回版本时会一直是空的，
+ * 全用主色会让"未知"和"有版本"看起来一样重，扫一眼分不出哪格是真的。 */
+static void fw_slot_set(int i, const char *v)
+{
+    if (i < 0 || i >= FW_SLOT_NUM || s_fw_slot[i] == NULL) {
+        return;
+    }
+    const bool has = (v != NULL && v[0] != '\0');
+    set_txt(s_fw_slot[i], has ? v : "-");
+    if (s_fw_has[i] != (int)has) {
+        s_fw_has[i] = (int)has;
+        lv_obj_set_style_text_color(s_fw_slot[i],
+                                    lv_color_hex(has ? C_TXT : C_SUB), LV_PART_MAIN);
+    }
+}
+
 static void detail_fill(int idx)
 {
-    dev_entry_t snap[APP_DEV_MAX];
+    dev_entry_t *snap = s_dsnap;
     int n = dev_table_snapshot(snap, APP_DEV_MAX);
 
     if (idx < 0 || idx >= n) {
-        set_txt(s_dt_model, i18n_t(S_DEVICE_GONE));
+        set_txt(s_dt_host, i18n_t(S_DEVICE_GONE));
+        set_txt(s_dt_model, "-");
         return;
     }
 
     const dev_entry_t *e = &snap[idx];
 
     if (e->identified) {
+        /* 两个值各占一格，字段名是旁边那行固定的小字标签。
+         * hostname 在识别后被 /device 的 deviceName 覆盖，未识别时是 DHCP 主机名。 */
         char mname[40];
+        set_txt(s_dt_host, e->hostname[0] ? e->hostname : "-");
         set_txt(s_dt_model, dev_model_display(e->id.model, mname, sizeof(mname)));
-        set_txt_fmt(s_dt_fw, "%u.%u.%u.%u",
-                    e->id.fw_ver[0], e->id.fw_ver[1], e->id.fw_ver[2], e->id.fw_ver[3]);
-        set_txt_fmt(s_dt_hw, "%u.%u", (unsigned)(e->id.hw_ver >> 8),
-                    (unsigned)(e->id.hw_ver & 0xFF));
-        set_txt_fmt(s_dt_flash, "%u KB", (unsigned)(e->id.flash_size / 1024u));
-        set_txt_fmt(s_dt_caps, "0x%04x", e->id.caps);
 
-        char uid[40];
-        snprintf(uid, sizeof(uid), "%02x%02x%02x%02x...%02x%02x",
-                 e->id.uid[0], e->id.uid[1], e->id.uid[2], e->id.uid[3],
-                 e->id.uid[14], e->id.uid[15]);
-        set_txt(s_dt_uid, uid);
+        /* 模块 0 = IOTM（主控），1 = SCM（子板）。/device 只给这两个版本。
+         * 显示一律用设备报的**原串**（"01.04.0192" / "03.43"）：id.fw_ver[]
+         * 是按 major.minor.patch.build 解析出来的数字，三段式会变成
+         * "1.4.0.192"，和固件清单里的写法对不上。原串没有再退回数字拼接。 */
+        char vb[20];
+        if (e->iotm_ver[0] != '\0') {
+            fw_slot_set(0, e->iotm_ver);
+        } else if (e->id.fw_ver[0] | e->id.fw_ver[1] | e->id.fw_ver[2] | e->id.fw_ver[3]) {
+            snprintf(vb, sizeof(vb), "%u.%u.%u.%u",
+                     e->id.fw_ver[0], e->id.fw_ver[1], e->id.fw_ver[2], e->id.fw_ver[3]);
+            fw_slot_set(0, vb);
+        } else {
+            fw_slot_set(0, NULL);       /* 全 0 = /device 没给，别画成 0.0.0.0 */
+        }
+
+        if (e->scm_ver_raw[0] != '\0') {
+            fw_slot_set(1, e->scm_ver_raw);
+        } else if (e->scm_ver[0] | e->scm_ver[1] | e->scm_ver[2] | e->scm_ver[3]) {
+            snprintf(vb, sizeof(vb), "%u.%u.%u.%u",
+                     e->scm_ver[0], e->scm_ver[1], e->scm_ver[2], e->scm_ver[3]);
+            fw_slot_set(1, vb);
+        } else {
+            fw_slot_set(1, NULL);
+        }
+
+        /* 后三列是 controller 的外挂模组，/device 不报：
+         *   DMX 来自 POST /dmx {"action":6}（DMX 不是"一盏灯"，不走 /fixture），
+         *   ELV / PANEL 来自 POST /fixture {"action":3,"addr":<模组地址>} 的 detail.fwVer。
+         * 由 dev_rest 的 read_controller_ver() 在设备识别后读一次并落表，
+         * 设备升级完由 fw_batch 清标记重取。 */
+        fw_slot_set(2, e->mod_dmx);
+        fw_slot_set(3, e->mod_elv);
+        fw_slot_set(4, e->mod_panel);
+
+        /* accessoryType（文档：0=none，1=0-10V ADC，2=DMX）。
+         * 2 表示插了 DMX 模块，是选固件时最该看一眼的信息。 */
+        switch (e->acc_type) {
+        case 0:  set_txt(s_dt_acc, "-");                break;
+        case 1:  set_txt(s_dt_acc, "0-10V");            break;
+        case 2:  set_txt(s_dt_acc, "DMX");              break;
+        default: set_txt(s_dt_acc, i18n_t(S_UNKNOWN));  break;   /* 0xFF：设备没报 */
+        }
+
+        /* 以下两项是 /device 的原始字符串，设备没报就显示 "-" */
+        set_txt(s_dt_rest, e->rest_ver[0] ? e->rest_ver : "-");
+        set_txt(s_dt_date, e->date_code[0] ? e->date_code : "-");
+
+        set_txt(s_dt_apmac,
+                (e->ap_mac[0] | e->ap_mac[1] | e->ap_mac[2] |
+                 e->ap_mac[3] | e->ap_mac[4] | e->ap_mac[5]) ? dev_mac_str(e->ap_mac) : "-");
+        set_txt(s_dt_blemac,
+                (e->ble_mac[0] | e->ble_mac[1] | e->ble_mac[2] |
+                 e->ble_mac[3] | e->ble_mac[4] | e->ble_mac[5]) ? dev_mac_str(e->ble_mac) : "-");
     } else {
-        set_txt(s_dt_model, i18n_t(S_UNKNOWN_HOST));
-        set_txt(s_dt_fw, "-");
-        set_txt(s_dt_hw, "-");
-        set_txt(s_dt_flash, "-");
-        set_txt(s_dt_caps, "-");
-        set_txt(s_dt_uid, "-");
+        set_txt(s_dt_host, i18n_t(S_UNKNOWN_HOST));
+        set_txt(s_dt_model, "-");       /* 没识别 = 没有 systemType */
+        for (int i = 0; i < FW_SLOT_NUM; i++) {
+            fw_slot_set(i, NULL);
+        }
+        set_txt(s_dt_acc, "-");
+        set_txt(s_dt_rest, "-");
+        set_txt(s_dt_date, "-");
+        set_txt(s_dt_apmac, "-");
+        set_txt(s_dt_blemac, "-");
     }
 
     set_txt_fmt(s_dt_ip, "%d.%d.%d.%d", ip_a(e->ip), ip_b(e->ip), ip_c(e->ip), ip_d(e->ip));
-    set_txt(s_dt_host, e->hostname[0] ? e->hostname : "-");
-    set_txt(s_dt_mac, dev_mac_str(e->mac));
+    set_txt(s_dt_mac, entry_mac_str(e));
 }
 
 /* ---------------- 升级页 ---------------- */
 
-static uint32_t next_version(const uint8_t cur[4])
-{
-    uint32_t build = cur[3];
-    uint32_t patch = cur[2];
+static void build_upg_list(void);
+static void build_upg_marks(void);
 
-    build = (build + 1) & 0xFFu;
-    if (build == 0) {
-        patch = (patch + 1) & 0xFFu;
+/* 按当前选中的 Module 挑固件。
+ *
+ * 之前是"取排序第一的 .bin"，于是选 SCM / DCM 时显示的仍是 IOTM 的包 —— 用户看到
+ * 的就是"模块换了、文件没换"。现在按模块匹配（见 upg_fw_score），挑不出来就置
+ * s_upg_fw_ok = false，界面会显示"没有可用固件"，而不是拿错包去刷。
+ *
+ * 同分时取排序靠前的那个；两个产品都有同名模块文件时（colorscaping 与 ventrix 都有
+ * IOTM），目前还没有产品选择器，取第一个并在副标题里显示文件名，让人能看出刷的是谁。 */
+static void upg_pick_fw(void)
+{
+    fw_item_t *items = malloc(sizeof(fw_item_t) * FW_STORE_MAX);
+    if (items == NULL) {
+        s_upg_fw_ok = false;
+        s_upg_fw_ver[0] = '\0';
+        return;
     }
-    return OTA_FW_VER(cur[0], cur[1], patch, build);
+
+    const int n = fw_store_snapshot(items, FW_STORE_MAX);
+
+    int best = -1;
+    int best_score = 0;
+    char best_ver[16] = "";
+
+    for (int i = 0; i < n; i++) {
+        const int sc = fw_store_module_score(&items[i], fw_module_key(s_upg_module));
+        if (sc == 0) {
+            continue;
+        }
+
+        bool take = false;
+        if (sc > best_score) {
+            take = true;
+        } else if (sc == best_score) {
+            /* 同一模块在卡上常常留了多份（旧包没删 + 刚下回来的新包）。
+             * 库是按文件名升序的，取"第一个够分的"等于永远挑最旧的那份 —— 于是
+             * "下载最新"下完了还是刷旧的。同分时按版本号取大的。 */
+            char v[16] = "";
+            if (fw_ver_from_name(items[i].name, v, sizeof(v))) {
+                take = (best_ver[0] == '\0') || (fw_ver_cmp(v, best_ver) > 0);
+            }
+        }
+        if (!take) {
+            continue;
+        }
+
+        best = i;
+        best_score = sc;
+        best_ver[0] = '\0';
+        (void)fw_ver_from_name(items[i].name, best_ver, sizeof(best_ver));
+    }
+
+    s_upg_fw_ok = (best >= 0);
+    s_upg_fw_ver[0] = '\0';
+    if (s_upg_fw_ok) {
+        s_upg_fw = items[best];
+        /* 卡上这个包是什么版本：从文件名推（IOTM-01-04-0196.bin → "01.04.0196"）。
+         * 推不出来就留空，界面上"卡上"那行显示 "-"，也不会去做升级/降级的判断。 */
+        (void)fw_ver_from_name(s_upg_fw.name, s_upg_fw_ver, sizeof(s_upg_fw_ver));
+    }
+    /* 换包/换模块/重扫之后，"降级二次确认"必须作废 —— 不能拿上一个包确认过的
+     * 那一次点击去刷另一个包。 */
+    s_upg_confirm = false;
+    free(items);
 }
 
-typedef struct {
-    uint32_t ip;
-    uint8_t  uid[DEV_UID_LEN];
-    uint8_t  mac[6];
-    char     model[DEV_MODEL_LEN + 1];
-    uint16_t hw;
-    uint8_t  fw[4];
-} upg_req_t;
-
-/* 合成镜像要算 256 KB 的 CRC32 + SHA-256，放在独立任务里做，
- * 绝不能塞进 LVGL 定时器（会把界面卡住几百毫秒）。 */
-static void upg_task(void *arg)
+static const char *fwq_txt(fwq_state_t s)
 {
-    upg_req_t *r = (upg_req_t *)arg;
-    ota_image_t img;                /* 放栈上：ota_client_start 会整体拷走 */
+    switch (s) {
+    case FWQ_WAIT:    return i18n_t(U_WAIT_Q);
+    case FWQ_SENDING: return i18n_t(U_UPGRADING);
+    case FWQ_OK:      return i18n_t(ST_SUCCESS);
+    case FWQ_SAME:    return i18n_t(U_LATEST);
+    case FWQ_FAIL:    return i18n_t(ST_FAILED);
+    case FWQ_ABORT:   return i18n_t(U_CANCEL);
+    default:          return "-";
+    }
+}
 
-    esp_err_t err = ota_image_make_synthetic(&img, r->model, r->hw, r->hw,
-                                             next_version(r->fw),
-                                             (uint32_t)APP_OTA_SYNTH_SIZE_KB * 1024u,
-                                             APP_OTA_SYNTH_SEED);
+static uint32_t fwq_color(fwq_state_t s)
+{
+    switch (s) {
+    case FWQ_OK:      return C_GREEN;
+    case FWQ_SAME:    return C_GREEN;      /* 已是最新也是好结果 */
+    case FWQ_FAIL:    return C_RED;
+    case FWQ_SENDING: return C_BLUE;
+    default:          return C_SUB;
+    }
+}
+
+/* fw_ota_err_str / fw_ota_result_str 返回的是**固定中文**，那是给串口日志看的；
+ * 英文界面用的是 ASCII 字库（ui_font_en_14 只有 0x20-0x7E），把它们直接贴到 label 上
+ * 就是一串方块 —— 现场"FAILED 下面几个方块"就是这么来的。屏幕这一侧另走一张表。 */
+static i18n_str_t ota_err_id(fw_ota_err_t e)
+{
+    switch (e) {
+    case FW_OTA_ERR_ARG:     return O_ERR_ARG;
+    case FW_OTA_ERR_FILE:    return O_ERR_FILE;
+    case FW_OTA_ERR_CONNECT: return O_ERR_CONN;
+    case FW_OTA_ERR_HTTP:    return O_ERR_HTTP;
+    case FW_OTA_ERR_DEVICE:  return O_ERR_DEVICE;
+    case FW_OTA_ERR_TIMEOUT: return O_ERR_TIMEOUT;
+    case FW_OTA_ERR_ABORT:   return U_CANCEL;      /* 取消不算错误，文案复用 */
+    case FW_OTA_OK:          return ST_SUCCESS;
+    default:                 return O_ERR_UNKNOWN;
+    }
+}
+
+/* 设备的 result 码 → 文案。码值和 fw_ota.c 的 fw_ota_result_str 保持一致。 */
+static i18n_str_t ota_result_id(int r)
+{
+    switch (r) {
+    case FW_OTA_RESULT_NONE: return O_RES_NONE;
+    case 0:                  return ST_SUCCESS;
+    case -1:                 return O_RES_DEVFAIL;
+    case -2:                 return O_RES_NOSTART;
+    case -3:                 return O_RES_IMGBAD;
+    case -4:                 return O_RES_FINISH;
+    case FW_OTA_RESULT_SAME:  return U_LATEST;      /* -5：与当前镜像相同 */
+    case -6:                 return O_RES_SETBOOT;
+    case -7:                 return O_RES_BUSY;
+    case -8:                 return O_RES_NOPART;
+    case -9:                 return O_RES_TOOBIG;
+    case -10:                return O_RES_START;
+    case -11:                return O_RES_ARG;
+    case -12:                return O_RES_WRITE;
+    default:                 return O_RES_UNKNOWN;
+    }
+}
+
+/* 从批次状态里找某个 IP 对应的那台；没有返回 NULL */
+static const fwq_dev_t *upg_find_state(const fw_batch_status_t *bs, uint32_t ip)
+{
+    for (int i = 0; i < bs->n; i++) {
+        if (bs->dev[i].ip == ip) {
+            return &bs->dev[i];
+        }
+    }
+    return NULL;
+}
+
+/**
+ * 设备当前运行的、**当前选中模块**的版本（原串，设备怎么写就怎么给）。
+ *
+ * 五个来源全在设备表里，不需要为了"有没有新版本"再发一条请求：
+ *   IOTM  /device.iotmVer
+ *   SCM   /device.scmVer
+ *   DMX   /dmx {"action":6}          → mod_dmx
+ *   ELV   /fixture {"action":3,…}    → mod_elv
+ *   PANEL /fixture {"action":3,…}    → mod_panel
+ * 后三项由 dev_rest 在识别后读一次就落表（见 dev_table.h 的说明）。
+ *
+ * @return NULL = 设备没报 / 还没识别 → 界面显示 "-"，也不做版本比较
+ */
+static const char *upg_dev_ver(const dev_entry_t *e)
+{
+    if (e == NULL || !e->identified) {
+        return NULL;
+    }
+    switch (s_upg_module) {
+    case FW_MOD_IOTM:  return e->iotm_ver[0]    ? e->iotm_ver    : NULL;
+    case FW_MOD_SCM:   return e->scm_ver_raw[0] ? e->scm_ver_raw : NULL;
+    case FW_MOD_DMX:   return e->mod_dmx[0]     ? e->mod_dmx     : NULL;
+    case FW_MOD_ELV:   return e->mod_elv[0]     ? e->mod_elv     : NULL;
+    case FW_MOD_PANEL: return e->mod_panel[0]   ? e->mod_panel   : NULL;
+    default:           return NULL;
+    }
+}
+
+/* 点设备条目：单选。只重画列表，不动右卡。 */
+static void upg_row_cb(lv_event_t *e)
+{
+    if (fw_batch_busy()) {
+        return;                     /* 升级中不许换目标 */
+    }
+    const uint32_t ip = (uint32_t)(uintptr_t)lv_event_get_user_data(e);
+    if (ip == 0 || ip == s_upg_sel_ip) {
+        return;
+    }
+    s_upg_sel_ip = ip;
+    /* 换了设备，"这台是不是降级"的结论要重新算，确认状态不能带过去 */
+    s_upg_confirm = false;
+    build_upg_list();
+}
+
+/* "升级这台"（详情页跳过来）：把它设为唯一目标 */
+static void upg_select_ip(uint32_t ip)
+{
+    if (ip != 0) {
+        s_upg_sel_ip = ip;
+    }
+}
+
+static void upg_mod_cb(lv_event_t *e)
+{
+    if (fw_batch_busy()) {
+        return;
+    }
+    const int m = (int)(intptr_t)lv_event_get_user_data(e);
+    if (m < 0 || m >= UPG_MOD_N) {
+        return;
+    }
+    s_upg_module = UPG_MODS[m];
+    /* 模块变了，要换的是"哪个包"而不只是高亮：重挑一次固件，
+     * 否则选了 SCM 还拿着 IOTM 的包在刷。 */
+    upg_pick_fw();
+    build_upg_marks();
+}
+
+/* 卡上这个包比设备旧，但清单里有更新的版本 —— "下载最新"这条路。
+ *
+ * 走的是现有的 fw_dl（清单 link → .tmp → MD5 → rename），和"卡里没固件"那个
+ * 下载按钮完全同一条链路，只是入口藏在版本块里：用户是看到"卡上更旧"才想下新的，
+ * 这一步不该让他离开这一页去找串口命令。 */
+static void upg_dl_latest_cb(lv_event_t *e)
+{
+    (void)e;
+
+    if (fw_batch_busy() || fw_dl_busy()) {
+        return;
+    }
+    if (!fw_catalog_manifest_ok()) {
+        ESP_LOGW(TAG, "没有可用的清单，先敲 fwsync 拉一份再下");
+        return;
+    }
+    /* 下载不需要那个"降级二次确认"，顺手作废掉：
+     * 否则下完回来按钮还挂着橙色"确认降级"，容易误触。 */
+    s_upg_confirm = false;
+
+    (void)bsp_sdcard_mount_now();
+    const esp_err_t err = fw_dl_start(UPG_PRODUCT, fw_module_key(s_upg_module));
     if (err == ESP_OK) {
-        err = ota_client_start(r->ip, r->uid, r->mac, &img);
+        ESP_LOGI(TAG, "卡上 %s 是 %s，清单最新 %s，开始下载",
+                 fw_module_str(s_upg_module),
+                 s_upg_fw_ver[0] ? s_upg_fw_ver : "?",
+                 s_upg_has_latest ? s_upg_latest : "?");
+    } else {
+        ESP_LOGE(TAG, "启动下载失败：%s", esp_err_to_name(err));
     }
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "发起升级失败：%s", esp_err_to_name(err));
-    }
-
-    free(r);
-    vTaskDelete(NULL);
 }
 
 static void upg_start_cb(lv_event_t *e)
 {
     (void)e;
 
-    if (s_upg_sel < 0 || ota_client_busy()) {
+    /* 升级中这个按钮就是"取消"：只剩一个按钮，不再另外加控件 */
+    if (fw_batch_busy()) {
+        fw_batch_cancel();
+        return;
+    }
+    /* 下载中同理 */
+    if (fw_dl_busy()) {
+        fw_dl_cancel();
         return;
     }
 
-    dev_entry_t snap[APP_DEV_MAX];
-    int n = dev_table_snapshot(snap, APP_DEV_MAX);
-    if (s_upg_sel >= n) {
+    if (!s_upg_fw_ok) {
+        /* 本地没有这个模块的固件 —— 按钮此刻显示的是"下载"，去清单里拉一份。
+         * 下完会触发一次重扫，文件挑到了按钮自己会变回"开始升级"。 */
+        if (!fw_catalog_manifest_ok()) {
+            ESP_LOGW(TAG, "没有可用的清单，先敲 fwsync 拉一份再下");
+            return;
+        }
+        (void)bsp_sdcard_mount_now();
+        const esp_err_t derr = fw_dl_start(UPG_PRODUCT, fw_module_key(s_upg_module));
+        if (derr != ESP_OK) {
+            ESP_LOGE(TAG, "启动下载失败：%s", esp_err_to_name(derr));
+        }
         return;
     }
 
-    const dev_entry_t *d = &snap[s_upg_sel];
-    if (!d->identified || d->ip == 0) {
+    if (s_upg_sel_ip == 0) {
         return;
     }
 
-    upg_req_t *r = calloc(1, sizeof(*r));
-    if (r == NULL) {
+    /* 卡上这个包比设备当前跑的版本还旧 —— 不禁止（回滚到旧版本是合理需求），
+     * 但也不能一点就刷：第一下只把按钮换成"确认"，第二下才真的发。
+     * 8 s 内没有再点就自动退回（见 refresh_cb），避免过一会儿误触。 */
+    if (s_upg_vcmp < 0 && !s_upg_confirm) {
+        const char *dv = upg_dev_ver(dev_table_find_ip(s_upg_sel_ip));
+        s_upg_confirm = true;
+        s_upg_confirm_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        ESP_LOGW(TAG, "%s 的版本 %s 低于设备当前 %s，等二次确认",
+                 s_upg_fw.name, s_upg_fw_ver[0] ? s_upg_fw_ver : "?",
+                 dv != NULL ? dv : "?");
+        /* 立刻换按钮外观：refresh_cb 400 ms 才跑一拍，等它会把"点了没反应"
+         * 的错觉留给用户。s_upg_btn_key 同步成 5，避免下一拍又被改回去。 */
+        s_upg_btn_key = 5;
+        lv_obj_set_style_bg_color(s_upg_btn, lv_color_hex(C_ORANGE), LV_PART_MAIN);
+        set_txt(s_upg_btn_lbl, i18n_t(U_DG_CONFIRM));
+
+        /* 提示行同步改成"再点一次就确认降级"，并把色从橙提成红：
+         * 之前只把按钮文字换成"确认"，谁也不知道在确认什么。 */
+        s_upg_hint_key = 2;
+        set_txt(s_upg_hint, i18n_t(U_DG_TIP));
+        lv_obj_set_style_text_color(s_upg_hint, lv_color_hex(C_RED), LV_PART_MAIN);
+        lv_obj_remove_flag(s_upg_hint, LV_OBJ_FLAG_HIDDEN);
         return;
     }
 
-    r->ip = d->ip;
-    r->hw = d->id.hw_ver;
-    memcpy(r->uid, d->id.uid, DEV_UID_LEN);
-    memcpy(r->mac, d->mac, 6);
-    memcpy(r->fw, d->id.fw_ver, 4);
+    /* 列表是几秒前扫的，卡可能已经被拔：现查一次大小。
+     * 用旧 size 发，Content-Length 和实读字节对不上，设备会一直等剩下的。 */
+    uint32_t sz = 0;
+    if (fw_store_probe(s_upg_fw.path, &sz) != ESP_OK) {
+        ESP_LOGE(TAG, "打不开 %s（TF 卡被拔了？）", s_upg_fw.path);
+        return;
+    }
 
-    /* 不用 strncpy：目标 17 字节、n=16 时 GCC 会判 -Werror=stringop-truncation。
-     * r 是 calloc 出来的，拷完手动补 0 即可，语义仍是"线上 16 B 定长、不足补 0"。 */
-    size_t mlen = strnlen(d->id.model, DEV_MODEL_LEN);
-    memcpy(r->model, d->id.model, mlen);
-    r->model[mlen] = '\0';
+    fw_item_t it = s_upg_fw;
+    it.size = sz;
 
-    if (xTaskCreate(upg_task, "ui_upg", 6144, r, tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
-        free(r);
+    const uint32_t ip = s_upg_sel_ip;
+    /* expect_ver 传 NULL：由 fw_batch 从文件名推（IOTM-01-04-0196.bin → 01.04.0196），
+     * 用来在升级后回读 /device 确认版本真的变了。 */
+    esp_err_t err = fw_batch_start(&it, s_upg_module, &ip, 1, NULL);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "启动升级失败：%s", esp_err_to_name(err));
     }
 }
 
-static void upg_chip_cb(lv_event_t *e)
-{
-    s_upg_sel = (int)(intptr_t)lv_event_get_user_data(e);
-    s_upg_have_sig = false;         /* 强制重画选中态 */
-}
+/* ---------------- 左卡：设备单选 ---------------- */
 
 static void build_upg_list(void)
 {
-    dev_entry_t snap[APP_DEV_MAX];
-    int n = dev_table_snapshot(snap, APP_DEV_MAX);
+    dev_entry_t *snap = s_dsnap;
+    const int n = dev_table_snapshot(snap, APP_DEV_MAX);
 
     lv_obj_clean(s_upg_list);
 
     if (n == 0) {
-        /* 一台设备都没有时，"SELECT DEVICE" 这个标题是空指的（下面没有可选的东西），
-         * 先把标题藏掉，只留居中的 "No device"，卡片里不出现两行自相矛盾的文案。 */
         if (s_upg_hdr != NULL) {
             lv_obj_add_flag(s_upg_hdr, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_upg_sep != NULL) {
+            lv_obj_add_flag(s_upg_sep, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_upg_cnt != NULL) {
+            lv_obj_add_flag(s_upg_cnt, LV_OBJ_FLAG_HIDDEN);
         }
 
         lv_obj_t *l = mk_label(s_upg_list);
         lv_label_set_text(l, i18n_t(S_NO_DEVICE));
         lv_obj_set_style_text_font(l, UI_F_SMALL, LV_PART_MAIN);
         lv_obj_set_style_text_color(l, lv_color_hex(C_SUB), LV_PART_MAIN);
-        lv_obj_center(l);        /* 标题收起来后整块列表区是空的，居中比贴左上角好看 */
+        lv_obj_center(l);
+        s_upg_sel      = -1;
+        s_upg_sel_ip   = 0;
         return;
     }
 
     if (s_upg_hdr != NULL) {
         lv_obj_remove_flag(s_upg_hdr, LV_OBJ_FLAG_HIDDEN);
     }
-
-    if (s_upg_sel >= n) {
-        s_upg_sel = 0;
+    if (s_upg_sep != NULL) {
+        lv_obj_remove_flag(s_upg_sep, LV_OBJ_FLAG_HIDDEN);
     }
-    if (s_upg_sel < 0) {
-        s_upg_sel = 0;
+    if (s_upg_cnt != NULL) {
+        lv_obj_remove_flag(s_upg_cnt, LV_OBJ_FLAG_HIDDEN);
+        set_txt_fmt(s_upg_cnt, "%d", n);
+    }
+
+    /* 按 IP 找回上次选中的那台（顺序可能已经变了），找不到就退回第一台 */
+    if (s_upg_sel_ip != 0) {
+        s_upg_sel = -1;
+        for (int i = 0; i < n; i++) {
+            if (snap[i].ip == s_upg_sel_ip) {
+                s_upg_sel = i;
+                break;
+            }
+        }
+    }
+    if (s_upg_sel < 0 || s_upg_sel >= n) {
+        s_upg_sel    = 0;
+        s_upg_sel_ip = snap[0].ip;
     }
 
     for (int i = 0; i < n; i++) {
         const dev_entry_t *e = &snap[i];
-        bool sel = (i == s_upg_sel);
+        const bool sel = (i == s_upg_sel);
 
-        lv_obj_t *c = card(s_upg_list, 0, i * 80, 356, 68, 14);
+        /* 条目 432×56、步进 62：去掉 IP/MAC 那行后一行字就够了，
+         * 条目压矮一点，同样 340 高的列表区能多放一台（5 台满屏，第 6 台起滚动）。 */
+        lv_obj_t *c = card(s_upg_list, 0, i * 62, 432, 56, 14);
         lv_obj_set_style_border_width(c, sel ? 2 : 1, LV_PART_MAIN);
         lv_obj_set_style_border_color(c, lv_color_hex(sel ? C_BLUE : C_LINE), LV_PART_MAIN);
         if (sel) {
             lv_obj_set_style_bg_color(c, lv_color_hex(0xEAF3FF), LV_PART_MAIN);
         }
         lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(c, upg_chip_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_add_event_cb(c, upg_row_cb, LV_EVENT_CLICKED, (void *)(uintptr_t)e->ip);
 
-        text(c, e->identified ? e->id.model : i18n_t(S_UNKNOWN), UI_F_BASE, C_TXT, 16, 10);
+        lv_obj_t *dot = plain(c);
+        lv_obj_set_size(dot, 8, 8);
+        lv_obj_set_pos(dot, 16, 24);
+        lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(dot, lv_color_hex(e->online ? C_GREEN : C_SUB), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
 
-        char sub[32];
-        snprintf(sub, sizeof(sub), "%d.%d.%d.%d", ip_a(e->ip), ip_b(e->ip), ip_c(e->ip), ip_d(e->ip));
-        text(c, sub, UI_F_SMALL, C_SUB, 16, 38);
+        char mname[40];
+        dev_model_display(e->identified ? e->id.model : NULL, mname, sizeof(mname));
+        if (mname[0] == '\0') {
+            snprintf(mname, sizeof(mname), "%s", i18n_t(S_UNKNOWN));
+        }
+        /* 只画"型号 | 设备名"一行，并垂直居中。
+         * IP 和 MAC 不再显示：这一页要认的是"哪一台"（型号 + deviceName 已经够），
+         * 两组地址占掉半行还逼着眼睛去比对十六进制；要查地址去详情页。 */
+        draw_model_name(c, mname, e->hostname, 32, 15, 418);
     }
 }
 
+/* ---------------- Module 五选一 ---------------- */
+
+static void upg_mod_chip_make(lv_obj_t *parent, int i, int x)
+{
+    lv_obj_t *c = plain(parent);
+    lv_obj_set_pos(c, x, 430);
+    /* 440 可用宽度放 5 个：5×80 + 4×10 = 440，正好铺满 */
+    lv_obj_set_size(c, 80, 48);
+    lv_obj_set_style_radius(c, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(c, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(c, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(c, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(c, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_add_flag(c, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(c, upg_mod_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+
+    lv_obj_t *l = mk_label(c);
+    lv_label_set_text(l, fw_module_str(UPG_MODS[i]));
+    lv_obj_set_style_text_font(l, UI_F_BASE, LV_PART_MAIN);
+    lv_obj_set_style_text_color(l, lv_color_hex(C_TXT), LV_PART_MAIN);
+    lv_obj_center(l);
+
+    s_upg_mod_chip[i] = c;
+    s_upg_mod_lbl[i]  = l;
+}
+
+static void build_upg_marks(void)
+{
+    for (int i = 0; i < UPG_MOD_N; i++) {
+        if (s_upg_mod_chip[i] == NULL || s_upg_mod_lbl[i] == NULL) {
+            continue;
+        }
+        const bool on = (s_upg_module == UPG_MODS[i]);
+        lv_obj_set_style_border_width(s_upg_mod_chip[i], on ? 2 : 1, LV_PART_MAIN);
+        lv_obj_set_style_border_color(s_upg_mod_chip[i],
+                                      lv_color_hex(on ? C_BLUE : C_LINE), LV_PART_MAIN);
+        lv_obj_set_style_bg_color(s_upg_mod_chip[i],
+                                  lv_color_hex(on ? 0xEAF3FF : 0xFFFFFF), LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_upg_mod_lbl[i],
+                                    lv_color_hex(on ? C_BLUE : C_TXT), LV_PART_MAIN);
+    }
+}
+
+/* ---------------- 页面骨架 ---------------- */
+
 static void build_upgrade(lv_obj_t *page)
 {
-    /* 左：设备选择 */
-    lv_obj_t *left = card(page, 20, CONTENT_Y, 380, 492, 20);
-    s_upg_hdr = text(left, i18n_t(U_SELECT_DEVICE), UI_F_SMALL, C_SUB, 20, 18);
+    /* 左：设备单选 + Module 选择（480）。右：进度环 + 状态 + 按钮（484）。 */
+    lv_obj_t *left = card(page, 20, CONTENT_Y, 480, 492, 20);
+
+    s_upg_hdr = text(left, i18n_t(U_SELECT_DEVICE), UI_F_BASE, C_TXT, 20, 14);
+
+    s_upg_cnt = text(left, "", UI_F_SMALL, C_SUB, 0, 18);
+    lv_obj_align(s_upg_cnt, LV_ALIGN_TOP_RIGHT, -20, 18);
+
+    s_upg_sep = plain(left);
+    lv_obj_set_pos(s_upg_sep, 20, 50);
+    lv_obj_set_size(s_upg_sep, 440, 1);
+    lv_obj_set_style_bg_color(s_upg_sep, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_upg_sep, LV_OPA_COVER, LV_PART_MAIN);
 
     s_upg_list = plain(left);
-    lv_obj_set_pos(s_upg_list, 12, 50);
-    lv_obj_set_size(s_upg_list, 356, 424);
+    lv_obj_set_pos(s_upg_list, 20, 58);
+    lv_obj_set_size(s_upg_list, 448, 340);
     lv_obj_add_flag(s_upg_list, LV_OBJ_FLAG_CLICKABLE);   /* 滚动判定要求可点 */
     lv_obj_add_flag(s_upg_list, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(s_upg_list, LV_DIR_VER);
-    lv_obj_set_scrollbar_mode(s_upg_list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_set_scrollbar_mode(s_upg_list, LV_SCROLLBAR_MODE_ACTIVE);
+    lv_obj_set_style_width(s_upg_list, 6, LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(s_upg_list, lv_color_hex(0xD8D8DE), LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(s_upg_list, LV_OPA_COVER, LV_PART_SCROLLBAR);
+    lv_obj_set_style_radius(s_upg_list, 3, LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(s_upg_list, LV_OPA_TRANSP, LV_PART_MAIN);
 
-    /* 右：进度环 */
-    lv_obj_t *right = card(page, 416, CONTENT_Y, 588, 492, 20);
+    text(left, "Module", UI_F_SMALL, C_SUB, 20, 406);
+    for (int i = 0; i < UPG_MOD_N; i++) {
+        upg_mod_chip_make(left, i, 20 + i * 90);
+    }
+    build_upg_marks();
 
-    s_upg_arc = lv_arc_create(right);
-    lv_obj_set_size(s_upg_arc, 210, 210);
-    lv_obj_align(s_upg_arc, LV_ALIGN_TOP_MID, 0, 34);
-    lv_arc_set_rotation(s_upg_arc, 0);
-    lv_arc_set_bg_angles(s_upg_arc, 135, 45);
-    lv_arc_set_range(s_upg_arc, 0, 100);
-    lv_arc_set_value(s_upg_arc, 0);
-    lv_obj_remove_flag(s_upg_arc, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_style(s_upg_arc, NULL, LV_PART_KNOB);
-    lv_obj_set_style_arc_width(s_upg_arc, 14, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_upg_arc, lv_color_hex(0xE9E9EE), LV_PART_MAIN);
-    lv_obj_set_style_arc_width(s_upg_arc, 14, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(s_upg_arc, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(s_upg_arc, true, LV_PART_INDICATOR);
+    /* 右卡：目标 + 版本对比 + 进度条 + 状态 + 按钮（492 高） */
+    lv_obj_t *right = card(page, 520, CONTENT_Y, 484, 492, 20);
 
-    /* 百分比：宽度锁成和圆环同宽（210）再居中文字。
-     * 让 label 自适应宽度的话，"9%" 变 "100%" 时盒子只有右边变长，
-     * 中心跟着左移，看起来数字一直不在环正中。 */
-    s_upg_pct = text(right, "0%", UI_F_LARGE, C_TXT, 0, 0);
-    lv_obj_set_width(s_upg_pct, 210);
+    s_upg_tgt = text(right, "-", UI_F_SMALL, C_SUB, 0, 0);
+    lv_obj_set_width(s_upg_tgt, 440);
+    lv_obj_set_style_text_align(s_upg_tgt, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_label_set_long_mode(s_upg_tgt, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_upg_tgt, LV_ALIGN_TOP_MID, 0, 18);
+
+    /* ---- 版本对比块：两级比较 ----
+     * 第一级：卡上这个包 vs 清单（线上）里的最新版本 —— 回答"卡上是不是最新的"；
+     * 第二级：卡上这个包 vs 设备当前运行版本 —— 回答"能不能升 / 会不会降级"。
+     * 三行数据都必须同屏可见：只显示两行时，"卡上比设备新"和"卡上比线上旧"
+     * 会各自成立却看不出矛盾（0196 对 0149 是可升级，可线上已经 0201 了）。 */
+    lv_obj_t *vb = plain(right);
+    lv_obj_set_pos(vb, 22, 54);
+    lv_obj_set_size(vb, 440, 136);
+    lv_obj_set_style_radius(vb, 14, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(vb, lv_color_hex(0xF2F2F7), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(vb, LV_OPA_COVER, LV_PART_MAIN);
+
+    text(vb, i18n_t(U_VER_NOW), UI_F_SMALL, C_SUB, 18, 14);
+    s_upg_ver_cur = text(vb, "-", UI_F_BASE, C_TXT, 0, 12);
+    lv_obj_align(s_upg_ver_cur, LV_ALIGN_TOP_RIGHT, -18, 12);
+
+    lv_obj_t *lb_card = text(vb, i18n_t(U_VER_CARD), UI_F_SMALL, C_SUB, 18, 48);
+    /* 角标按**标签右边缘**定位，不写死 x。
+     * 英文标签比中文宽得多（"TF card" 对"卡上"），写死 66 时角标会直接压在
+     * 标签上 —— 英文界面里那种"字叠字"就是这么来的。 */
+    s_upg_card_tag = text(vb, "", UI_F_SMALL, C_SUB, 0, 0);
+    lv_obj_align_to(s_upg_card_tag, lb_card, LV_ALIGN_OUT_RIGHT_MID, 8, 0);
+    s_upg_ver_card = text(vb, "-", UI_F_BASE, C_TXT, 0, 46);
+    lv_obj_align(s_upg_ver_card, LV_ALIGN_TOP_RIGHT, -18, 46);
+
+    text(vb, i18n_t(U_VER_ONLINE), UI_F_SMALL, C_SUB, 18, 82);
+    s_upg_ver_online = text(vb, "-", UI_F_BASE, C_TXT, 0, 80);
+    lv_obj_align(s_upg_ver_online, LV_ALIGN_TOP_RIGHT, -18, 80);
+
+    /* 结论（第二级：卡上 vs 设备）："可升级" / "已是最新" / "版本更低"。
+     * 上面三行是数据、这一行是判断，层次才分得开。
+     * 限宽 250 并在超长时裁切：右边 276 起就是"下载最新"chip，
+     * 英文结论（older than device）再长也不能爬过去压住按钮。 */
+    s_upg_ver_tag = text(vb, "", UI_F_SMALL, C_SUB, 18, 112);
+    lv_obj_set_width(s_upg_ver_tag, 250);
+    lv_label_set_long_mode(s_upg_ver_tag, LV_LABEL_LONG_CLIP);
+
+    /* "下载最新"：卡上落后于线上时出现（默认隐藏），位置在结论行右端。
+     * 它服务的是第一级结论（卡上旧了），不再要求"卡上比设备旧"——
+     * 卡上 0196、设备 0149、线上 0201 这一组，照样该提示去下 0201。 */
+    s_upg_dl_btn = plain(vb);
+    lv_obj_set_size(s_upg_dl_btn, 150, 26);
+    lv_obj_align(s_upg_dl_btn, LV_ALIGN_TOP_RIGHT, -14, 108);
+    lv_obj_set_style_radius(s_upg_dl_btn, 13, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_upg_dl_btn, lv_color_hex(0xEAF3FF), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_upg_dl_btn, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_upg_dl_btn, 1, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_upg_dl_btn, lv_color_hex(C_BLUE), LV_PART_MAIN);
+    lv_obj_add_flag(s_upg_dl_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_upg_dl_btn, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_event_cb(s_upg_dl_btn, upg_dl_latest_cb, LV_EVENT_CLICKED, NULL);
+
+    s_upg_dl_lbl = mk_label(s_upg_dl_btn);
+    lv_label_set_text(s_upg_dl_lbl, i18n_t(U_DL_NEW));
+    lv_obj_set_style_text_font(s_upg_dl_lbl, UI_F_SMALL, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_upg_dl_lbl, lv_color_hex(C_BLUE), LV_PART_MAIN);
+    lv_obj_center(s_upg_dl_lbl);
+
+    /* ---- 进度条 ----
+     * 换掉原来的 240 px 圆环：升级只有一条线性进度，环形读数要绕一圈眼睛，
+     * 而它占掉的高度正好够放三行版本。
+     *
+     * 纵向留白（卡内坐标）：版本块 54~190 → 百分比 210 → 进度条 262 → 状态 300。
+     * 百分比原来是 196、紧贴版本块下沿 6 px，加上大字本身的行高，上半截看着堵；
+     * 现在上下各留出 20 / 12 px，"块 → 数字 → 条"三段才分得开。 */
+    s_upg_pct = text(right, "--", UI_F_LARGE, C_TXT, 0, 0);
+    lv_obj_set_width(s_upg_pct, 440);
     lv_obj_set_style_text_align(s_upg_pct, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_align_to(s_upg_pct, s_upg_arc, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_pos(s_upg_pct, 22, 210);
 
-    /* 状态行和副标题同样处理：文案在"正在连接 / 升级成功 / 失败"之间换，
-     * 自适应宽度会让它们在环下方左右漂。 */
-    s_upg_state = text(right, i18n_t(U_READY), UI_F_BASE, C_TXT, 0, 0);
-    lv_obj_set_width(s_upg_state, 480);
+    s_upg_bar = lv_bar_create(right);
+    lv_obj_remove_flag(s_upg_bar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(s_upg_bar, 22, 262);
+    lv_obj_set_size(s_upg_bar, 440, 16);
+    lv_bar_set_range(s_upg_bar, 0, 100);
+    lv_bar_set_value(s_upg_bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_radius(s_upg_bar, 8, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_upg_bar, lv_color_hex(0xE9E9EE), LV_PART_MAIN);
+    lv_obj_set_style_radius(s_upg_bar, 8, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_upg_bar, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
+
+    s_upg_state = text(right, i18n_t(U_READY), UI_F_BASE, C_TXT, 22, 300);
+    lv_obj_set_width(s_upg_state, 440);
     lv_obj_set_style_text_align(s_upg_state, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_align_to(s_upg_state, s_upg_arc, LV_ALIGN_OUT_BOTTOM_MID, 0, 18);
+    lv_label_set_long_mode(s_upg_state, LV_LABEL_LONG_CLIP);
 
-    s_upg_sub = text(right, i18n_t(U_SELECT_HINT), UI_F_SMALL, C_SUB, 0, 0);
-    lv_obj_set_width(s_upg_sub, 480);
+    /* 副标题要写"这次用的是哪个文件"，宽度锁死避免长短变化时左右跳。
+     * CLIP：英文文件名 + 模块名超宽时裁切，绝不允许绕到下一行 —— 下面 368
+     * 就是降级提示行，一旦换行两者必然叠在一起。 */
+    s_upg_sub = text(right, "", UI_F_SMALL, C_SUB, 22, 336);
+    lv_obj_set_width(s_upg_sub, 440);
+    lv_label_set_long_mode(s_upg_sub, LV_LABEL_LONG_CLIP);
     lv_obj_set_style_text_align(s_upg_sub, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
-    lv_obj_align_to(s_upg_sub, s_upg_state, LV_ALIGN_OUT_BOTTOM_MID, 0, 8);
+
+    /* 降级提示行（默认隐藏）：卡上包比设备旧时出现，先说明"会降级刷写"，
+     * 第一次点完按钮再变成"再点一次按钮即确认降级" —— 只把按钮改名叫"确认"、
+     * 不说确认什么，等于让用户猜。放在状态行和按钮之间的空隙里。 */
+    s_upg_hint = text(right, "", UI_F_SMALL, C_ORANGE, 22, 368);
+    lv_obj_set_width(s_upg_hint, 440);
+    lv_label_set_long_mode(s_upg_hint, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_align(s_upg_hint, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_add_flag(s_upg_hint, LV_OBJ_FLAG_HIDDEN);
 
     s_upg_btn = plain(right);
     lv_obj_set_size(s_upg_btn, 260, 54);
-    lv_obj_align(s_upg_btn, LV_ALIGN_BOTTOM_MID, 0, -30);
+    lv_obj_align(s_upg_btn, LV_ALIGN_BOTTOM_MID, 0, -28);
     lv_obj_set_style_radius(s_upg_btn, 16, LV_PART_MAIN);
     lv_obj_set_style_bg_color(s_upg_btn, lv_color_hex(C_BLUE), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(s_upg_btn, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_add_flag(s_upg_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_upg_btn, upg_start_cb, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *bl = mk_label(s_upg_btn);
-    lv_label_set_text(bl, i18n_t(U_START));
-    lv_obj_set_style_text_font(bl, UI_F_BASE, LV_PART_MAIN);
-    lv_obj_set_style_text_color(bl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
-    lv_obj_center(bl);
+    s_upg_btn_lbl = mk_label(s_upg_btn);
+    lv_label_set_text(s_upg_btn_lbl, i18n_t(U_START));
+    lv_obj_set_style_text_font(s_upg_btn_lbl, UI_F_BASE, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_upg_btn_lbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+    lv_obj_center(s_upg_btn_lbl);
+
+    /* 页面一建好就填一次，别让用户看到半秒的空列表 */
+    upg_pick_fw();
+    build_upg_list();
 }
 
 /* ---------------- 信息页 ---------------- */
@@ -3253,7 +3983,9 @@ static void build_about(lv_obj_t *page)
     row_sep(a, 50, 936, 24);
     ab_row(a, 50, 50, i18n_t(AB_VERSION), APP_VERSION, UI_F_SMALL, C_SUB);
     row_sep(a, 100, 936, 24);
-    ab_row(a, 100, 50, i18n_t(DT_MAC), s_ab_mac, UI_F_SMALL, C_SUB);
+    /* 这一行是本机（P4）以太网口的 MAC，不是设备的 staMac，
+     * 所以不走 DT_MAC —— 那个标签已经改成 /device 的字段名 "staMac" 了。 */
+    ab_row(a, 100, 50, "MAC", s_ab_mac, UI_F_SMALL, C_SUB);
 
     /* ---- 本机固件升级 ----
      * 操作提示并进这张卡的底部（原来是独立一张卡）：三行信息 + 分组标题 +
@@ -3439,37 +4171,6 @@ static void ab_reboot_mask(void)
     s_ab_mask = m;
 }
 
-/* OTA 状态 → 界面文字。中英文都在 i18n 表里，这里只做状态到 ID 的映射。 */
-static const char *state_txt(ota_state_t s)
-{
-    switch (s) {
-    case OTA_STATE_IDLE:    return i18n_t(ST_IDLE);
-    case OTA_STATE_CONNECT: return i18n_t(ST_CONNECT);
-    case OTA_STATE_BEGIN:   return i18n_t(ST_HANDSHAKE);
-    case OTA_STATE_STREAM:  return i18n_t(ST_STREAMING);
-    case OTA_STATE_END:     return i18n_t(ST_VERIFYING);
-    case OTA_STATE_REBOOT:  return i18n_t(ST_REBOOTING);
-    case OTA_STATE_VERIFY:  return i18n_t(ST_WAIT_ONLINE);
-    case OTA_STATE_DONE:    return i18n_t(ST_SUCCESS);
-    case OTA_STATE_FAILED:  return i18n_t(ST_FAILED);
-    default:                return "?";
-    }
-}
-
-static uint32_t state_color(ota_state_t s)
-{
-    if (s == OTA_STATE_DONE) {
-        return C_GREEN;
-    }
-    if (s == OTA_STATE_FAILED) {
-        return C_RED;
-    }
-    if (s == OTA_STATE_IDLE) {
-        return C_SUB;
-    }
-    return C_BLUE;
-}
-
 static void refresh_cb(lv_timer_t *t)
 {
     (void)t;
@@ -3500,17 +4201,6 @@ static void refresh_cb(lv_timer_t *t)
     esp_netif_t *nif = net_eth_netif();
     if (nif != NULL) {
         esp_netif_get_ip_info(nif, &ipinfo);
-    }
-
-    ota_status_t st;
-    ota_client_get_status(&st);
-
-    unsigned pct = 0;
-    if (st.total > 0) {
-        pct = (unsigned)(((uint64_t)st.acked * 100u) / st.total);
-        if (pct > 100) {
-            pct = 100;
-        }
     }
 
     /* ---- 顶部状态栏（全局，所有页面都显示） ----
@@ -3660,7 +4350,7 @@ static void refresh_cb(lv_timer_t *t)
     home_stat_update(now_us);
 
     /* ---- 设备列表 ---- */
-    dev_entry_t snap[APP_DEV_MAX];
+    dev_entry_t *snap = s_dsnap;
     int n = dev_table_snapshot(snap, APP_DEV_MAX);
     uint32_t sig = dev_sig(snap, n);
 
@@ -3686,65 +4376,430 @@ static void refresh_cb(lv_timer_t *t)
 
     /* ---- 升级页 ---- */
     if (s_cur == APP_UPGRADE) {
+        /* 进页面主动扫一次卡；之后靠扫描代次变化重新挑固件 */
+        if (!s_upg_scanned) {
+            s_upg_scanned = true;
+            fw_store_request_scan();
+            upg_pick_fw();
+            /* 清单要在这儿建一次：没有它，"本地缺固件"时按钮就不会变成"下载"。
+             * 已经有缓存时 ensure() 只是比一下 mtime，很便宜。 */
+            (void)fw_catalog_ensure();
+        }
+        uint32_t fg = fw_store_generation();
+        if (fg != s_upg_fw_gen) {
+            s_upg_fw_gen = fg;
+            upg_pick_fw();
+        }
+
         if (!s_upg_have_sig || sig != s_upg_sig) {
             s_upg_sig = sig;
             s_upg_have_sig = true;
             build_upg_list();
         }
 
-        bool busy = ota_client_busy() || (st.state != OTA_STATE_IDLE && st.state != OTA_STATE_DONE
-                                          && st.state != OTA_STATE_FAILED);
-
-        /* 进度真变了才画：arc 和百分比一起，避免每拍重绘圆环那一大片 */
-        if ((int)pct != s_arc_shown) {
-            s_arc_shown = (int)pct;
-            lv_arc_set_value(s_upg_arc, (int32_t)pct);
-            set_txt_fmt(s_upg_pct, "%u%%", pct);
+        /* 右卡顶部：这次升的是哪一台（型号 | 名字 | IP）。
+         * de 在外面还要用（版本对比），所以不能只在块内可见。 */
+        const dev_entry_t *de = NULL;
+        for (int i = 0; i < n; i++) {
+            if (snap[i].ip == s_upg_sel_ip) {
+                de = &snap[i];
+                break;
+            }
+        }
+        {
+            /* 96 字节：mname(32) + hostname(33) + 三段分隔 + IP(15) 有余量，
+             * 80 的话 GCC 会判可能截断（-Werror=format-truncation） */
+            char tbuf[96];
+            if (de != NULL) {
+                char mname[32];
+                dev_model_display(de->identified ? de->id.model : NULL, mname, sizeof(mname));
+                snprintf(tbuf, sizeof(tbuf), "%s  |  %s  |  %d.%d.%d.%d",
+                         mname[0] ? mname : "-",
+                         de->hostname[0] ? de->hostname : "-",
+                         ip_a(de->ip), ip_b(de->ip), ip_c(de->ip), ip_d(de->ip));
+            } else {
+                snprintf(tbuf, sizeof(tbuf), "%s", i18n_t(S_NO_DEVICE));
+            }
+            set_txt(s_upg_tgt, tbuf);
         }
 
-        /* 按钮的显隐只在 busy 翻转时动一次，别每 400 ms 加一次 HIDDEN */
-        if ((int)busy != s_busy_shown) {
-            s_busy_shown = (int)busy;
-            if (busy) {
-                lv_obj_add_flag(s_upg_btn, LV_OBJ_FLAG_HIDDEN);
-            } else {
-                lv_obj_remove_flag(s_upg_btn, LV_OBJ_FLAG_HIDDEN);
+        fw_batch_status_t bs;
+        fw_batch_get(&bs);
+
+        const bool busy = fw_batch_busy();
+
+        /* 批次结果的有效窗口：抓"在跑 → 停"这个下降沿，把结束时刻记下来。
+         * 之后按结果类型给 9 s / 20 s，到点就当作没有结果。
+         * 为什么必须做：fw_batch 的快照在结束后仍保留 DONE + 每台的终态，
+         * 界面照读会把"成功"永远挂在右卡上 —— 用户看到的是"卡住了不会恢复"，
+         * 而且按钮已经是"开始升级"却顶着绿字，分不清这是本次还是上一批的。 */
+        if (busy) {
+            s_upg_busy_was = true;
+        } else if (s_upg_busy_was) {
+            s_upg_busy_was = false;
+            s_upg_res_ms   = (uint32_t)(now_us / 1000);
+        }
+
+        /* 批次结果是"上一次刷的是哪颗芯片"的结论，不是"这台设备"的属性。
+         * 只按 IP 找的话，IOTM 刷完切到 SCM，右卡依旧是绿字"成功" —— 用户以为
+         * SCM 也升过了。这里把"这批刷的模块"和"当前选中的模块"对上，
+         * 对不上就当没有结果（回到"开始升级 / 下载"的正常待机态）。 */
+        const fwq_dev_t *d = (bs.module == s_upg_module)
+                           ? upg_find_state(&bs, s_upg_sel_ip)
+                           : NULL;
+
+        /* 结果过期后 d 置空，下面所有分支自动落回"就绪 / 文件名"。
+         * s_upg_res_ms == 0 表示本次上电还没跑过批次：那种情况下的残留快照
+         * （比如刚从别的页面切回来）也一并作废，不然会显示一个远古结论。 */
+        if (d != NULL && !busy &&
+            (d->st == FWQ_OK || d->st == FWQ_SAME ||
+             d->st == FWQ_FAIL || d->st == FWQ_ABORT)) {
+            const uint32_t now_ms_v = (uint32_t)(now_us / 1000);
+            /* 需要用户处理的结论给长窗口：失败、以及"回了 200 但版本没变 /
+             * 一直没上线"这两种——它们比纯失败更容易被当成成功划过去。 */
+            const bool bad = (d->st == FWQ_FAIL) ||
+                             (d->st == FWQ_OK &&
+                              (d->verify == FWQ_VERIFY_MISMATCH ||
+                               d->verify == FWQ_VERIFY_OFFLINE));
+            const uint32_t hold = bad ? UPG_RES_HOLD_FAIL_MS : UPG_RES_HOLD_MS;
+            if (s_upg_res_ms == 0 || (uint32_t)(now_ms_v - s_upg_res_ms) > hold) {
+                d = NULL;
             }
         }
 
-        const char *st_txt;
-        const char *sub_txt = NULL;
-        uint32_t    st_col;
-        char        sub_buf[48];
+        /* 下载状态：顺便判一次"刚下完"——文件是新的，要重扫卡才能挑到 */
+        fw_dl_status_t ds;
+        fw_dl_get(&ds);
+        const bool dl_busy = (ds.st == FW_DL_RUNNING);
+        if (s_dl_was && !dl_busy) {
+            s_dl_was = false;
+            fw_store_request_scan();        /* 下完/取消后都会走到这里 */
+        }
+        if (dl_busy) {
+            s_dl_was = true;
+        }
 
-        if (busy) {
-            st_txt = state_txt(st.state);
-            st_col = state_color(st.state);
-            snprintf(sub_buf, sizeof(sub_buf), "%u / %u KB", (unsigned)(st.acked / 1024),
-                     (unsigned)(st.total / 1024));
-            sub_txt = sub_buf;
-        } else if (st.state == OTA_STATE_DONE) {
-            st_txt = i18n_t(ST_SUCCESS);
+        /* ---- 两级版本对比 ----
+         * 第二级 vcmp：卡上这个包 vs 设备当前跑的（能不能升 / 会不会降级）
+         * 第一级 mcmp：卡上这个包 vs 清单里的线上版本（卡上是不是最新的）
+         * 两件事必须分开算、分开显示：卡上 0196、设备 0149、线上 0201 这一组，
+         * "可升级"成立、"卡上最新"不成立。合并成一个结论就会自相矛盾。
+         * 设备侧优先用刚回读到的 ver_now（升级完那几秒设备表还没刷新完，
+         * 用表里的旧值会显示成"卡上是新版"，和上面绿字"成功"自相矛盾）。 */
+        const char *v_cur = NULL;
+        if (d != NULL && d->ver_now[0] != '\0') {
+            v_cur = d->ver_now;
+        } else {
+            v_cur = upg_dev_ver(de);
+        }
+
+        int vcmp = -2;
+        if (s_upg_fw_ok && s_upg_fw_ver[0] != '\0' && v_cur != NULL) {
+            vcmp = fw_ver_cmp(s_upg_fw_ver, v_cur);   /* >0 = 卡上更新 */
+        }
+        if (vcmp != s_upg_vcmp) {
+            s_upg_vcmp = vcmp;
+            s_upg_confirm = false;      /* 结论变了，上一次的"确认"不能再算数 */
+        }
+        /* 二次确认有时限：8 s 内没有再按，按钮自己退回"开始升级"。
+         * 否则用户十几秒后随手一按就真刷下去了。 */
+        if (s_upg_confirm &&
+            (uint32_t)(now_us / 1000) - s_upg_confirm_ms > 8000u) {
+            s_upg_confirm = false;
+        }
+
+        /* 第一级：清单版本由 fw_catalog 解析时已落表，这里只是查一次，无网络请求 */
+        s_upg_has_latest = fw_catalog_latest_ver(UPG_PRODUCT,
+                                                fw_module_key(s_upg_module),
+                                                s_upg_latest, sizeof(s_upg_latest));
+        int mcmp = -2;
+        if (s_upg_has_latest && s_upg_fw_ok && s_upg_fw_ver[0] != '\0') {
+            mcmp = fw_ver_cmp(s_upg_latest, s_upg_fw_ver);   /* >0 = 线上更新 */
+        }
+
+        set_txt(s_upg_ver_cur, v_cur != NULL ? v_cur : "-");
+        set_txt(s_upg_ver_card, s_upg_fw_ver[0] != '\0' ? s_upg_fw_ver : "-");
+        set_txt(s_upg_ver_online, s_upg_has_latest ? s_upg_latest : "-");
+
+        /* 卡上那行的角标 = 第一级结论 */
+        const char *ctag_txt = "";
+        uint32_t    ctag_col = C_SUB;
+        if (mcmp > 0) {
+            ctag_txt = i18n_t(U_CARD_OLD);      /* 线上有更新的，卡上这个不是最新的 */
+            ctag_col = C_ORANGE;
+        } else if (mcmp == 0) {
+            ctag_txt = i18n_t(U_CARD_OK);
+            ctag_col = C_GREEN;
+        }
+        /* mcmp < 0：卡上比线上还新（清单没跟上），不给结论；
+         * mcmp == -2：没清单或推不出版本，角标留空。 */
+        if (ctag_col != s_upg_card_tag_col) {
+            s_upg_card_tag_col = ctag_col;
+            lv_obj_set_style_text_color(s_upg_card_tag, lv_color_hex(ctag_col), LV_PART_MAIN);
+        }
+        set_txt(s_upg_card_tag, ctag_txt);
+
+        const char *tag_txt;
+        uint32_t    tag_col;
+        if (vcmp == -2) {
+            tag_txt = i18n_t(S_UNKNOWN);            /* 至少一边没版本，不做判断 */
+            tag_col = C_SUB;
+        } else if (vcmp > 0) {
+            tag_txt = i18n_t(U_VER_NEW);
+            tag_col = C_GREEN;
+        } else if (vcmp == 0) {
+            /* 卡上 == 设备，两级结论会分岔：
+             *   线上也就这个版本 → 真的"已是最新"（灰）；
+             *   线上还有更新的   → 设备是"没得升"，不是"最新"。这时说"已是最新"
+             *   会让用户以为不用管了，而右边的"下载最新"其实已经在等他点。
+             * 判断只用一个 mcmp，不需要再查表。 */
+            if (mcmp > 0) {
+                tag_txt = i18n_t(U_VER_ONLINE_NEW);
+                tag_col = C_ORANGE;
+            } else {
+                tag_txt = i18n_t(U_LATEST);
+                tag_col = C_SUB;
+            }
+        } else {
+            tag_txt = i18n_t(U_VER_LOW);
+            tag_col = C_ORANGE;                     /* 和"确认"按钮同色，不额外引入第三种警示色 */
+        }
+        set_txt(s_upg_ver_tag, tag_txt);
+        if (tag_col != s_upg_tag_col) {
+            s_upg_tag_col = tag_col;
+            lv_obj_set_style_text_color(s_upg_ver_tag, lv_color_hex(tag_col), LV_PART_MAIN);
+        }
+
+        unsigned pct = 0;
+        if (dl_busy && ds.total > 0) {
+            pct = (unsigned)(((uint64_t)ds.sent * 100u) / ds.total);
+        } else if (d != NULL && d->total > 0) {
+            pct = (unsigned)(((uint64_t)d->sent * 100u) / d->total);
+        }
+        if (pct > 100) {
+            pct = 100;
+        }
+
+        /* 进度真变了才画：条和百分比一起，避免每拍重绘整条 440 px */
+        if ((int)pct != s_pct_shown) {
+            s_pct_shown = (int)pct;
+            lv_bar_set_value(s_upg_bar, (int32_t)pct, LV_ANIM_OFF);
+            set_txt_fmt(s_upg_pct, "%u%%", pct);
+        }
+
+        const char *st_txt;
+        uint32_t    st_col;
+        char        sub_buf[96];
+
+        if (dl_busy) {
+            st_txt = i18n_t(U_DL_RUN);
+            st_col = C_BLUE;
+            if (ds.total > 0) {
+                snprintf(sub_buf, sizeof(sub_buf), "%u / %u KB",
+                         (unsigned)(ds.sent / 1024u), (unsigned)(ds.total / 1024u));
+            } else {
+                snprintf(sub_buf, sizeof(sub_buf), "%s  %u KB", ds.cur_name,
+                         (unsigned)(ds.sent / 1024u));
+            }
+        } else if (busy && d != NULL) {
+            /* 推送完 ≠ 升级完。设备收下镜像后要重启，起来之后还要报回新版本，
+             * 这一段由 fw_batch 的 verify_devices() 盯着（最长 45 s，3 s 一轮）。
+             * 原来这里直接 fwq_txt(FWQ_OK) → "SUCCESS"，就是"太快显示成功"的来源：
+             * 发送一结束就绿字，而设备还在重启，版本号过几秒才变。 */
+            if (d->st == FWQ_OK) {
+                st_txt = i18n_t(ST_REBOOTING);
+                st_col = C_BLUE;                /* 蓝色 = 还在进行，不是结论 */
+                if (bs.expect_ver[0] != '\0') {
+                    snprintf(sub_buf, sizeof(sub_buf), "%s %s",
+                             i18n_t(U_WAIT_FOR), bs.expect_ver);
+                } else {
+                    snprintf(sub_buf, sizeof(sub_buf), "%s", i18n_t(ST_WAIT_ONLINE));
+                }
+            } else {
+                st_txt = fwq_txt(d->st);
+                st_col = fwq_color(d->st);
+                snprintf(sub_buf, sizeof(sub_buf), "%u / %u KB",
+                         (unsigned)(d->sent / 1024u), (unsigned)(d->total / 1024u));
+            }
+        } else if (d != NULL && d->st == FWQ_OK) {
+            /* 结论只认回读，不认"设备回了 200"：
+             *   OK      —— 设备重启后报的版本 = 包里的版本，这才叫成功；
+             *   未生效  —— 设备在线但版本没变（写进去了没跑起来 / 刷了旧包）；
+             *   未确认  —— 45 s 内一次都没上线，读不到就不能替它说成功；
+             *   未校验  —— DCM（版本按 Address 分）或文件名没版本号，没有可比对象。
+             * 回读一致时 d->ver_now 已是新版本，上面"设备当前运行"那一行同一拍就变，
+             * 不会出现"绿字成功 + 版本还是旧的"这种自相矛盾。 */
+            switch (d->verify) {
+            case FWQ_VERIFY_OK:
+                st_txt = i18n_t(ST_SUCCESS);
+                st_col = C_GREEN;
+                snprintf(sub_buf, sizeof(sub_buf), "%s  %u ms",
+                         s_upg_fw.name, (unsigned)d->ms);
+                break;
+            case FWQ_VERIFY_MISMATCH:
+                st_txt = i18n_t(U_NOT_APPLIED);
+                st_col = C_RED;
+                snprintf(sub_buf, sizeof(sub_buf), "%s %s",
+                         i18n_t(U_STILL), d->ver_now[0] ? d->ver_now : "-");
+                break;
+            case FWQ_VERIFY_OFFLINE:
+                st_txt = i18n_t(U_NOT_CONFIRMED);
+                st_col = C_ORANGE;
+                snprintf(sub_buf, sizeof(sub_buf), "%s", i18n_t(U_DEV_OFFLINE));
+                break;
+            default:                            /* SKIP / NONE（被取消） */
+                /* 回读窗口里一直没读到，但设备表后来又问到了、而且正是期望版本 ——
+                 * 以设备表为准改判成功。ELV 就吃过这个亏：重启后 httpd 先起，
+                 * controller 跟模组握手晚 5 s，回读那一次恰好落在空档里，
+                 * 界面挂着 not verified，上面"设备当前运行"却已经是 05.84。 */
+                if (d->verify == FWQ_VERIFY_SKIP && bs.expect_ver[0] != '\0' &&
+                    v_cur != NULL && fw_ver_cmp(v_cur, bs.expect_ver) == 0) {
+                    st_txt = i18n_t(ST_SUCCESS);
+                    st_col = C_GREEN;
+                    snprintf(sub_buf, sizeof(sub_buf), "%s", s_upg_fw.name);
+                } else {
+                    st_txt = i18n_t(U_NOT_VERIFIED);
+                    st_col = C_ORANGE;
+                    snprintf(sub_buf, sizeof(sub_buf), "%s", s_upg_fw.name);
+                }
+                break;
+            }
+        } else if (d != NULL && d->st == FWQ_SAME) {
+            st_txt = i18n_t(U_LATEST);
             st_col = C_GREEN;
-            sub_txt = i18n_t(U_SUCCESS_HINT);
-        } else if (st.state == OTA_STATE_FAILED) {
-            st_txt = i18n_t(ST_FAILED);
+            snprintf(sub_buf, sizeof(sub_buf), "%s", s_upg_fw.name);
+        } else if (d != NULL && (d->st == FWQ_FAIL || d->st == FWQ_ABORT)) {
+            st_txt = (d->st == FWQ_ABORT) ? i18n_t(U_CANCEL) : i18n_t(ST_FAILED);
+            st_col = (d->st == FWQ_ABORT) ? C_SUB : C_RED;
+            /* 小字走 i18n（不是 fw_ota_*_str 那套固定中文），英文界面才不会成方块。
+             * 设备拒绝时把 result 码一起印出来：屏幕只说"设备拒绝"没法排查，
+             * 而 -3 镜像校验失败 / -7 已有升级在进行 的处置方式完全不同。 */
+            if (d->st == FWQ_ABORT) {
+                snprintf(sub_buf, sizeof(sub_buf), "%s", s_upg_fw.name);
+            } else if (d->err == FW_OTA_ERR_DEVICE) {
+                snprintf(sub_buf, sizeof(sub_buf), "%s (result %d)",
+                         i18n_t(ota_result_id(d->result)), d->result);
+            } else {
+                snprintf(sub_buf, sizeof(sub_buf), "%s", i18n_t(ota_err_id(d->err)));
+            }
+        } else if (!s_upg_fw_ok && !busy && ds.st == FW_DL_DONE && ds.fail > 0 &&
+                   ds.last_err[0] != '\0') {
+            /* 下载失败：界面只说"下载失败 + 哪个模块"，具体原因（DNS/HTTP/MD5）看日志 */
+            st_txt = i18n_t(U_DL_FAIL);
             st_col = C_RED;
-            snprintf(sub_buf, sizeof(sub_buf), i18n_t(U_ERR_FMT), st.err_code);
-            sub_txt = sub_buf;
+            snprintf(sub_buf, sizeof(sub_buf), "%s  %s",
+                     fw_module_str(s_upg_module), i18n_t(U_DL_FAIL));
+        } else if (!s_upg_fw_ok) {
+            /* 空闲但没挑到固件：把"缺的是哪个模块"写出来。
+             * 用的是已有文案（"没有固件文件"），不新增字形 —— 字库只有 243 码点，
+             * 加字得重跑 tools/fontgen/gen_fonts.py 才能显示。 */
+            st_txt = i18n_t(U_FW_EMPTY);
+            st_col = C_SUB;
+            snprintf(sub_buf, sizeof(sub_buf), "%s  %s",
+                     fw_module_str(s_upg_module), i18n_t(U_FW_EMPTY));
         } else {
             st_txt = i18n_t(U_READY);
             st_col = C_TXT;
-            sub_txt = i18n_t(U_SELECT_HINT);
+            /* 只写"文件名 + 大小"：模块名已经在上排 chip 里高亮着，名字右边再挂一个
+             * "IOTM" 是同一句话说了两遍，还白占 40 px 宽度（长文件名下会挤掉大小）。 */
+            snprintf(sub_buf, sizeof(sub_buf), "%s (%u KB)",
+                     s_upg_fw.name, (unsigned)((s_upg_fw.size + 1023u) / 1024u));
         }
 
         set_txt(s_upg_state, st_txt);
-        set_txt(s_upg_sub, sub_txt);
+        set_txt(s_upg_sub, sub_buf);
 
         if (st_col != s_upg_col_shown) {
             s_upg_col_shown = st_col;
             lv_obj_set_style_text_color(s_upg_state, lv_color_hex(st_col), LV_PART_MAIN);
         }
+
+        /* 按钮只有一个，按上下文换语义（省一整套布局）：
+         *   升级中 → 取消（红） | 下载中 → 取消（红）
+         *   本地没这个模块的固件、但有清单 → 下载（蓝）
+         *   卡上版本比设备低 → 开始升级（蓝）→ 按一下变"确认降级"（橙）→ 再按才刷
+         *   都就绪 → 开始升级（蓝） | 其余 → 灰（并**不可点**） */
+        const bool ready = s_upg_fw_ok && (s_upg_sel_ip != 0);
+        const bool can_dl = !s_upg_fw_ok && fw_catalog_manifest_ok();
+
+        uint32_t btn_mode;
+        if (busy) {
+            btn_mode = 2;
+        } else if (dl_busy) {
+            btn_mode = 4;
+        } else if (ready && s_upg_vcmp < 0) {
+            btn_mode = s_upg_confirm ? 5 : 1;   /* 5 = 降级待确认 */
+        } else if (ready) {
+            btn_mode = 1;
+        } else if (can_dl) {
+            btn_mode = 3;
+        } else {
+            btn_mode = 0;
+        }
+
+        if (btn_mode != s_upg_btn_key) {
+            s_upg_btn_key = btn_mode;
+            const bool red = (btn_mode == 2 || btn_mode == 4);
+            lv_obj_set_style_bg_color(s_upg_btn,
+                                      lv_color_hex(red        ? C_RED
+                                                   : (btn_mode == 0) ? 0xC7C7CC
+                                                   : (btn_mode == 5) ? C_ORANGE
+                                                                     : C_BLUE),
+                                      LV_PART_MAIN);
+            set_txt(s_upg_btn_lbl,
+                    (btn_mode == 2 || btn_mode == 4) ? i18n_t(U_CANCEL)
+                    : (btn_mode == 3)                ? i18n_t(U_DL)
+                    : (btn_mode == 5)                ? i18n_t(U_DG_CONFIRM)
+                                                     : i18n_t(U_START));
+            /* 灰态彻底不可点：只变灰的话 CLICKABLE 还在，点上去照样进
+             * upg_start_cb（然后被里面一串 return 咽掉），手感像"按钮坏了"。 */
+            if (btn_mode == 0) {
+                lv_obj_remove_flag(s_upg_btn, LV_OBJ_FLAG_CLICKABLE);
+            } else {
+                lv_obj_add_flag(s_upg_btn, LV_OBJ_FLAG_CLICKABLE);
+            }
+        }
+
+        /* ---- "下载最新"：服务第一级结论（卡上落后于线上） ----
+         * 判据全在内存里 —— 清单版本由 fw_catalog 解析时已落表，mcmp 上面算过了。
+         * 注意这里**不再要求"卡上比设备旧"**：卡上 0196 / 设备 0149 / 线上 0201
+         * 这一组，虽然当前是"可升级"，但卡上并不是最新的，照样该给下载入口。 */
+        const bool show_dl = (mcmp > 0) && !busy && !dl_busy;
+        if (show_dl != s_upg_dl_vis) {
+            s_upg_dl_vis = show_dl;
+            if (show_dl) {
+                lv_obj_remove_flag(s_upg_dl_btn, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_upg_dl_btn, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+
+        /* 2) 提示行：说清"这一下按下去会发生什么"，而不是只把按钮改个名。
+         *    0 = 不显示（不降级 / 正在干活）；1 = 警告；2 = 等第二次确认。 */
+        int      hint_key = 0;
+        uint32_t hint_col = C_ORANGE;
+        if (s_upg_vcmp < 0 && s_upg_fw_ok && !busy && !dl_busy) {
+            if (s_upg_confirm) {
+                hint_key = 2;
+                hint_col = C_RED;
+            } else {
+                hint_key = 1;
+            }
+        }
+        if (hint_key != s_upg_hint_key) {
+            s_upg_hint_key = hint_key;
+            if (hint_key == 0) {
+                lv_obj_add_flag(s_upg_hint, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                set_txt(s_upg_hint, (hint_key == 2) ? i18n_t(U_DG_TIP)
+                                                    : i18n_t(U_DG_WARN));
+                lv_obj_set_style_text_color(s_upg_hint, lv_color_hex(hint_col), LV_PART_MAIN);
+                lv_obj_remove_flag(s_upg_hint, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    } else {
+        /* 离开页面：下次进来重新扫卡（用户可能刚插上卡） */
+        s_upg_scanned = false;
     }
 
     /* ---- 信息页 ---- */
@@ -3779,17 +4834,18 @@ static void refresh_cb(lv_timer_t *t)
          * heap_caps 只统计到 462 KB 左右，差额是静态段 + 启动预留。那段内存
          * 应用拿不到，但确实被占着，所以条上单独涂灰；不把它从总数里悄悄
          * 减掉 —— 否则"共 462 KB"会让人以为这颗芯片只有这么多 RAM。
-         * 百分比同样按 768 算，和条保持一致。 */
-        const size_t ram_total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        const size_t ram_free  = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+         * 百分比同样按 768 算，和条保持一致。
+         * 三段数值统一由 mem_stat() 给，主页占率条用的也是它（以前两处
+         * 各算各的，主页 50% / 这里 70%，同一个时刻两个数）。 */
+        const mem_stat_t mstat = mem_stat();
 
-        const unsigned hw_kb   = UI_RAM_HW_KB;
-        const unsigned heap_kb = (unsigned)(ram_total / 1024u);
-        const unsigned free_kb = (unsigned)(ram_free / 1024u);
-        const unsigned rsvd_kb = hw_kb > heap_kb ? hw_kb - heap_kb : 0u;
-        const unsigned used_kb = hw_kb > free_kb ? hw_kb - free_kb : hw_kb;  /* 含预留 */
+        const unsigned hw_kb   = mstat.hw_kb;
+        const unsigned heap_kb = mstat.heap_kb;
+        const unsigned free_kb = mstat.free_kb;
+        const unsigned rsvd_kb = mstat.rsvd_kb;
+        const unsigned used_kb = mstat.used_kb;      /* 含预留 */
         const unsigned hw_safe = hw_kb > 0u ? hw_kb : 1u;
-        const unsigned ram_pct = (unsigned)(((uint64_t)used_kb * 100u + hw_safe / 2u) / hw_safe);
+        const unsigned ram_pct = mstat.pct;
 
         /* 只在百分比整数变化时重画：1% ≈ 7.7 KB，稳态下三段条完全不重绘 */
         if ((int)ram_pct != s_in_mem_shown) {
@@ -4120,12 +5176,10 @@ static void ui_app_rebuild(void)
     s_heap_shown     = -1;
     s_in_mem_shown   = -1;
     s_flash_shown    = -1;
-    s_arc_shown      = -1;
     s_busy_shown     = -1;
     s_lan_key        = -1;
     s_lan_drawn      = -1;      /* 图标是新建的对象，必须重画一次 */
     s_lan_fg_drawn   = 0;
-    s_upg_col_shown  = 0xFFFFFFFFu;
 
     /* 桌面卡片：新 label 都是新对象，台数/内存/TF 行必须重写一次 */
     s_home_online_shown    = -1;
@@ -4140,8 +5194,46 @@ static void ui_app_rebuild(void)
     s_br_pct     = NULL;
     s_set_br_val = NULL;
 
-    /* 升级页的标题 label 会被隐/显切换，重建后必须先清掉旧指针 */
-    s_upg_hdr    = NULL;
+    /* 升级页的控件都是新对象，重建后必须清掉旧指针。
+     * s_upg_sel_ip / s_upg_module 不清：那是"升哪台、升哪个模块"的语义，
+     * 换语言重建界面不该把用户的选择丢掉。 */
+    s_upg_hdr     = NULL;
+    s_upg_sep     = NULL;
+    s_upg_cnt     = NULL;
+    s_upg_list    = NULL;
+    s_upg_tgt     = NULL;
+    s_upg_ver_cur = NULL;
+    s_upg_ver_card = NULL;
+    s_upg_card_tag = NULL;
+    s_upg_ver_online = NULL;
+    s_upg_ver_tag = NULL;
+    s_upg_dl_btn  = NULL;
+    s_upg_dl_lbl  = NULL;
+    s_upg_hint    = NULL;
+    s_upg_bar     = NULL;
+    s_upg_pct     = NULL;
+    s_upg_state   = NULL;
+    s_upg_sub     = NULL;
+    s_upg_btn     = NULL;
+    s_upg_btn_lbl = NULL;
+    for (int i = 0; i < FW_MOD_COUNT; i++) {
+        s_upg_mod_chip[i] = NULL;
+        s_upg_mod_lbl[i]  = NULL;
+    }
+    s_pct_shown     = -1;
+    s_upg_col_shown = 0xFFFFFFFFu;
+    s_upg_tag_col   = 0xFFFFFFFFu;
+    s_upg_card_tag_col = 0xFFFFFFFFu;
+    s_upg_btn_key   = 0xFFFFFFFFu;
+    s_upg_hint_key  = -1;
+    s_upg_dl_vis    = false;
+    s_upg_has_latest = false;
+    s_upg_latest[0] = '\0';
+    s_upg_sig       = 0;
+    s_upg_have_sig  = false;
+    /* 结果窗口不因换语言而重置：批次可能正跑着，busy 状态要延续，
+     * 否则重建界面会把"已结束"误判成刚结束，结论再多挂 9 s。 */
+    s_upg_busy_was  = fw_batch_busy();
 
     /* 桌面右侧卡片的 label 也会被 lv_obj_clean 删掉 */
     s_home_online    = NULL;

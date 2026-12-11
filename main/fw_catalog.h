@@ -1,0 +1,144 @@
+/**
+ * @file  fw_catalog.h
+ * @brief 固件目录：把 manifest.json 和本地 .bin 合并成一张表（文档 §3.5）
+ *
+ * 为什么要有这一层：
+ *   fw_store 只认文件（path/size/src），fw_manifest 只认清单（version/link/md5），
+ *   而 OTA 需要的是"这条固件属于哪个产品的哪个模块、什么版本、文件在哪、能不能用"。
+ *   合并逻辑只写一遍，UI / 串口 / 以后的 Batch OTA 都读同一份结果，
+ *   升级执行侧就不必再碰 JSON 或目录扫描（文档 §3.5 最后一段的要求）。
+ *
+ * 合并规则：
+ *   1. 清单里的每一条 → 一个条目；按 fw_mf_file_name() 推应文件名，
+ *      到固件库里找同名文件（不区分大小写）。找到就有 path/size，否则 has_file=false。
+ *   2. 清单里没有、库里有文件的 → 追加成条目（in_manifest=false，版本为空），
+ *      这样用户手拖进来的裸 .bin 不会在界面上"消失"。
+ *   3. 同一模块只留一条；清单为主（清单才是"最新版本"的真值）。
+ *
+ * **只合并本工具支持的三个产品**（文档 §2.1：colorscaping / wachome / ventrix）。
+ * 线上清单 unifiedfirmwares.json 里有 11 个产品（gen2fan、fan_g4、sls……），
+ * 全塞进来既超出协议适配范围，也会把 FW_CAT_MAX 撑爆。加产品改 k_products 一行。
+ *
+ * MD5 状态是**按需**算的：几 MB 的镜像在本机算一遍要几百毫秒，
+ * 每次刷新都算会让界面卡住。`fw_catalog_verify()` 才算，结果缓存在条目里，
+ * 刷新（refresh）会把它清回 UNKNOWN。
+ *
+ * 内存：条目 24 × 约 250 B ≈ 6 KB，加解析/扫描各一份暂存区共约 17 KB 静态 RAM。
+ * 都放静态区，任何任务里调都不会顶栈；代价是这份内存常驻。
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#include "fw_manifest.h"
+#include "fw_store.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 三个产品 × 六模块 = 18，再留几条手拖副本的余量 */
+#define FW_CAT_MAX  24
+
+typedef enum {
+    FW_MD5_UNKNOWN = 0,     /* 还没算过（或清单没给 MD5，无法判定） */
+    FW_MD5_OK,              /* 算过，和清单一致 */
+    FW_MD5_BAD,             /* 算过，和清单不一致 —— 这份文件不可用于升级 */
+} fw_md5_state_t;
+
+typedef struct {
+    char     product[FW_MF_PRODUCT_LEN];   /* 清单外层 key；手拖文件取其目录名，可能空 */
+    char     module[FW_MF_MODULE_LEN];     /* 清单内层 key：iotm/scm/dcm/dcm2/ctrl_panel… */
+    char     type[FW_MF_MODULE_LEN];       /* 镜像类型，Basic OTA 的 Module 头取它 */
+    int      sub_type;                     /* /updateImage 的 Subtype，FW_MF_SUB_NONE = 没给 */
+    char     desc[FW_MF_DESC_LEN];         /* IOTM / RGBWW / CTRL_PANEL */
+    char     version[FW_MF_VER_LEN];       /* 清单版本；手拖文件为空串 */
+    char     md5[FW_MF_MD5_LEN];           /* 清单期望值（小写），空 = 清单没给 */
+    char     link[FW_MF_LINK_LEN];         /* 清单原样的下载地址（无 scheme），空 = 手拖的文件 */
+    char     name[FW_STORE_NAME_LEN];      /* 实际文件名；has_file=false 时是"应有的名字" */
+    char     path[FW_STORE_PATH_LEN];      /* 实际路径；has_file=false 时为空串 */
+    uint32_t size;                         /* 字节数；has_file=false 时为 0 */
+    fw_src_t src;                          /* SD / FLASH */
+    bool     in_manifest;                  /* 清单里有这一条 */
+    bool     has_file;                     /* 本地找到了对应文件 */
+    fw_md5_state_t md5_state;              /* 见上 */
+} fw_cat_entry_t;
+
+/**
+ * @brief 建互斥量。app_main 里和 fw_store_init() 一起调。
+ * @note  不扫盘、不读清单（TF 卡这时可能还没挂上），只做初始化。
+ */
+esp_err_t fw_catalog_init(void);
+
+/**
+ * @brief 强制重建：重扫固件库 + 重读清单 + 合并
+ * @return ESP_OK 至少有一条（文件或清单条目）；ESP_ERR_NOT_FOUND 两边都空
+ * @note  会做目录 IO 与读盘，别在 LVGL 任务里直接调（用 fw_catalog_ensure 的后台用法）。
+ */
+esp_err_t fw_catalog_refresh(void);
+
+/**
+ * @brief 需要时才重建：固件库换代（fw_store_generation 变了）、
+ *        manifest.json 被改过（mtime 变了）、或从没建过。
+ * @return 同 fw_catalog_refresh
+ */
+esp_err_t fw_catalog_ensure(void);
+
+/** @brief 每次重建 +1，UI 靠它判断表格要不要重画 */
+uint32_t fw_catalog_generation(void);
+
+/** @brief 条目总数（不过滤产品） */
+int fw_catalog_count(void);
+
+/**
+ * @brief 拷贝快照
+ * @param product  非空时只返回该产品的条目（另加手拖的无产品条目？不——严格匹配）
+ * @return 实际条数
+ */
+int fw_catalog_snapshot(fw_cat_entry_t *out, int max, const char *product);
+
+/** @brief 清单里有、本地没文件的条数（= 待下载数，给 UI/同步模块用） */
+int fw_catalog_pending(void);
+
+/**
+ * @brief 清单里这个模块的"最新版本"（不关心本地有没有文件）
+ * @param product  产品 key（NULL/空 = 不限产品）
+ * @param module   模块 key，如 "iotm" / "panel"（内部按别名归一，`ctrl_panel` 也认）
+ * @param out/cap  输出版本串（建议 FW_MF_VER_LEN）
+ * @return false = 没有清单 / 这个模块不在清单里 → out 置空串
+ * @note  给升级页判断"卡上这个包是不是已经是最新"用；纯内存查表，不发请求、不读盘。
+ */
+bool fw_catalog_latest_ver(const char *product, const char *module,
+                           char *out, size_t cap);
+
+/** @brief 最后一次尝试读取的清单路径（读失败也有值，便于现场排查放错位置） */
+const char *fw_catalog_manifest_path(void);
+
+/** @brief 清单是否解析成功 */
+bool fw_catalog_manifest_ok(void);
+
+/**
+ * @brief 当前生效清单的文件 mtime（epoch 秒），0 = 没有清单
+ * @note  用来告诉现场"这份清单是多久以前的缓存"——离线时它就是数据的新鲜度。
+ */
+uint32_t fw_catalog_manifest_mtime(void);
+
+/**
+ * @brief 算第 idx 条的 MD5 并与清单比对（阻塞，几 MB 量级几百毫秒）
+ * @param hex/hex_cap  输出 32 位小写十六进制，可传 NULL/0
+ * @param state        输出比对结果，可传 NULL
+ * @return ESP_OK 算完（state 说明是否一致）；ESP_ERR_NOT_FOUND 这条没有本地文件
+ * @note  结果同时写回条目缓存，后续 snapshot 直接能看到 FW_MD5_OK / FW_MD5_BAD。
+ */
+esp_err_t fw_catalog_verify(int idx, char *hex, size_t hex_cap, fw_md5_state_t *state);
+
+/** @brief 打一份落到日志的摘要（开机自检用） */
+void fw_catalog_log(void);
+
+#ifdef __cplusplus
+}
+#endif

@@ -3,7 +3,7 @@
  * @brief 三个在售型号的白名单与匹配
  *
  * 为什么需要它：设备自报的 model 只是 16 字节 ASCII（见 dev_identity），
- * 不同固件版本/不同批次的写法并不统一（"VENTRIX CPU" / "ventrix-cpu" / "VENTRIXCPU"）。
+ * 不同固件版本/不同批次的写法并不统一（"Strut CPU" / "strut" / "STRUTCPU"）。
  * 直接字符串相等会在产线上把同一型号判成"未知"。
  *
  * 匹配不变量：
@@ -21,11 +21,13 @@
 extern "C" {
 #endif
 
+/* 枚举名沿用内部叫法，但 canon 显示名一律照 IoT_Interface.docx 写：
+ * 文档里 systemType 只有 strut / colorscaping / gen3fan 三个取值。 */
 typedef enum {
     FW_MODEL_UNKNOWN = 0,
-    FW_MODEL_VENTRIX,      /* VENTRIX CPU */
-    FW_MODEL_CS_XFMR,      /* COLORSCAPING Transformer */
-    FW_MODEL_WAC_GW,       /* WAC HOME GATEWAY */
+    FW_MODEL_VENTRIX,      /* systemType=strut        -> "Strut CPU" */
+    FW_MODEL_CS_XFMR,      /* systemType=colorscaping -> "colorscaping" */
+    FW_MODEL_WAC_GW,       /* systemType=gen3fan      -> "gen3fan" */
     FW_MODEL_COUNT,
 } fw_model_t;
 
@@ -36,7 +38,7 @@ typedef enum {
  */
 fw_model_t dev_model_match(const char *raw);
 
-/** @brief 枚举 → 规范显示名（ASCII，如 "VENTRIX CPU"）；UNKNOWN 返回 "UNKNOWN" */
+/** @brief 枚举 → 规范显示名（如 "Strut CPU"）；UNKNOWN 返回 "UNKNOWN" */
 const char *dev_model_canon(fw_model_t m);
 
 /**

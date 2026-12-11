@@ -34,7 +34,7 @@ static esp_eth_netif_glue_handle_t s_glue = NULL;
 static volatile bool s_link_up = false;
 static net_eth_link_cb_t s_link_cb = NULL;   /* 指针宽度读写，单次赋值天然原子 */
 
-/* 工具自身静态地址：PC 侧 ipconfig 应显示"DHCP 服务器 = 10.77.0.1"
+/* 工具自身静态地址：PC 侧 ipconfig 里"默认网关 / DHCP 服务器"应当都是它。
  * 地址全部由 app_config.h 派生，换网段不用改这个文件 */
 static const esp_netif_ip_info_t s_static_ip = {
     .ip      = { .addr = ESP_IP4TOADDR(APP_NET_A, APP_NET_B, APP_NET_C, APP_TOOL_HOST) },

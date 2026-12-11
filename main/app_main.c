@@ -8,7 +8,7 @@
  *   → dev_discovery_init（租约事件必须在 dhcps 启动前注册，否则漏掉第一批租约）
  *   → net_eth_start（触发 netif up，自动拉起 DHCP Server）
  *   → 回读状态确认 STARTED → dev_discovery_start
- *   → ota_client_init / ota_shell_init（阶段 5）
+ *   → fw_batch_init / fw_store_init / ota_shell_init（阶段 5）
  *   → bsp_display_init / ui_app_start（阶段 8，失败不致命）
  */
 #include <inttypes.h>
@@ -31,8 +31,11 @@
 #include "net_dhcps.h"
 #include "net_wifi.h"
 #include "dev_discovery.h"
+#include "dev_rest.h"
 #include "dev_table.h"
-#include "ota_client.h"
+#include "fw_batch.h"
+#include "fw_dl.h"
+#include "fw_catalog.h"
 #include "ota_shell.h"
 #include "bsp_display.h"
 #include "bsp_sdcard.h"
@@ -225,6 +228,11 @@ void app_main(void)
      *      首次挂载会格式化 8 MB 分区，耗时放在自己的任务里，不拖启动。 */
     fw_store_init();
 
+    /* 0.65) 固件目录：清单与本地文件的合并层。这里只建锁，不读盘 ——
+     *       TF 卡此刻还没挂上，真正第一次合并由用到它的地方（fwcat / 升级页）
+     *       调 fw_catalog_ensure() 触发。 */
+    fw_catalog_init();
+
     /* 0.7) WiFi：只读 NVS 里的开关与凭据就返回，真正的 esp_wifi_init
      *      （要跟 C6 走一遍 SDIO 握手，最坏几秒）在自己的任务里做，
      *      不能拖慢第一帧。必须在 esp_netif_init 之后。 */
@@ -252,11 +260,22 @@ void app_main(void)
     net_eth_read_phy_id(&phy_id);
     net_dhcps_ensure_started(net_eth_netif());
 
-    /* 6) 启动收包与轮询任务，并广播一次 DISCOVER */
+    /* 6) 启动收包与轮询任务，并广播一次 DISCOVER（APP_DISC_LEGACY=0 时为空实现） */
     ESP_ERROR_CHECK(dev_discovery_start());
 
-    /* 7) 升级会话引擎与串口命令行（阶段 5） */
-    ESP_ERROR_CHECK(ota_client_init());
+#if APP_DISC_REST
+    /* 6.5) REST 通道：mDNS 必须等 netif up 之后才能初始化，
+     *      否则组播加入会失败且不会自动重试。 */
+    if (dev_rest_init() == ESP_OK) {
+        ESP_ERROR_CHECK(dev_rest_start());
+    } else {
+        ESP_LOGW(TAG, "REST 通道初始化失败，设备发现不可用");
+    }
+#endif
+
+    /* 7) 升级：批量推送调度 + 串口命令行（阶段 5） */
+    ESP_ERROR_CHECK(fw_dl_init());
+    ESP_ERROR_CHECK(fw_batch_init());
     ESP_ERROR_CHECK(ota_shell_init());
 
     /* 8) 显示与界面（阶段 8）。屏/触摸起不来不该拖死整个工具：

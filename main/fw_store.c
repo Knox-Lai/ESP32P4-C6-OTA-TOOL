@@ -1,6 +1,6 @@
 /**
  * @file  fw_store.c
- * @brief 固件仓库实现：双介质扫描 + 缓存 + 原子导入
+ * @brief 固件仓库实现：双介质扫描裸 .bin + 缓存 + 原子导入
  */
 #include "fw_store.h"
 
@@ -21,7 +21,6 @@
 #include "wear_levelling.h"
 
 #include "bsp_sdcard.h"
-#include "fw_pkg.h"
 
 static const char *TAG = "fw_store";
 
@@ -31,6 +30,8 @@ static const char *TAG = "fw_store";
 /* 挂载 8 MB 分区要先走 FAT 格式化（wl_sector 缓冲 + VFS 路径），1 KB 级的
  * 栈不够用；扫描本身已不再占栈（见 s_scan_buf），这里给的是足够余量。 */
 #define STORE_TASK_STACK   6144
+/* 单包上限。SCM/IOTM 镜像都在几 MB 量级；再大基本是误把整片 Flash 镜像拖进来了。 */
+#define FW_BIN_MAX_BYTES   (8u * 1024u * 1024u)
 
 static wl_handle_t       s_wl        = WL_INVALID_HANDLE;
 static bool              s_int_mounted = false;
@@ -39,15 +40,23 @@ static SemaphoreHandle_t s_mtx       = NULL;
 static fw_item_t s_cache[FW_STORE_MAX];
 static int       s_count = 0;
 
-/* 扫描用的暂存区必须放静态区：fw_item_t 是 144 B，FW_STORE_MAX=24 就是 3456 B，
- * 放在 fw_store_scan() 的栈上会直接顶穿 6 KB 扫描任务栈（曾表现为开机 3 秒
- * 一次 "Stack protection fault" 死循环重启）。串口命令也会调 fw_store_scan()，
- * 所以用一把独立的锁把并发扫描串起来，避免两边写同一块暂存区。 */
-static fw_item_t         s_scan_buf[FW_STORE_MAX];
+/* 扫描暂存区改为**每次扫描时堆分配**：条目 32 × ~196 B ≈ 6.3 KB，
+ * 常驻在 .bss 里白占 internal RAM（整机已经很紧），而扫描本身只在
+ * "文件变了/插拔卡/敲命令"时才跑，分配一次的成本可以忽略。
+ * 保留扫描互斥量：串口命令和后台任务可能同时进来。 */
 static SemaphoreHandle_t s_scan_mtx  = NULL;
 
 static volatile bool s_dirty  = true;
 static bool          s_sd_was = false;
+static volatile uint32_t s_gen = 0;      /* 每次扫描完成 +1，UI 靠它判断要不要重建列表 */
+
+/* 文档 §2.3 的产品子目录名。数组顺序即"同名文件冲突时的优先级"：
+ * 先扫到的排在前面，dedupe 保留靠前的那条。 */
+static const char *const k_products[] = {
+    "colorscaping",
+    "wachome",
+    "ventrix",
+};
 
 /* ---------------- 内部挂载 ---------------- */
 
@@ -73,7 +82,6 @@ static esp_err_t int_mount(void)
 
     s_int_mounted = true;
     if (mkdir(FW_STORE_INT_DIR, 0777) != 0) {
-        /* 已存在不算错 */
         ESP_LOGD(TAG, "%s 已存在", FW_STORE_INT_DIR);
     }
     ESP_LOGI(TAG, "内部仓库已挂载：%s", FW_STORE_INT_DIR);
@@ -87,16 +95,24 @@ bool fw_store_int_mounted(void)
 
 /* ---------------- 扫描 ---------------- */
 
-static bool has_fwp_suffix(const char *name)
+static bool has_bin_suffix(const char *name)
 {
     size_t l = strlen(name);
-    if (l < 5) {                     /* "a.fwp" 至少 5 字符 */
+    if (l < 5) {                     /* "a.bin" 至少 5 字符 */
         return false;
     }
-    return strcasecmp(name + l - 4, ".fwp") == 0;
+    return strcasecmp(name + l - 4, ".bin") == 0;
 }
 
-static int scan_dir(const char *dir, fw_src_t src, fw_item_t *out, int cap, int n)
+/* 一次扫描要带上的归属信息：这个目录属于哪个产品、哪个模块 */
+typedef struct {
+    fw_src_t    src;
+    const char *product;    /* 可为 NULL */
+    const char *module;     /* 可为 NULL（<product>/<module>/ 时才有） */
+} scan_tag_t;
+
+static int scan_dir(const char *dir, const scan_tag_t *tag,
+                    fw_item_t *out, int cap, int n)
 {
     DIR *d = opendir(dir);
     if (d == NULL) {
@@ -109,7 +125,7 @@ static int scan_dir(const char *dir, fw_src_t src, fw_item_t *out, int cap, int 
             ESP_LOGW(TAG, "条目超过上限 %d，%s 里其余文件不再列出", cap, dir);
             break;
         }
-        if (!has_fwp_suffix(de->d_name)) {
+        if (!has_bin_suffix(de->d_name)) {
             continue;
         }
 
@@ -120,112 +136,124 @@ static int scan_dir(const char *dir, fw_src_t src, fw_item_t *out, int cap, int 
             continue;
         }
 
-        FILE *f = fopen(path, "rb");
-        if (f == NULL) {
-            ESP_LOGW(TAG, "打不开 %s", path);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            ESP_LOGW(TAG, "读不到 %s 的属性，跳过", path);
             continue;
         }
-        fw_pkg_hdr_t h;
-        esp_err_t err = fw_pkg_parse(f, &h);
-        fclose(f);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "跳过 %s：不是合法 .fwp（%s）", path, esp_err_to_name(err));
+        if (st.st_size <= 0) {
+            ESP_LOGW(TAG, "跳过空文件 %s", path);
+            continue;
+        }
+        if ((uint64_t)st.st_size > FW_BIN_MAX_BYTES) {
+            ESP_LOGW(TAG, "跳过 %s：%u KB 超过单包上限 %u KB", path,
+                     (unsigned)(st.st_size / 1024), (unsigned)(FW_BIN_MAX_BYTES / 1024));
             continue;
         }
 
         fw_item_t *it = &out[n];
         memset(it, 0, sizeof(*it));
-        it->src = src;
-        memcpy(it->path, path, sizeof(it->path));
-        memcpy(it->raw_model, h.model, sizeof(it->raw_model));
-        it->model_id = dev_model_match(h.model);
-        it->hw_min   = h.hw_min;
-        it->hw_max   = h.hw_max;
-        it->fw_ver   = h.fw_ver;
-        it->size     = h.payload_len;
-        memcpy(it->sha256, h.sha256, sizeof(it->sha256));
+        it->src  = tag->src;
+        it->size = (uint32_t)st.st_size;
+        it->mtime = (st.st_mtime > 0) ? (uint32_t)st.st_mtime : 0;
+        memcpy(it->path, path, strlen(path) + 1);
+        /* 文件名只留 basename，列表里不显示目录 */
+        snprintf(it->name, sizeof(it->name), "%s", de->d_name);
+        if (tag->product != NULL && tag->product[0] != '\0') {
+            snprintf(it->product, sizeof(it->product), "%s", tag->product);
+        }
+        if (tag->module != NULL && tag->module[0] != '\0') {
+            snprintf(it->module, sizeof(it->module), "%s", tag->module);
+        }
         n++;
     }
     closedir(d);
     return n;
 }
 
-/* 排序键：型号升序 → 版本降序 → 内部仓库优先 */
-static int item_cmp(const fw_item_t *a, const fw_item_t *b)
+/* 扫 <product>/<module>/ 这一层：现场实际就是按模块分目录摆的
+ * （firmware/colorscaping/iotm/IOTM-01-04-0196.bin）。
+ * 只下钻一层：再深就不是我们约定的布局了，硬找容易把备份目录里的旧包也拖进来。 */
+static int scan_module_dirs(const char *dir, fw_src_t src, const char *product,
+                            fw_item_t *out, int cap, int n)
 {
-    if (a->model_id != b->model_id) {
-        return (a->model_id < b->model_id) ? -1 : 1;
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return n;
     }
-    if (a->fw_ver != b->fw_ver) {
-        return (a->fw_ver > b->fw_ver) ? -1 : 1;      /* 版本高的在前 */
-    }
-    if (a->src != b->src) {
-        return (a->src == FW_SRC_FLASH) ? -1 : 1;
-    }
-    return 0;
-}
 
-static void sort_items(fw_item_t *v, int n)
-{
-    for (int i = 1; i < n; i++) {
-        fw_item_t key = v[i];
-        int j = i - 1;
-        while (j >= 0 && item_cmp(&v[j], &key) > 0) {
-            v[j + 1] = v[j];
-            j--;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (n >= cap) {
+            break;
         }
-        v[j + 1] = key;
-    }
-}
-
-static bool same_fw(const fw_item_t *a, const fw_item_t *b)
-{
-    if (a->fw_ver != b->fw_ver) {
-        return false;
-    }
-    if (a->model_id != FW_MODEL_UNKNOWN || b->model_id != FW_MODEL_UNKNOWN) {
-        return a->model_id == b->model_id;
-    }
-    return strcmp(a->raw_model, b->raw_model) == 0;
-}
-
-/* 同型号同版本在两张卡上都存在时只留一条（内部仓库优先，拔卡后还在） */
-static void dedupe_items(fw_item_t *v, int *pn)
-{
-    int n = *pn;
-    for (int i = 0; i < n; i++) {
-        for (int j = i + 1; j < n; ) {
-            if (!same_fw(&v[i], &v[j])) {
-                j++;
-                continue;
-            }
-            if (v[i].src == FW_SRC_SD && v[j].src == FW_SRC_FLASH) {
-                v[i] = v[j];
-            }
-            memmove(&v[j], &v[j + 1], (size_t)(n - j - 1) * sizeof(v[0]));
-            n--;
+        if (de->d_name[0] == '.') {
+            continue;
         }
+
+        char sub[FW_STORE_PATH_LEN];
+        const int m = snprintf(sub, sizeof(sub), "%s/%s", dir, de->d_name);
+        if (m < 0 || m >= (int)sizeof(sub)) {
+            continue;
+        }
+
+        struct stat st;
+        if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+
+        const scan_tag_t tag = { .src = src, .product = product, .module = de->d_name };
+        n = scan_dir(sub, &tag, out, cap, n);
     }
-    *pn = n;
+    closedir(d);
+    return n;
 }
 
+/* 排序与同名去重规则在 fw_store_pick.c（纯函数，宿主机可测） */
 int fw_store_scan(void)
 {
     if (s_scan_mtx != NULL) {
         xSemaphoreTake(s_scan_mtx, portMAX_DELAY);
     }
 
-    fw_item_t *tmp = s_scan_buf;     /* 静态暂存区，理由见文件头注释 */
+    /* 暂存区堆分配（原来放静态 .bss，白占 6.3 KB internal RAM）。
+     * 注意不能放栈上：fw_store 任务只有 6 KB 栈，历史上就是这里炸过。 */
+    fw_item_t *tmp = malloc(sizeof(fw_item_t) * FW_STORE_MAX);
+    if (tmp == NULL) {
+        ESP_LOGE(TAG, "扫描缓冲申请失败（%u 字节），保留上次结果",
+                 (unsigned)(sizeof(fw_item_t) * FW_STORE_MAX));
+        if (s_scan_mtx != NULL) {
+            xSemaphoreGive(s_scan_mtx);
+        }
+        return s_count;
+    }
     int n = 0;
 
-    n = scan_dir(FW_STORE_SD_DIR, FW_SRC_SD, tmp, FW_STORE_MAX, n);
-    /* 卡根目录也扫一遍：多数人直接把 .fwp 丢在根上，不建 fw 目录时不该"看不见" */
-    n = scan_dir(BSP_SD_MOUNT_POINT, FW_SRC_SD, tmp, FW_STORE_MAX, n);
-    n = scan_dir(FW_STORE_INT_DIR, FW_SRC_FLASH, tmp, FW_STORE_MAX, n);
+    /* 1) 文档 §2.3 的产品目录，两种摆法都认：
+     *      firmware/<product>/<module>/xxx.bin   现场实际用的（按模块分目录）
+     *      firmware/<product>/xxx.bin            直接放产品目录下
+     *    顺序决定"同名冲突时谁优先"：先产品目录、再模块子目录。 */
+    for (size_t i = 0; i < sizeof(k_products) / sizeof(k_products[0]); i++) {
+        char dir[FW_STORE_PATH_LEN];
+        const int m = snprintf(dir, sizeof(dir), "%s/%s", FW_STORE_FW_ROOT, k_products[i]);
+        if (m < 0 || m >= (int)sizeof(dir)) {
+            continue;
+        }
+        const scan_tag_t tag = { .src = FW_SRC_SD, .product = k_products[i], .module = NULL };
+        n = scan_dir(dir, &tag, tmp, FW_STORE_MAX, n);
+        n = scan_module_dirs(dir, FW_SRC_SD, k_products[i], tmp, FW_STORE_MAX, n);
+    }
+    /* 2) 直接摊在 firmware/ 下的（清单在的话，正规摆法不会放这里） */
+    const scan_tag_t flat = { .src = FW_SRC_SD, .product = NULL, .module = NULL };
+    n = scan_dir(FW_STORE_FW_ROOT, &flat, tmp, FW_STORE_MAX, n);
+    /* 3) 旧目录与卡根：多数人早期直接把 .bin 丢在这两处，不能"看不见" */
+    n = scan_dir(FW_STORE_SD_DIR, &flat, tmp, FW_STORE_MAX, n);
+    n = scan_dir(BSP_SD_MOUNT_POINT, &flat, tmp, FW_STORE_MAX, n);
+    /* 4) 内部仓库 */
+    const scan_tag_t flash = { .src = FW_SRC_FLASH, .product = NULL, .module = NULL };
+    n = scan_dir(FW_STORE_INT_DIR, &flash, tmp, FW_STORE_MAX, n);
 
-    sort_items(tmp, n);
-    dedupe_items(tmp, &n);
-
+    n = fw_store_sort_pick(tmp, n);
     if (s_mtx != NULL) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
     }
@@ -234,13 +262,20 @@ int fw_store_scan(void)
     if (s_mtx != NULL) {
         xSemaphoreGive(s_mtx);
     }
+    free(tmp);
 
     s_dirty = false;
+    s_gen++;
 
     if (s_scan_mtx != NULL) {
         xSemaphoreGive(s_scan_mtx);
     }
     return n;
+}
+
+uint32_t fw_store_generation(void)
+{
+    return s_gen;
 }
 
 void fw_store_request_scan(void)
@@ -265,33 +300,19 @@ int fw_store_snapshot(fw_item_t *out, int max)
     return n;
 }
 
-/* ---------------- 打开成 ota_image ---------------- */
-
-esp_err_t fw_store_open(const fw_item_t *it, ota_image_t *img)
+esp_err_t fw_store_probe(const char *path, uint32_t *size)
 {
-    if (it == NULL || img == NULL) {
+    if (path == NULL || path[0] == '\0') {
         return ESP_ERR_INVALID_ARG;
     }
-
-    FILE *f = fopen(it->path, "rb");
-    if (f == NULL) {
-        ESP_LOGE(TAG, "打不开 %s（卡被拔了？）", it->path);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
         return ESP_ERR_NOT_FOUND;
     }
-    fw_pkg_hdr_t h;
-    esp_err_t err = fw_pkg_parse(f, &h);
-    fclose(f);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "%s 包头校验失败：%s", it->path, esp_err_to_name(err));
-        return err;
+    if (size != NULL) {
+        *size = (uint32_t)st.st_size;
     }
-
-    /* 目录扫描后文件可能被人换掉，这里以"再读一遍头"的结果为准 */
-    err = ota_image_from_file(img, &h, it->path);
-    if (err == ESP_OK) {
-        fw_pkg_log(&h, it->path);
-    }
-    return err;
+    return ESP_OK;
 }
 
 /* ---------------- 空间 ---------------- */
@@ -375,26 +396,14 @@ esp_err_t fw_store_import(int idx, char *msg, size_t cap)
         return ESP_ERR_NO_MEM;
     }
 
-    /* 先整包校验源文件：CF 卡抄错/拷一半的文件绝不能进仓库 */
     FILE *src = fopen(it.path, "rb");
     if (src == NULL) {
         snprintf(msg, cap, "打不开源文件");
         return ESP_ERR_NOT_FOUND;
     }
-    fw_pkg_hdr_t h;
-    err = fw_pkg_parse(src, &h);
-    if (err == ESP_OK) {
-        err = fw_pkg_verify_payload(src, &h);
-    }
-    if (err != ESP_OK) {
-        fclose(src);
-        snprintf(msg, cap, "源文件校验失败：%s", esp_err_to_name(err));
-        return err;
-    }
-    rewind(src);
 
-    /* 目标路径 = FW_STORE_INT_DIR(11) + '/' + basename(最长 FW_STORE_PATH_LEN-1) + ".part"(5)，
-     * 直接用 FW_STORE_PATH_LEN 装会被 GCC 判为可能截断（-Werror=format-truncation 下编不过）。 */
+    /* 目标路径 = FW_STORE_INT_DIR + '/' + basename + ".part"，
+     * 留足余量避免 GCC 判 -Werror=format-truncation。 */
     char dst[FW_STORE_PATH_LEN + 24];
     char tmp[FW_STORE_PATH_LEN + 32];
     int plen = snprintf(dst, sizeof(dst), "%s/%s", FW_STORE_INT_DIR, path_basename(it.path));
@@ -423,7 +432,7 @@ esp_err_t fw_store_import(int idx, char *msg, size_t cap)
     ESP_LOGI(TAG, "导入 %s → %s（%u KB）", it.path, dst, (unsigned)(it.size / 1024u));
 
     uint32_t copied = 0;
-    uint32_t total  = h.file_size;         /* 头 + 负载，原样复制 */
+    const uint32_t total = it.size;
     err = ESP_OK;
     while (copied < total) {
         uint32_t want = (total - copied > IMPORT_CHUNK) ? IMPORT_CHUNK : (total - copied);
@@ -454,7 +463,7 @@ esp_err_t fw_store_import(int idx, char *msg, size_t cap)
         return err;
     }
 
-    unlink(dst);                            /* 覆盖同版本旧文件时 rename 在 FAT 上不保证覆盖 */
+    unlink(dst);                            /* 覆盖同名旧文件时 rename 在 FAT 上不保证覆盖 */
     if (rename(tmp, dst) != 0) {
         unlink(tmp);
         snprintf(msg, cap, "入库失败（rename）");
@@ -494,26 +503,6 @@ esp_err_t fw_store_remove(int idx)
     }
     fw_store_request_scan();
     return ESP_OK;
-}
-
-/* ---------------- 型号最优匹配 ---------------- */
-
-const fw_item_t *fw_store_best(fw_model_t m)
-{
-    const fw_item_t *best = NULL;
-
-    if (m == FW_MODEL_UNKNOWN) {
-        return NULL;
-    }
-    for (int i = 0; i < s_count; i++) {
-        if (s_cache[i].model_id != m) {
-            continue;
-        }
-        if (best == NULL || s_cache[i].fw_ver > best->fw_ver) {
-            best = &s_cache[i];
-        }
-    }
-    return best;
 }
 
 const char *fw_src_str(fw_src_t s)

@@ -26,6 +26,7 @@
 
 #include "app_config.h"
 #include "dev_discovery.h"
+#include "dev_rest.h"
 #include "dev_table.h"
 #include "net_eth.h"
 #include "ota_frame.h"
@@ -298,6 +299,13 @@ static void on_dhcp_lease(void *arg, esp_event_base_t base, int32_t id, void *da
     ESP_LOGI(TAG, "租约入表：%d.%d.%d.%d  %s  host='%s'，立即探测身份",
              IP4_OCTETS(e->ip.addr), dev_mac_str(e->mac), host);
     /* next_poll_ms 已被置 0，poll 任务下一拍（≤500 ms）就会发 QUERY_INFO */
+
+#if APP_DISC_REST
+    /* REST 通道有自己的 30 s 扫描 / 60 s 兜底周期。租约刚下来这一刻
+     * 设备 IP 已经确定，是唯一能"立刻"认出它的时机 —— 不踢一下，
+     * 插上设备后要干等半分钟界面上才有反应。 */
+    dev_rest_scan_now();
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -309,6 +317,18 @@ esp_err_t dev_discovery_init(void)
     ESP_RETURN_ON_FALSE(s_sock < 0, ESP_ERR_INVALID_STATE, TAG, "重复初始化");
 
     ESP_RETURN_ON_ERROR(dev_table_init(), TAG, "设备表初始化失败");
+
+#if !APP_DISC_LEGACY
+    /* 私有通道关闭时仍然注册租约事件：设备表要靠它把 PC、以及不跑 REST 的
+     * 主机列出来（显示为"仅 DHCP 租约，未响应"），排查链路问题时很有用。
+     * 只是不再创建 UDP 4010 套接字、不再发送 DISCOVER。 */
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_ASSIGNED_IP_TO_CLIENT,
+                                                  on_dhcp_lease, NULL),
+                        TAG, "注册租约事件失败");
+    ESP_LOGI(TAG, "私有 UDP %d 发现已关闭（APP_DISC_LEGACY=0），仅保留 DHCP 租约入表",
+             APP_DISCOVERY_PORT);
+    return ESP_OK;
+#endif
 
     if (s_tx_lock == NULL) {
         s_tx_lock = xSemaphoreCreateMutex();
@@ -349,6 +369,10 @@ esp_err_t dev_discovery_init(void)
 
 esp_err_t dev_discovery_start(void)
 {
+#if !APP_DISC_LEGACY
+    return ESP_OK;
+#endif
+
     ESP_RETURN_ON_FALSE(s_sock >= 0, ESP_ERR_INVALID_STATE, TAG, "先调 dev_discovery_init");
 
     if (xTaskCreate(rx_task, "dev_rx", 4096, NULL, tskIDLE_PRIORITY + 4, NULL) != pdPASS) {
@@ -364,6 +388,10 @@ esp_err_t dev_discovery_start(void)
 
 void dev_discovery_broadcast_now(void)
 {
+#if !APP_DISC_LEGACY
+    return;                     /* 私有通道关闭，没有 DISCOVER 可广播 */
+#endif
+
     /* 链路没起来时广播必然发不出去（sendto 只会返回 ENETUNREACH 并留一条 WARN），
      * 启动阶段没插网线就是这种情况。静默跳过，等链路 UP 后由上层补发。 */
     if (!net_eth_link_up()) {
@@ -402,7 +430,13 @@ void dev_discovery_log_table(void)
     static uint32_t last_sig = 0;
     static bool     have_sig = false;
 
-    dev_entry_t snap[APP_DEV_MAX];
+    /* 快照必须放静态区。
+     * 这个函数由 dev_rx / dev_poll 任务调用，那两个任务栈各只有 4 KB；
+     * dev_entry_t 加上模块版本字段后一条约 200 B，16 槽就是 3.2 KB，
+     * 放栈上会直接踩穿（现场表现：开机几秒一次栈溢出重启）。
+     * 只有一个任务在读，一份静态足够。 */
+    static dev_entry_t s_log_snap[APP_DEV_MAX];
+    dev_entry_t *snap = s_log_snap;
     int n = dev_table_snapshot(snap, APP_DEV_MAX);
 
     uint32_t sig = table_signature(snap, n);

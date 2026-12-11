@@ -1,0 +1,139 @@
+/**
+ * @file  fw_ota.h
+ * @brief 单台设备的固件推送：按 IoT_Interface 文档的 Basic OTA 规范
+ *
+ * 文档 §Basic OTA（POST /ota）：
+ *   Content-Type: application/ota-stream
+ *   Module: IOTM | SCM | DCM
+ *   Address: <fixture address>     仅 Module=DCM 时生效
+ *   payload: 该模块的二进制镜像本体（**无包头、无版本字段、无校验字段**）
+ *   200 响应体: {"result":"<枚举>"}，0 成功，-1 ~ -12 为各类失败
+ *
+ * 和旧的私有 4011 帧协议的区别：
+ *   - 传输是普通 HTTP，服务端是设备自带的 80 端口，不需要设备额外开端口；
+ *   - **没有会话、没有重传**：一次 POST 发完整个镜像，中途断了就是整次失败，
+ *     重试由上层（firmware batch）决定，不在这一层偷偷续传；
+ *   - 成功与否只看 HTTP 200 + result 枚举，不读设备版本号。
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FW_OTA_PORT          80
+#define FW_OTA_HTTP_TIMEOUT_MS  20000   /* 单次读写超时；大文件靠连续写，不是靠调大它 */
+/* 发完之后等设备回 200 的单独上限（用 esp_http_client_set_timeout_ms 在发完那一刻切换）。
+ * 为什么不能和上面共用一个值：DCM 那一路（Module=DCM + Address）设备要先把镜像写进
+ * 目标芯片才回响应，17 KB 实测能拖到 20 s 以上；用 20 s 会把"正在写 flash"误判成失败。
+ * 也不能无限等：设备收完直接重启的话根本不会回话，最后还是要靠回读确认兜底。 */
+#define FW_OTA_RESP_TIMEOUT_MS  30000
+#define FW_OTA_CHUNK         4096       /* 读盘/发送块大小，也是进度回调的粒度 */
+#define FW_OTA_RESP_MAX      512        /* result 响应体上限，正常只有几十字节 */
+
+/* 三颗外挂芯片在设备端 RS485 总线上的固定地址（现场实测值，2026-12-09 确认）。
+ * 升级时 Module 头都是 DCM，只有 Address 不同。
+ *
+ * 注意这两套地址**不能混用**：
+ *   - 这里的是**升级**用的，放在 `Address` 头里；
+ *   - **读版本**走另一套入口，不用地址表：
+ *       ELV / PANEL → POST /fixture {"action":3,"addr":<这里对应值>}
+ *       DMX         → POST /dmx     {"action":6}          （不带地址）
+ *     见 dev_rest_probe_controller_ver()。
+ *
+ * 如果以后不同批次的控制器地址会变，就把这三个常量改成从 /fixture 或配置读。 */
+#define FW_ADDR_DMX          117741713u     /* 0x07049891 */
+#define FW_ADDR_ELV          167772157u     /* 0x09FFFFFD */
+#define FW_ADDR_PANEL        134217729u     /* 0x08000001 */
+
+/**
+ * 可升级的模块。
+ *
+ * 报文层面**只有三种 Module 头**：IOTM / SCM / DCM（文档 §4.2 Basic OTA）。
+ * controller 上的三颗外挂芯片 DMX / ELV / PANEL 都属于 DCM 家族：
+ * 升级时 `Module: DCM`，靠 `Address` 头指向具体那颗（地址见 FW_ADDR_* ）。
+ * 版本则从 `/batchOTA {"action":0}` 的 imageVersion 里读。
+ *
+ * 所以这个枚举表达的是"要升哪颗芯片"（UI 与挑包用），不是报文里的 Module 值：
+ * 想拿 header 值用 fw_module_ota_header()，想拿地址用 fw_module_ota_addr()。
+ */
+typedef enum {
+    FW_MOD_IOTM  = 0,
+    FW_MOD_SCM   = 1,
+    FW_MOD_DCM   = 2,
+    FW_MOD_DMX   = 3,
+    FW_MOD_ELV   = 4,
+    FW_MOD_PANEL = 5,
+    FW_MOD_COUNT
+} fw_module_t;
+
+typedef enum {
+    FW_OTA_OK = 0,
+    FW_OTA_ERR_ARG,         /* 参数不合法（路径空、文件 0 字节等） */
+    FW_OTA_ERR_FILE,        /* 打不开 / 读失败（卡被拔、文件被截断） */
+    FW_OTA_ERR_CONNECT,     /* 连不上设备的 80 端口 */
+    FW_OTA_ERR_HTTP,        /* 连上了但状态码不是 200，或响应体里没有 result */
+    FW_OTA_ERR_DEVICE,      /* 设备明确回了 result != 0，看 res->result */
+    FW_OTA_ERR_TIMEOUT,     /* 发完了但等不到响应 */
+    FW_OTA_ERR_ABORT,       /* 用户取消 */
+} fw_ota_err_t;
+
+/** 进度回调：在调用 fw_ota_run 的那个任务上下文里执行，
+ *  不要在回调里做 LVGL 操作（那里通常是后台任务，不是 LVGL 任务）。 */
+typedef void (*fw_ota_prog_cb_t)(void *ud, uint32_t sent, uint32_t total);
+
+typedef struct {
+    uint32_t         ip;        /* 网络字节序，与 dev_entry_t.ip 同一口径 */
+    fw_module_t      module;
+    uint32_t         address;   /* 仅 DCM 使用；其他模块忽略 */
+    const char      *path;      /* .bin 的 VFS 绝对路径 */
+    fw_ota_prog_cb_t prog;      /* 可为 NULL */
+    void            *ud;
+    volatile bool   *abort;     /* 指向外部中断标志，可为 NULL */
+} fw_ota_req_t;
+
+typedef struct {
+    fw_ota_err_t err;
+    int          result;        /* 设备返回的枚举；没收到时为 FW_OTA_RESULT_NONE */
+    int          http_status;
+    uint32_t     sent;
+    uint32_t     total;
+    uint32_t     ms;
+} fw_ota_res_t;
+
+#define FW_OTA_RESULT_NONE   (0x7FFFFFFF)   /* 没拿到 result 字段 */
+#define FW_OTA_RESULT_SAME   (-5)            /* 设备回"与当前镜像相同"（已经是最新） */
+
+/** @brief 阻塞执行一次推送（内部约几秒到几十秒，必须在独立任务里调） */
+esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res);
+
+/** @brief "IOTM" / "SCM" / "DCM" / "DMX" / "ELV" / "PANEL"（Header 里用的值） */
+const char *fw_module_str(fw_module_t m);
+
+/** @brief 报文里的 Module 头值：DMX / ELV / PANEL 都映射成 "DCM" */
+const char *fw_module_ota_header(fw_module_t m);
+
+/**
+ * @brief 升级该模块时要填的 Address（0 = 不带 Address 头）
+ * @note  FW_MOD_DCM 返回 0：外接灯具的地址由调用方通过 req->address 传。
+ */
+uint32_t fw_module_ota_addr(fw_module_t m);
+
+/** @brief 小写模块键："iotm" / "scm" / "dcm" / "dmx" / "elv" / "panel"
+ *         （用来对 TF 卡目录名和文件名前缀，见 fw_store_module_score） */
+const char *fw_module_key(fw_module_t m);
+
+/** @brief 错误码的可读串（中文，直接上屏） */
+const char *fw_ota_err_str(fw_ota_err_t e);
+
+/** @brief 设备 result 枚举的可读串；未知值返回 "未知" */
+const char *fw_ota_result_str(int result);
+
+#ifdef __cplusplus
+}
+#endif

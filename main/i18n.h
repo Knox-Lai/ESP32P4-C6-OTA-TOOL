@@ -67,17 +67,20 @@ typedef enum {
     D_FW,                 /* "fw %u.%u.%u.%u" */
     D_FW_NONE,
 
-    /* 设备详情 */
+    /* 设备详情。标签直接用 /device 的字段名（英文中文都是同一串），
+     * 这样界面上的字能直接和协议文档对上，不会出现文档里查不到的译名 */
     DT_TITLE,
-    DT_MODEL,
-    DT_IP,
-    DT_FIRMWARE,
-    DT_HARDWARE,
-    DT_FLASH,
-    DT_CAPS,
-    DT_UID,
-    DT_HOST,
-    DT_MAC,
+    DT_MODEL,          /* systemType */
+    DT_IP,             /* nwkState.ipAddr */
+    DT_FW_IOTM,        /* iotmVer 主控固件 */
+    DT_FW_SCM,         /* scmVer 子板固件 */
+    DT_REST_VER,       /* restVer */
+    DT_DATE_CODE,      /* dateCode */
+    DT_ACC,            /* accessoryType */
+    DT_HOST,           /* deviceName */
+    DT_MAC,            /* staMac */
+    DT_AP_MAC,         /* apMac */
+    DT_BLE_MAC,        /* bleMac */
     DT_UPGRADE_THIS,
 
     /* 升级 */
@@ -218,6 +221,87 @@ typedef enum {
      * 整串都画不出来或是空串时用这一条，别让界面留一片空白。 */
     W_UNNAMED,            /* "(no name)" / "(无名称)" */
 
+    /* 升级页：固件选择 + 多设备批量
+     * 同样追加在末尾。这些汉字都已在中文字库子集里（未新增码点），
+     * 改文案时仍然要按 tools/fontgen/gen_fonts.py 的 --range 核对。 */
+    U_FW_TITLE,           /* "固件" */
+    U_FW_EMPTY,           /* "没有固件文件" */
+    U_PICK_FMT,           /* "已选 %d 台" */
+    U_START_N,            /* "开始升级（%d 台）" */
+    U_CANCEL,             /* "取消" */
+    U_WAIT_Q,             /* "等待" */
+    U_UPGRADING,          /* "升级中" */
+    U_PICK_HINT,          /* "请先选择设备" */
+    U_SUM_FMT,
+    U_LATEST,             /* "已是最新"：设备回的 result=-5（与当前镜像相同） */
+    U_DL,                 /* "下载"：卡里缺固件时的下载按钮 */
+    U_DL_RUN,             /* "下载中" */
+    U_DL_DONE,            /* "下载完成" */
+    U_DL_FAIL,            /* "下载失败" */            /* "成功 %d  失败 %d" */
+
+    /* 升级页右卡的"版本对比"块（设备当前 vs TF 卡上的包）。
+     * 新增汉字：更、低、确、认 —— 加完必须重跑 tools/fontgen/gen_fonts.py，
+     * 否则这四个字在 16/22/30 三档字库里都没有字形，屏上直接空白。 */
+    U_VER_NOW,            /* "当前" */
+    U_VER_CARD,           /* "卡上" */
+    U_VER_NEW,            /* "可升级" */
+    U_VER_LOW,            /* "版本更低，请确认" */
+    U_CONFIRM,            /* "确认" */
+
+    /* 降级那一路：卡上包比设备旧时，给一个"下载最新"的出口，并把
+     * "再点一次按的是什么"写在界面上（只换按钮文字，用户不知道在确认啥）。
+     * 新增汉字：降、级、刷、写、即 —— 同样要重跑 tools/fontgen/gen_fonts.py。 */
+    U_DL_NEW,             /* "下载最新" */
+    U_DG_WARN,            /* "版本更低，升级会降级刷写" */
+    U_DG_TIP,             /* "再点一次按钮即确认降级" */
+    U_DG_CONFIRM,         /* "确认降级" */
+
+    /* 两级版本对比的第二级：卡上这个包 vs 清单（线上）里的最新版本。
+     * 第一级（卡上 vs 设备）用上面那组，两件事不能混：
+     *   卡上 0196、设备 0149、线上 0201 → "可升级"是对的，"卡上最新"是错的。
+     * 新增汉字：线、非 —— 加完要重跑 tools/fontgen/gen_fonts.py。 */
+    U_VER_ONLINE,         /* "线上" */
+    U_CARD_OLD,           /* "非最新"：卡上落后于线上 */
+    U_CARD_OK,            /* "最新"：卡上就是线上那个版本 */
+    /* 卡上和设备一样、但线上还有更新的。这时候说"已是最新"是错的：
+     * 设备确实没得升，可"最新"这个词属于线上那个版本。 */
+    U_VER_ONLINE_NEW,     /* "线上有新版" */
+
+    /* 回读确认那几十秒要说的话。
+     * 推送完 HTTP 200 只说明"设备收下了"，真正算不算成功要看设备重启后
+     * 报回的版本；这一组文案覆盖"等它起来"和四种回读结论。 */
+    U_WAIT_FOR,           /* "等待"（后面跟期望版本） */
+    U_STILL,              /* "仍是"（后面跟设备实际报回的版本） */
+    U_NOT_APPLIED,        /* "未生效"：设备在线，但版本没变 */
+    U_NOT_CONFIRMED,      /* "未确认"：一直没上线，读不到 */
+    U_DEV_OFFLINE,        /* "设备未上线" */
+    U_NOT_VERIFIED,       /* "未校验"：机型/文件名推不出版本，没法比对 */
+
+    /* OTA 失败原因（升级页那一行小字）。
+     * fw_ota_err_str / fw_ota_result_str 返回的是**固定中文**，只适合串口日志；
+     * 英文界面用的是 ASCII 字库，直接塞进去就是"一串方块"。屏幕这一侧必须走 i18n。
+     * 新增汉字：参 或 读 连 响 应 异 拒 绝 执 镜 像 校 验 置 区 找 过 写 入 返 码 */
+    O_ERR_ARG,            /* "参数或文件无效" */
+    O_ERR_FILE,           /* "读文件失败" */
+    O_ERR_CONN,           /* "连不上设备" */
+    O_ERR_HTTP,           /* "响应异常" */
+    O_ERR_DEVICE,         /* "设备拒绝" */
+    O_ERR_TIMEOUT,        /* "等响应超时" */
+    O_ERR_UNKNOWN,        /* "未知错误" */
+    O_RES_NONE,           /* "无响应" */
+    O_RES_DEVFAIL,        /* "设备执行失败" */
+    O_RES_NOSTART,        /* "更新未启动" */
+    O_RES_IMGBAD,         /* "镜像校验失败" */
+    O_RES_FINISH,         /* "结束失败" */
+    O_RES_SETBOOT,        /* "设置启动分区失败" */
+    O_RES_BUSY,           /* "已有升级在进行" */
+    O_RES_NOPART,         /* "找不到升级分区" */
+    O_RES_TOOBIG,         /* "镜像过大" */
+    O_RES_START,          /* "启动更新失败" */
+    O_RES_ARG,            /* "参数无效" */
+    O_RES_WRITE,          /* "写入失败" */
+    O_RES_UNKNOWN,        /* "未知返回码" */
+
     I18N_STR_MAX
 } i18n_str_t;
 
@@ -234,6 +318,10 @@ extern const lv_font_t ui_font_zh_30;
 extern const lv_font_t ui_font_en_14;
 extern const lv_font_t ui_font_en_20;
 extern const lv_font_t ui_font_en_28;
+/* 34 px 只有一个用途：详情页 deviceName / systemType 那两格（UI_TXT_XLARGE）。
+ * 中文没有对应档，缺字由 i18n_font 里的 fallback 落到 zh_30 —— 全字库 36 px
+ * 要多吃约 900 KB，而这两格的值实际都是 ASCII。 */
+extern const lv_font_t ui_font_en_34;
 
 /* iconfont 子集：桌面 App 图标（40 px，字形已做视觉归一化）
  * 与状态栏/列表小图标（24 px） */
@@ -241,20 +329,25 @@ extern const lv_font_t ui_icon_40;
 extern const lv_font_t ui_icon_24;
 
 /**
- * 三档界面字号。中文和英文各取适合自己字面的号数：
- *   英文 SF Pro Text      14 / 20 / 28
- *   中文 PingFang SC Regular 16 / 22 / 30
+ * 四档界面字号。中文和英文各取适合自己字面的号数：
+ *   英文 SF Pro Text      14 / 20 / 28 / 34
+ *   中文 PingFang SC Regular 16 / 22 / 30 / （34 的缺字回退到 30）
  * 汉字的字面比拉丁小、笔画密，和拉丁用同一个 px 会显小，所以中文抬 2 px。
+ *
+ * XLARGE 是唯一中英不完全对称的一档：它只有 ASCII 字形（34 px），
+ * 中文靠 fallback 画成 30 px。原因见 ui_font_en_34 的声明处。
  */
 typedef enum {
     UI_TXT_SMALL = 0,   /* 标签、副文字 */
     UI_TXT_BASE,        /* 行值、按钮文字 */
     UI_TXT_LARGE,       /* 大数值、进度百分比 */
+    UI_TXT_XLARGE,      /* 详情页标题值：34 px ASCII，中文缺字回退 30 px */
 } ui_txt_size_t;
 
 #define UI_F_SMALL  i18n_font(UI_TXT_SMALL)
 #define UI_F_BASE   i18n_font(UI_TXT_BASE)
 #define UI_F_LARGE  i18n_font(UI_TXT_LARGE)
+#define UI_F_XLARGE i18n_font(UI_TXT_XLARGE)
 
 /* ---------------- 图标码位（iconfont.ttf 的 UTF-8 编码） ---------------- */
 #define ICO_LINK        "\xEE\x98\xB1"   /* e631 网络接口（以太网口） */

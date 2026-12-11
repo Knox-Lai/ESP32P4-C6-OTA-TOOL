@@ -259,6 +259,7 @@ dev_entry_t *dev_table_upsert_lease(const uint8_t mac[6], uint32_t ip_net, const
     if (!e->used) {
         memset(e, 0, sizeof(*e));
         e->used = true;
+        e->acc_type = 0xFF;     /* 未报告；REST 解析到 accessoryType 后才覆盖 */
         e->first_seen_ms = 0;   /* 由调用者首轮 poll_pass 补上真实时刻 */
     }
     if (mac) {
@@ -286,6 +287,7 @@ dev_entry_t *dev_table_claim_ip(uint32_t ip_net, const char *why)
         if (e) {
             memset(e, 0, sizeof(*e));
             e->used = true;
+            e->acc_type = 0xFF;
             e->ip = ip_net;
             e->online = true;
             ESP_LOGI(TAG, "新设备进表（%s）：%08" PRIx32, why ? why : "未知来源", ip_net);
@@ -315,6 +317,136 @@ void dev_table_apply_identity(dev_entry_t *e, const dev_identity_t *id, uint32_t
     e->last_seen_ms = now_ms;
     if (e->first_seen_ms == 0) {
         e->first_seen_ms = now_ms;
+    }
+    unlock();
+}
+
+void dev_table_apply_rest_extra(dev_entry_t *e, const dev_rest_extra_t *x)
+{
+    if (e == NULL || x == NULL) {
+        return;
+    }
+
+    lock();
+    if (x->name != NULL && x->name[0] != '\0') {
+        /* deviceName 比 DHCP 主机名更可信（是设备自己报的），覆盖掉 */
+        strncpy(e->hostname, x->name, sizeof(e->hostname) - 1);
+        e->hostname[sizeof(e->hostname) - 1] = '\0';
+    }
+    if (x->acc_type >= 0 && x->acc_type <= 0xFF) {
+        e->acc_type = (uint8_t)x->acc_type;
+    }
+    if (x->scm_ver != NULL) {
+        memcpy(e->scm_ver, x->scm_ver, sizeof(e->scm_ver));
+    }
+    if (x->iotm_ver != NULL) {
+        strncpy(e->iotm_ver, x->iotm_ver, sizeof(e->iotm_ver) - 1);
+        e->iotm_ver[sizeof(e->iotm_ver) - 1] = '\0';
+    }
+    if (x->scm_ver_raw != NULL) {
+        strncpy(e->scm_ver_raw, x->scm_ver_raw, sizeof(e->scm_ver_raw) - 1);
+        e->scm_ver_raw[sizeof(e->scm_ver_raw) - 1] = '\0';
+    }
+    if (x->ap_mac != NULL) {
+        memcpy(e->ap_mac, x->ap_mac, sizeof(e->ap_mac));
+    }
+    if (x->ble_mac != NULL) {
+        memcpy(e->ble_mac, x->ble_mac, sizeof(e->ble_mac));
+    }
+    if (x->date_code != NULL) {
+        strncpy(e->date_code, x->date_code, sizeof(e->date_code) - 1);
+        e->date_code[sizeof(e->date_code) - 1] = '\0';
+    }
+    if (x->rest_ver != NULL) {
+        strncpy(e->rest_ver, x->rest_ver, sizeof(e->rest_ver) - 1);
+        e->rest_ver[sizeof(e->rest_ver) - 1] = '\0';
+    }
+    unlock();
+}
+
+void dev_table_apply_mod_ver(dev_entry_t *e, const dev_mod_ver_t *v)
+{
+    if (e == NULL || v == NULL) {
+        return;
+    }
+
+    lock();
+    if (v->rgbww != NULL) {
+        strncpy(e->mod_rgbww, v->rgbww, sizeof(e->mod_rgbww) - 1);
+        e->mod_rgbww[sizeof(e->mod_rgbww) - 1] = '\0';
+    }
+    if (v->dmx != NULL) {
+        strncpy(e->mod_dmx, v->dmx, sizeof(e->mod_dmx) - 1);
+        e->mod_dmx[sizeof(e->mod_dmx) - 1] = '\0';
+    }
+    if (v->elv != NULL) {
+        strncpy(e->mod_elv, v->elv, sizeof(e->mod_elv) - 1);
+        e->mod_elv[sizeof(e->mod_elv) - 1] = '\0';
+    }
+    if (v->panel != NULL) {
+        strncpy(e->mod_panel, v->panel, sizeof(e->mod_panel) - 1);
+        e->mod_panel[sizeof(e->mod_panel) - 1] = '\0';
+    }
+    unlock();
+}
+
+void dev_table_mark_mod_ver_asked(dev_entry_t *e)
+{
+    if (e == NULL) {
+        return;
+    }
+    lock();
+    e->mod_ver_asked = true;
+    unlock();
+}
+
+bool dev_table_mod_ver_tried(dev_entry_t *e, bool got)
+{
+    if (e == NULL) {
+        return true;
+    }
+    lock();
+    /* 读到三颗 → 一轮就够；只读到一部分（刚重启、剩下的还没握手完）→ 再试；
+     * 试满 DEV_MOD_VER_MAX_TRIES 轮仍然不齐 → 按"设备就是没报"收手，
+     * 否则每 8 s 白打三个 HTTP，设备刚重启时这点余量最金贵。 */
+    if (got || ++e->mod_ver_tries >= DEV_MOD_VER_MAX_TRIES) {
+        e->mod_ver_asked = true;
+    }
+    const bool done = e->mod_ver_asked;
+    unlock();
+    return done;
+}
+
+void dev_table_invalidate_mod_ver(dev_entry_t *e)
+{
+    if (e == NULL) {
+        return;
+    }
+    lock();
+    e->mod_ver_asked = false;
+    e->mod_ver_tries = 0;
+    e->mod_rgbww[0] = '\0';
+    e->mod_dmx[0]   = '\0';
+    e->mod_elv[0]   = '\0';
+    e->mod_panel[0] = '\0';
+    unlock();
+}
+
+void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms)
+{
+    if (e == NULL) {
+        return;
+    }
+
+    lock();
+    if (e->miss < 0xFF) {
+        e->miss++;
+    }
+    if (e->online && e->miss >= APP_DEV_OFFLINE_MISS) {
+        e->online = false;
+        e->next_poll_ms = now_ms + APP_OFFLINE_PROBE_MS;
+        ESP_LOGW(TAG, "设备离线：%s（REST /device 连续 %u 次失败），改用 %d s 复探",
+                 dev_mac_str(e->mac), (unsigned)e->miss, APP_OFFLINE_PROBE_MS / 1000);
     }
     unlock();
 }

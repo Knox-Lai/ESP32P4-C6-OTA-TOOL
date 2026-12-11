@@ -2,6 +2,10 @@
  * @file  dev_table.h
  * @brief 设备表：MAC / IP / 身份（UID、型号、硬件版本、固件版本、Flash、能力）
  *
+ * 注意 dev_identity_t 是**私有协议**的 44 字节定长身份包，里面有些字段
+ * WAC REST 规范根本没有（硬件版本、Flash 容量、能力位、UID）。REST 通道
+ * 把它们留 0，UI 也不显示；REST 独有的 accessoryType 单独存在 dev_entry_t.acc_type。
+ *
  * 设计要点：
  * - 固定槽位数组（APP_DEV_MAX），不动态分配，杜绝长时间运行后的碎片问题；
  * - 三种来源都会落到同一张表里：
@@ -48,7 +52,63 @@ typedef struct {
     bool     probe_notified;            /* 已提示过“有 DHCP 但不应答发现协议”，只提示一次 */
     uint8_t  mac[6];                    /* 全 0 表示未知（静态 IP 设备） */
     uint32_t ip;                        /* 网络字节序，可直接用于 sockaddr_in */
-    char     hostname[33];              /* DHCP 上报的主机名，可能为空 */
+    char     hostname[33];              /* REST 用 /device 的 deviceName；私有协议用 DHCP 主机名 */
+    /**
+     * 外接模块类型，取自 /device 的 accessoryType（文档：0=none，1=0-10V ADC，2=DMX）。
+     * 0xFF = 设备没报告。私有协议没有这个字段，走私有通道时保持 0xFF。
+     * 单独放这里而不是塞进 dev_identity_t：后者是 44 字节定长线上格式，不能加字段。
+     */
+    uint8_t  acc_type;
+    /**
+     * SCM 子模块固件版本，取自 /device 的 scmVer（如 "03.43"）。
+     * 一台设备可能同时有 IOTM（主控）和 SCM（子板）两颗固件，主控版本在
+     * id.fw_ver 里，这里存子板那份。全 0 表示设备没报这个字段。
+     */
+    uint8_t  scm_ver[4];
+
+    /**
+     * iotmVer / scmVer 的**原串**，设备怎么写就怎么存（"01.04.0192" / "03.43"）。
+     *
+     * 为什么不能只留 id.fw_ver[4] / scm_ver[4]：那两个是解析成数字的版本，
+     * 用来比较大小；显示必须用原串。三段式 "01.04.0192" 按 major.minor.
+     * patch.build 解析后是 [1,4,0,192]，再拼回去变成 "1.4.0.192" ——
+     * 既丢了前导零，又凭空多出一段，和固件清单里的写法对不上。
+     */
+    char     iotm_ver[16];
+    char     scm_ver_raw[16];
+
+    /* 下面四项都是 /device 直接给出的原值，界面按文档字段名原样显示。
+     * 全部为"没报"时保持 0/空串，UI 画 "-"。 */
+    uint8_t  ap_mac[6];                 /* apMac：WiFi AP 口 MAC，全 0 = 没报 */
+    uint8_t  ble_mac[6];                /* bleMac：BLE MAC，全 0 = 没报 */
+    char     date_code[11];             /* dateCode："yyyy-mm-dd"（文档要求 10 字符） */
+    char     rest_ver[8];               /* restVer："2.00" */
+
+    /**
+     * controller 外挂模组的固件版本。三个来源不同（2026-12-09 真机实测）：
+     *
+     *   ELV        <- POST /fixture {"action":3,"addr":167772157}  → detail.fwVer
+     *   PANEL      <- POST /fixture {"action":3,"addr":134217729}  → detail.fwVer
+     *   DMX        <- POST /dmx     {"action":6}                   → fwVer / dmxVer
+     *
+     * /device 只给 iotmVer 和 scmVer，这三项拿不到；由 dev_rest 的
+     * read_controller_ver() 在设备识别后读一次并写入。
+     *
+     * RGBWW（mod_rgbww）**不再上界面**：它是 controller 后面接的灯具，
+     * 不属于这台设备，只留着给 /batchOTA 那条后备诊断用。
+     *
+     * 空串 = 没查过 / 模组没插 / 设备没报。
+     */
+    char     mod_rgbww[16];
+    char     mod_dmx[16];
+    char     mod_elv[16];
+    char     mod_panel[16];
+    /** 已经问过一次 controller 模组版本。不问第二次，避免每轮多打三次请求。 */
+    bool     mod_ver_asked;
+    /** 问过几轮。读到值 → 一轮就够；读不到（刚重启、模组还没握手完）→ 允许
+     *  再试，但到 MOD_VER_MAX_TRIES 就按"真读不到"收手，别每 8 s 白打三个请求。 */
+    uint8_t  mod_ver_tries;
+
     dev_identity_t id;
     fw_model_t model_id;                /* 白名单匹配结果，apply_identity 时算一次（不参与线上格式） */
     uint32_t first_seen_ms;
@@ -90,6 +150,72 @@ dev_entry_t *dev_table_claim_ip(uint32_t ip_net, const char *why);
 
 /** @brief 收到身份应答：写入 id、清 miss、置 online/identified，并刷新 last_seen */
 void dev_table_apply_identity(dev_entry_t *e, const dev_identity_t *id, uint32_t now_ms);
+
+/**
+ * @brief /device 里除身份之外还需要的字段，全部是"原值"，NULL 表示设备没报。
+ * @note  字段多了之后逐个传参容易错位，统一走结构体；调用方用 designated
+ *        initializer 只填关心的几项即可（其余自动为 0/NULL）。
+ */
+typedef struct {
+    const char    *name;        /* deviceName */
+    int            acc_type;    /* accessoryType，<0 表示没报（存 0xFF） */
+    const uint8_t *scm_ver;     /* scmVer 4 段 */
+    const char    *iotm_ver;    /* iotmVer 原串，UI 显示用 */
+    const char    *scm_ver_raw; /* scmVer 原串，UI 显示用 */
+    const uint8_t *ap_mac;      /* apMac 6 字节 */
+    const uint8_t *ble_mac;     /* bleMac 6 字节 */
+    const char    *date_code;   /* dateCode "yyyy-mm-dd" */
+    const char    *rest_ver;    /* restVer "x.xx" */
+} dev_rest_extra_t;
+
+/**
+ * @brief 写入 REST 通道独有的字段（/device）：deviceName、accessoryType、
+ *        scmVer、apMac、bleMac、dateCode、restVer。
+ * @param x  各字段原值；为 NULL 的项保持原有值不变
+ * @note  私有协议没有这些字段，只有 dev_rest.c 调用。内部持锁。
+ */
+void dev_table_apply_rest_extra(dev_entry_t *e, const dev_rest_extra_t *x);
+
+/**
+ * @brief 写入 `POST /batchOTA {"action":0}` 里除 IOTM/SCM 外的模块版本。
+ * @param v  NULL 项保持原值；空串表示"设备明确没报这一项"
+ * @note  只被 dev_rest.c 调用。内部持锁。
+ */
+typedef struct {
+    const char *rgbww;      /* DCM 按灯型细分后的那一款（colorscaping 是 RGBWW） */
+    const char *dmx;
+    const char *elv;
+    const char *panel;
+} dev_mod_ver_t;
+
+void dev_table_apply_mod_ver(dev_entry_t *e, const dev_mod_ver_t *v);
+
+/** @brief 标记"这台已经问过 /batchOTA"，避免每轮重复请求 */
+void dev_table_mark_mod_ver_asked(dev_entry_t *e);
+
+/** 模组版本最多试几轮。读到空不一次就放弃：设备刚重启时 httpd 先起、
+ *  controller 跟模组握手晚几秒，那一刻 /fixture 会回 200 但没有 fwVer。 */
+#define DEV_MOD_VER_MAX_TRIES  3
+
+/**
+ * @brief 记录一轮模组版本读取尝试。
+ * @param got 这一轮是否三颗都读到了（只读到一部分也算 false）
+ * @return true = 以后别再问了（读到了，或已经试满 DEV_MOD_VER_MAX_TRIES 轮）
+ */
+bool dev_table_mod_ver_tried(dev_entry_t *e, bool got);
+
+/**
+ * @brief 清掉"已问过"标记并作废已缓存的模块版本。
+ * @note  设备升级完必须调一次，否则详情页会一直显示升级前的版本。
+ */
+void dev_table_invalidate_mod_ver(dev_entry_t *e);
+
+/**
+ * @brief 记一次"该槽没应答"（REST 通道用，替代私有协议的 miss 累加）。
+ * @note  连续 APP_DEV_OFFLINE_MISS 次后置 online=false 并打一条 W 级日志。
+ *        与 dev_table_poll_pass 的 miss 语义一致，所以两条通道可以共用同一套离线判定。
+ */
+void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms);
 
 /**
  * @brief 轮询一轮：对到期的槽调用 cb。

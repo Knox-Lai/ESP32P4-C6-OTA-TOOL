@@ -19,15 +19,22 @@ typedef struct {
     const char *alias;
 } model_alias_t;
 
-/* 顺序不重要（三级比对各自全表扫一遍），先按最可能的写法排 */
+/* 顺序不重要（三级比对各自全表扫一遍），先按最可能的写法排。
+ * 每条都带上 REST 通道的 systemType 取值（strut / colorscaping / gen3fan）
+ * 和文档里的产品名写法（Strut CPU），这样无论哪条通道送进来的字符串，
+ * 都能落回同一个枚举。 */
 static const model_alias_t ALIASES[] = {
+    { FW_MODEL_VENTRIX, "STRUTCPU" },
+    { FW_MODEL_VENTRIX, "STRUT" },
     { FW_MODEL_VENTRIX, "VENTRIXCPU" },
     { FW_MODEL_VENTRIX, "VENTRIX" },
 
+    { FW_MODEL_CS_XFMR, "COLORSCAPING" },
     { FW_MODEL_CS_XFMR, "COLORSCAPINGTRANSFORMER" },
     { FW_MODEL_CS_XFMR, "CSXFMR" },
     { FW_MODEL_CS_XFMR, "TRANSFORMER" },
 
+    { FW_MODEL_WAC_GW,  "GEN3FAN" },
     { FW_MODEL_WAC_GW,  "WACHOMEGATEWAY" },
     { FW_MODEL_WAC_GW,  "WACHG" },
     { FW_MODEL_WAC_GW,  "HOMEGATEWAY" },
@@ -107,12 +114,17 @@ fw_model_t dev_model_match(const char *raw)
     return FW_MODEL_UNKNOWN;
 }
 
+/* 规范显示名一律照文档抄：
+ *   strut        -> "Strut CPU"   （IoT_Interface.docx "Supported Devices" 表）
+ *   colorscaping -> "colorscaping"（文档只给了枚举值，原样显示）
+ *   gen3fan      -> "gen3fan"     （同上）
+ * 界面上看到的名字，能直接在协议文档里 grep 到，不再出现文档里查不到的说法。 */
 const char *dev_model_canon(fw_model_t m)
 {
     switch (m) {
-    case FW_MODEL_VENTRIX: return "VENTRIX CPU";
-    case FW_MODEL_CS_XFMR: return "COLORSCAPING Transformer";
-    case FW_MODEL_WAC_GW:  return "WAC HOME GATEWAY";
+    case FW_MODEL_VENTRIX: return "Strut CPU";
+    case FW_MODEL_CS_XFMR: return "colorscaping";
+    case FW_MODEL_WAC_GW:  return "gen3fan";
     default:               return "UNKNOWN";
     }
 }

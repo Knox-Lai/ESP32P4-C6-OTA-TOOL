@@ -125,6 +125,13 @@
       "unicode_decimal": 60462
     },
     {
+      "icon_id": "6399127",
+      "name": "文件",
+      "font_class": "weibiaoti--",
+      "unicode": "e60e",
+      "unicode_decimal": 58894
+    },
+    {
       "icon_id": "8106225",
       "name": "brightness",
       "font_class": "brightness",

@@ -1,35 +1,81 @@
 # ESP32-P4 Ethernet OTA 工具 —— 固件工程
 
-当前阶段：**阶段 2 + 3 + 4 已实机跑通；阶段 5（OTA 协议）工具侧完成，本机对拼验证通过**
-（阶段 6 设备端 Bootloader 由设备固件团队实现，这里只提供协议与 PC 参考实现）
+**版本 v1.0.1**（唯一来源：`main/app_info.h` 的 `APP_VERSION`，界面关于页、设备网页、
+产物文件名三处都从这里派生）
+
+一台带 1024×600 MIPI 屏的掌上工具：网口做 DHCP Server，自动发现同链路上的
+colorscaping 灯具，按芯片（IOTM / SCM / DMX / ELV / PANEL）从 TF 卡挑包、
+逐个 Basic OTA 下发，并用**回读版本**确认真升级成功了才报成功。
+
+v1.0.1 已实现：
+
+| 能力 | 入口 |
+|---|---|
+| 设备自动发现（mDNS + `POST /device` + DHCP 租约兜底） | 主页设备计数 / 设备页 |
+| 五颗芯片版本读取（`/device`、`/fixture action 3`、`/dmx action 6`） | 设备详情页 |
+| TF 卡三层固件库 `firmware/<product>/<module>/*.bin` 扫描与挑包 | 升级页 |
+| 两级版本对比（卡上 vs 线上清单 / 卡上 vs 设备当前） | 升级页 |
+| 缺包时从清单直链下载（.tmp + MD5 + rename） | 升级页「下载」 |
+| Basic OTA 批量下发 + 回读确认（90 s 窗口，含重启宽限） | 升级页「开始升级」 |
+| 升级/下载/结果三态 UI、降级二次确认 | 升级页 |
+| 串口命令行（`dev` / `status` / `fwcat` / `fwsync` / `fwget` / `dns`） | UART 调试口 |
+| 本机自升级（网页上传 .bin，A/B 双槽） | 设置 → 关于 → 固件升级 |
 
 ## 目录
 
 ```
 firmware/
-├── CMakeLists.txt            # 含 MINIMAL_BUILD ON（关键，见下）
+├── CMakeLists.txt            # 含 MINIMAL_BUILD ON；APP_VERSION → PROJECT_VER → 产物名
 ├── sdkconfig.defaults
 ├── partitions_p4.csv         # 自定义分区表：偏移 0x10000，app 3MB + storage 11MB
 ├── build.bat                 # 双击/命令行入口（绕过 PowerShell 执行策略）
 ├── build.ps1                 # 实际干活的脚本（激活环境 + 编译，可选 -Flash/-Port）
+├── tools/test_fw_base/       # 宿主回归：不烧板子直接跑固件库/清单/挑包逻辑
 └── main/
     ├── CMakeLists.txt
-    ├── idf_component.yml     # espressif/ip101（PHY 驱动）
-    ├── app_config.h          # 所有可调参数：引脚 / 网段 / 地址池 / 发现周期 / OTA 超时
-    ├── net_eth.c/.h          # EMAC + IP101 + esp_netif 装配
-    ├── net_dhcps.c/.h        # DHCP Server 配置 + 启动自检 + 租约日志
-    ├── ota_frame.c/.h        # 通用帧格式（12B 头 + CRC32），UDP/TCP 共用
-    ├── ota_proto.c/.h        # 5 种升级载荷的打包/解析（BEGIN/BEGIN_ACK/DATA_ACK/RESULT）
-    ├── ota_sha256.c/.h       # 纯软件 SHA-256（整包权威校验，不依赖 mbedtls）
-    ├── ota_image.c/.h        # 镜像抽象 + 合成测试镜像（阶段 7 换成读 .fwp）
-    ├── ota_client.c/.h       # 升级会话引擎：连接/协商/滑窗/重传/校验/重启/版本核对
-    ├── ota_shell.c/.h        # 串口命令行：dev / status / ota <n> [KB]
-    ├── dev_table.c/.h        # 设备表（16 槽）+ 身份字段序列化
-    ├── dev_discovery.c/.h    # UDP 发现：租约被动发现 + 单播识别 + 心跳
+    ├── idf_component.yml     # espressif/ip101（PHY 驱动）+ lvgl + esp-tls
+    ├── app_config.h          # 所有可调参数：引脚 / 网段 / 地址池 / 发现周期 / 超时
+    ├── app_info.h            # 工具名 + APP_VERSION（唯一版本出处）
+    │
+    ├── net_eth.c/.h          # EMAC + IP101 + esp_netif 装配（静态 192.168.31.1）
+    ├── net_dhcps.c/.h        # DHCP Server + 启动自检 + 租约日志
+    ├── net_wifi.c/.h         # C6 侧 WiFi STA（只做外网出口，供清单/固件下载）
+    │
+    ├── dev_table.c/.h        # 设备表（16 槽）+ 身份/模块版本字段
+    ├── dev_rest.c/.h         # REST 发现：mDNS + POST /device + controller 模组版本
+    ├── dev_model.c/.h        # 型号显示名归一
+    ├── dev_discovery.c/.h    # 私有 UDP 发现（默认关闭，仅自家从机/模拟器）
+    │
+    ├── bsp_sdcard.c/.h       # TF 卡挂载 + 3 s 心跳（拔卡后界面不再显示旧容量）
+    ├── bsp_display.c/.h      # MIPI 屏 + GT911 触摸
+    │
+    ├── fw_store.c/.h         # 固件库：三层目录扫描、命名解析、快照
+    ├── fw_store_pick.c       # 挑包评分、模块别名归一（ctrl_panel == panel）
+    ├── fw_manifest.c/.h      # manifest.json 解析、版本串比较、link 拼 URL
+    ├── fw_catalog.c/.h       # 清单 × 本地文件对账（哪些待下载、线上最新版本）
+    ├── fw_sync.c/.h          # 清单拉取（gzip + tinfl 流式解压）
+    ├── fw_dl.c/.h            # 固件下载：独立任务 + .tmp + MD5 + rename
+    ├── fw_md5.c/.h           # MD5（下载校验用）
+    │
+    ├── fw_ota.c/.h           # 单台 Basic OTA：ota-stream 推送 + result 解析
+    ├── fw_batch.c/.h         # 批量编排：状态机 + 回读确认（verify_devices）
+    ├── ota_server.c/.h       # 本机网页（上传自升级 / 状态页）
+    ├── ota_frame.c/.h        # 私有通道帧格式（12B 头 + CRC32），默认关闭
+    ├── ota_shell.c/.h        # 串口命令行
+    │
+    ├── ui_app.c/.h           # LVGL 全部界面（主页/设备/升级/设置/关于）
+    ├── i18n.c/.h             # 中英文案表（屏幕文本一律走 i18n_t()）
+    ├── fonts/                # 预生成字库 ui_font_zh_16/22/30、en_14/34
     └── app_main.c            # 启动顺序编排 + 周期状态自检
 ```
 
-PC 侧配套：`../tools/ota_sim.py`（设备模拟器：UDP 4010 发现 + TCP 4011 升级）
+PC 侧配套（**在上级目录，不在本仓库内**）：
+- `../tools/fontgen/gen_fonts.py` —— 从 `i18n.c` 自动提取字符集重生成字库
+- `../tools/cs_sim.py` —— colorscaping 设备模拟器（WAC REST：`/device` `/fixture` `/ota`）
+- `../tools/build/_chk.py` —— 单文件编译校验（用 `compile_commands.json` 的真实命令）
+
+> 字体源 ttf（`design/PingFangSC-main`、`design/MIsans`，共 170 MB）不入库，
+> 只有重跑 `gen_fonts.py` 才需要。预生成的字库 `main/fonts/*.c` 已入库，正常构建不需要它们。
 
 ## 编译与烧写
 
@@ -127,7 +173,7 @@ idf_build_set_property(MINIMAL_BUILD ON)
 | phy_init | 0x19000 | 4K | 射频校准数据 |
 | ota_0 | 0x20000 | 3M | 应用 A（原来的 factory 位置，镜像 1.6 MB 左右） |
 | ota_1 | 0x320000 | 3M | 应用 B（本机 OTA 写到"当前没在跑"的那个） |
-| storage | 0x620000 | 8M | 固件仓库（导入的待升级固件 .fwp） |
+| storage | 0x620000 | 8M | 内部固件仓库（FAT + 磨损均衡，存导入的待升级 `.bin`） |
 
 `main` 组件依赖变化（新增 `esp_http_server` / `app_update`）后 `idf.py build` 会自动重新 configure，
 不需要 `fullclean`。
@@ -212,7 +258,7 @@ C6 上跑的是 esp_hosted 2.3.2 的 slave 固件（host 侧组件 3.0.10，版�
 | 上传 | `POST /upload`，body 就是原始 .bin（不走 multipart），先攒满 32 KB 再 `esp_ota_write()` 一次 |
 | 熄屏 | 上传/校验期间 `bsp_display_brightness_set(0)`。屏是 1024×600 RGB565，单帧缓冲 1.2 MB 内部 RAM 装不下，只能放 PSRAM；而 P4 的 PSRAM 与 flash 共用 MSPI，每次 `esp_ota_write` 关 cache 时 DSI 取不到帧，屏幕必花一下。攒大块只能把「一直抽」降到「偶尔顿」，只要 framebuffer 在 PSRAM 就消不掉 —— 所以直接关背光盖住。失败/取消由 UI 恢复成用户亮度（`s_bright`），成功则保持黑到新固件首帧 |
 | 目标槽 | `esp_ota_get_next_update_partition()` —— 永远写"当前没在跑"的那个 |
-| 粗筛 | 收到前 32 KB 先看镜像头首字节是不是 `0xE9`，不是就直接 400，不擦 flash（分区表是 `0xAA 0x50`，`.fwp` 是 `WF`） |
+| 粗筛 | 收到前 32 KB 先看镜像头首字节是不是 `0xE9`，不是就直接 400，不擦 flash（分区表是 `0xAA 0x50`，一眼就能分开） |
 | 校验 | `esp_ota_end()` → `esp_image_verify()`：magic / 段数 / 芯片型号与最小晶圆版本 / 每段地址长度 / 整镜像 checksum / 尾部 SHA-256。**不比对 project name，也不验签名**（未开 Secure Boot） |
 | 兜底 | 结构合法但内容不对的镜像能通过校验，靠下面这条回滚挡住 |
 | 回滚 | `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`；新固件首次启动由 `app_main` 确认，起不来自动回滚 |
@@ -244,7 +290,141 @@ curl --data-binary @build/esp32p4_otatool_v1.0.2.bin http://192.168.4.1/upload
 slave 固件没编进 AP 模式（`esp_wifi_set_mode(WIFI_APSTA)` 返回 `ESP_ERR_NOT_SUPPORTED`），
 这种情况只能改用网线 + 现有以太网升级通道。
 
-## 设备发现（阶段 4，UDP 4010）
+## 设备发现（REST / mDNS，默认通道）
+
+真设备（`systemType` = `strut` / `colorscaping` / `gen3fan`）跑的是
+WAC IoT Unified REST（`docs/IoT_Interface.docx`），发现和读身份都按它的规范来：
+
+```
+mDNS 查 _easylink._tcp  →  hostname / port(443) / TXT(Protocol, MAC, Firmware Ver)
+        ↓ mdns_query_a
+      IPv4
+        ↓ POST /device  {"query":true}  Content-Type: application/json
+   200 + {"result":"0", "systemType":..., "iotmVer":..., ...}
+        ↓
+   dev_table（按 staMac / IP 合并）
+```
+
+- 重扫 30 s 一次（`APP_REST_SCAN_MS`），已识别设备 15 s 重读一次 `/device` 当心跳
+  （`APP_REST_POLL_MS`），连续 3 次失败按离线处理。任务起来 1 s 后先各跑一轮，
+  不等满一个周期。
+- **`query` 必须发布尔 `true`**。文档把 `query` 标成 `Any` 并说 "the value will not
+  be used"，但真机固件做了类型校验：`{"query":1}` 会回
+  `{"result":"-100","status":"expect boolean value of [true] as only valid input"}`，
+  `{"query":true}` 才返回完整信息。文档此处与实现不一致，以实测为准。
+- 端口先按 mDNS 广告的 443 走 HTTPS，失败再退 80 —— 文档 `591` 行写 HTTP 80、
+  `594` 行 mDNS 又广告 443，两处自相矛盾，只能实测。设备用自签证书，
+  代码里关掉了证书链与 CN 校验。
+- TXT 里的 `Protocol` 只做前缀校验（`com.waclighting*`）。文档写死 `com.waclighting.strut`，
+  但同一套 easylink 服务也用在 colorscaping 上，卡太死会把真设备挡在门外。
+- `/device` 读不到（连不上 / 非 200 / 字段对不上）时，用 mDNS 自身信息兜底认设备：
+  实例名前缀 → 型号、TXT `Firmware Ver` → IOTM 版本、TXT `MAC` → MAC。
+  已经识别过的条目不覆盖，避免心跳偶发超时把详细数据冲掉。
+
+**字段映射（UI 只画 `/device` 真能返回的字段）**
+
+设备详情页在**同一张卡片里分左右两列**，共 11 项。标签直接用文档字段名（中英文都是同一串），
+界面上看到什么，就能在 `IoT_Interface.docx` 里 grep 到什么：
+
+| 位 | 标签 | 来源字段 | 说明 |
+|---|---|---|---|
+| 左 1 | `deviceName` | `deviceName` | 设备自报名字，覆盖 DHCP 主机名 |
+| 左 2 | `systemType` | `systemType` | 名字照文档抄：`strut`→`Strut CPU`（文档 "Supported Devices" 表里的正式名）、`colorscaping`/`gen3fan` 文档只给了枚举值，原样显示 |
+| 左 3 | `iotmVer` | `iotmVer` | 主控固件。`xx.xx.xxxx` 是 major.minor.**build**，映射成 `1.4.0.192`，build 超 255 饱和 |
+| 左 4 | `scmVer` | `scmVer` | 子板固件。一台设备可能同时有 IOTM 和 SCM 两颗；设备没报显示 `-` |
+| 左 5 | `restVer` | `restVer` | REST 接口版本，原样显示（如 `2.00`） |
+| 左 6 | `dateCode` | `dateCode` | 生产日期，原样显示（`yyyy-mm-dd`） |
+| 右 1 | `staMac` | `staMac` | 设备 WiFi STA MAC。**和 DHCP 租约里记的链路层 MAC 可能不同**（这台设备以太网口 `…:D3`、STA `…:D0`），界面用 staMac |
+| 右 2 | `apMac` | `apMac` | WiFi AP 口 MAC |
+| 右 3 | `bleMac` | `bleMac` | BLE MAC |
+| 右 4 | `accessoryType` | `accessoryType` | 文档：`0` none、`1` 0-10V ADC、`2` DMX。字段表写在顶层、响应示例却在 `systemSpecificParams` 里，两处都读（顶层优先） |
+| 右 5 | `IP` | `nwkState.ipAddr` | 实际取的是链路层已确认的地址（与 DHCP 租约一致），不解析响应里的 `ipAddr`/`staIpAddr` |
+
+`apMac` / `bleMac` 用 6 字节存在 `dev_entry_t` 里，`dateCode`（11 B）和 `restVer`（8 B）存原串，
+全 0 / 空串表示设备没报，界面画 `-`。`dev_entry_t` 因此从约 120 B 增到约 152 B，
+16 槽快照约 2.4 KB —— 各任务的快照都放在 6 KB+ 的栈上，够用。
+
+
+设备列表行右侧胶囊显示 `iotm x.x.x.x`（主控版本），两台固件的细分在详情页。
+`iotmVer` 与 `scmVer` 都是只读字段，请求里带上会被整条拒绝。
+
+**规范里没有、所以界面不再显示的**：硬件版本、Flash 容量、能力位、16 字节 UID。
+这四项只存在于私有协议的 44 字节身份包里（`dev_identity_t`），REST 通道永远拿不到，
+以前详情页会把它们画成 `0.0` / `0 KB` / `0x0000`，是假数据，已整行删掉。
+`dev_identity_t` 本身仍是 44 字节定长线上格式，**没有加字段**；`accessoryType` 存在
+`dev_entry_t.acc_type`（1 字节，`0xFF` = 设备没报）。
+
+> 改中文文案前先确认字库有那个字：`main/fonts/ui_font_zh_*.c` 只有 243 个码点，
+> 不在表里的汉字会画成方块。详情页的标签已经全部改成 ASCII 字段名，不受这个限制；
+> 其它页面的中文仍要逐个核对码点。
+
+**联调：用 PC 冒充一台 colorscaping（`tools/cs_sim.py`）**
+
+真机不在手边时，用它在 PC 上起一台假设备。走的是文档的 REST（不是 4010/4011 私有协议），
+`/device`、`/fixture`、`/ota`、`/updateImage`、`/scmDebug` 全部实现，还会按 mDNS 广告
+`_easylink._tcp`（`--mdns`）。
+
+```bat
+python tools\cs_sim.py                    :: 80 端口，字段齐全（含 dateCode）
+python tools\cs_sim.py --no-date          :: 复现"dateCode 显示 -"（设备没写过产线日期）
+python tools\cs_sim.py --no-scm           :: 只有 IOTM，没有 SCM
+python tools\cs_sim.py --acc-nested       :: accessoryType 只放 systemSpecificParams
+python tools\cs_sim.py --mdns             :: PC 静态 IP 时靠 mDNS 被发现
+python tools\cs_sim.py --selftest         :: 不联网，只跑自检
+```
+
+PC 网卡设成**自动获取**，从 P4 拿到 `10.77.0.x` 再启动 —— P4 收到 DHCP 租约会立刻
+`POST /device`，1 s 内设备页就能看到。模拟器默认**照真机的怪癖**来：
+`query` 传数字回 `-100`、`accessoryType` 放顶层；要测容错就用 `--lenient` / `--acc-nested`。
+
+回归：`python tools/cs_sim_smoke.py` —— 自己挑临时端口起一个实例，跑 32 项断言后杀掉，
+不依赖外部已经开着的模拟器。
+
+**通道开关（`main/app_config.h`）**
+
+```c
+#define APP_DISC_LEGACY   0   /* 私有 UDP 4010 DISCOVER，默认关 */
+#define APP_DISC_REST     1   /* mDNS + POST /device，默认开 */
+```
+
+两个可以同时为 1，设备表按 MAC/IP 合并。私有通道关掉后仍会注册 DHCP 租约事件，
+所以 PC 等不跑 REST 的主机照样会以“仅 DHCP 租约，未响应”列在表里，方便排查链路。
+
+**依赖**：`main/idf_component.yml` 新增了 `espressif/mdns`。第一次编译会由组件管理器
+自动下载（约 1~2 MB），之后走缓存。若编译报 `mdns_query_ptr` / `mdns_query_a` 签名不符，
+说明拉到了大版本不兼容的 mdns，把 `version: "*"` 钉到具体版本再对齐。
+
+**已知局限**
+
+1. **升级已切到 `/ota`（Basic OTA）**，TCP 4011 + `.fwp` 那条私有通道停用（代码保留，默认关闭）。
+   `/ota` 的 Module/Address 报文见「升级会话」一节。
+2. mDNS 依赖组播。以太网路径正常；**WiFi（C6 远程）路径未验证**。收不到组播时走兜底：
+   对"有 DHCP 租约但未识别"的 IP 直接 `POST /device`，80 和 443 都试，
+   能绕开 mDNS 认出设备。触发时机有三个：开机 1 s 后第一轮、**每次 DHCP 新租约**
+   （设备刚插上就能探）、以及每 60 s 的周期扫描。
+3. 兜底探测会打到同网段的 PC，靠"响应里有没有 WAC 独有字段"（`systemType` / `iotmVer` /
+   `scmVer` / `nwkState` / `systemSpecificParams` / `restVer`）区分，不会把 PC 标成设备。
+4. `/device` 不含硬件版本、Flash 容量、UID，所以详情页不再显示这三项（以前会一直显示 0）。
+   选包依据是 **产品名 + 模块目录**（`firmware/<product>/<module>/`）加文件名里的版本号，
+   不用 `hw_ver`。
+
+**排查：串口该看到什么**
+
+`CONFIG_LOG_MAXIMUM_LEVEL=3`（INFO），`ESP_LOGD` 全部在编译期被删掉 —— 所以
+"串口什么都没打印"不等于没问题。识别链路上关键节点都打 INFO/WARN：
+
+| 串口输出 | 含义 | 下一步 |
+|---|---|---|
+| `mDNS 扫描：没有 _easylink._tcp 应答` | 组播被交换机挡 / 设备没开 mDNS | 紧接着会跑直连兜底探测，看它那行 |
+| `mDNS 服务 2.0.0.65:443 'com.waclighting.strut' fw '01.04.0192'` | 服务可见，TXT 正常 | 接着看 /device 结果 |
+| `未拿到 200（HTTP 404）：…` | 端口/路径/方法不对 | body 里一般带原因 |
+| `result 非 0（HTTP 200，N 字节）：{"result":"-100",…}` | 设备认了请求但参数被拒 | 响应体的 `status` 字段就是原因（如 `expect boolean value of [true]`），照它改 body |
+| `响应里没有 WAC 字段（HTTP 200，N 字节）：{…}` | 字段名或结构不同 | 把这段 JSON 贴出来对字段 |
+| `xxx 的 /device 连不上（ESP_ERR_…）` | TLS 握手 / 连接失败 | 看是不是端口全关 |
+| `按 mDNS 认定：instance=… model=… fw=…` | 兜底生效，界面已有型号和版本 | 再查 /device 为什么读不到 |
+| `兜底探测失败：:80 http … :443 https …` | 该 IP 两个端口都不通 | 该主机大概率是 PC |
+
+## 私有发现通道（阶段 4，UDP 4010，已默认关闭）
 
 ### 为什么不是"纯广播扫描"
 
@@ -364,85 +544,94 @@ I (10342) app: link=UP 100M/full | ip=10.77.0.1 | dhcps=STARTED | lease=1 | heap
 |---|---|---|
 | `APP_ETH_MDC_GPIO` / `APP_ETH_MDIO_GPIO` | 31 / 52 | SMI 引脚，板载实测值 |
 | `APP_PHY_RST_GPIO` / `APP_PHY_ADDR` | 51 / 1 | PHY 复位脚与地址 |
-| `APP_NET_A/B/C` | 10.77.0 | 网段；改这里即同时换掉工具 IP、DHCP 池、广播地址（旧网段 192.168.4 已留档在注释里） |
-| `APP_TOOL_HOST` | 1 | 工具自身 IP = 10.77.0.1 |
+| `APP_NET_A/B/C` | 192.168.31 | 网段；改这里即同时换掉工具 IP、DHCP 池、广播地址、扫描范围（历史留档见注释） |
+| `APP_TOOL_HOST` | 1 | 工具自身 IP = 192.168.31.1 |
 | `APP_POOL_START/END` | 200 / 230 | DHCP 地址池（31 个地址），数量 ≤ 100 |
 | `APP_LEASE_SECONDS` | 3600 | 租约时长 |
 | `APP_MONITOR_PERIOD_MS` | 5000 | 状态自检周期 |
-| `APP_DISCOVERY_PORT` | 4010 | 设备发现 UDP 端口，PC 模拟器必须一致 |
+| `APP_HEAP_WARN_BYTES` | 100 KB | 内部 RAM 剩余告警阈值 |
+| `APP_DISCOVERY_PORT` | 4010 | 设备发现 UDP 端口（私有通道，PC 模拟器必须一致） |
 | `APP_DEV_MAX` | 16 | 设备表槽位数（满了回收最久离线的槽） |
 | `APP_DISCOVER_BROADCAST_MS` | 5000 | 兜底广播周期 |
-| `APP_IDENTIFY_RETRY_MS` | 1000 | 未识别设备的快探间隔 |
-| `APP_IDENTIFY_FAST_TRIES` | 3 | 快探次数（约 3 s），之后转慢探 |
-| `APP_IDENTIFY_SLOW_MS` | 10000 | 未识别设备的慢探间隔（PC/非 OTA 设备走这档） |
-| `APP_POLL_INTERVAL_MS` | 5000 | 已识别设备心跳间隔 |
-| `APP_DEV_OFFLINE_MISS` | 3 | 连续几次无应答判离线 |
-| `APP_OFFLINE_PROBE_MS` | 30000 | 已识别设备判离线后的降级探测间隔（复活通道） |
-| `APP_OTA_PORT` | 4011 | 升级 TCP 端口（设备 listen，工具 connect） |
-| `APP_OTA_CONNECT_TIMEOUT_MS` | 3000 | 建连超时 |
-| `APP_OTA_T_ACK_MS` | 2000 | 等 BEGIN_ACK / DATA_ACK 的超时 |
-| `APP_OTA_T_RESULT_MS` | 30000 | 等 RESULT 的超时（设备要算整包 CRC + SHA-256） |
-| `APP_OTA_N_RETRY` | 3 | 单帧重传次数 |
-| `APP_OTA_DEFAULT_CHUNK` / `APP_OTA_WINDOW` | 1024 / 4 | 默认分片与窗口上限（实际以设备上报的为准） |
-| `APP_OTA_T_REBOOT_MS` | 60000 | REBOOT 后等目标版本上线的上限 |
-| `APP_OTA_SYNTH_SIZE_KB` | 256 | 命令行默认生成的合成镜像大小 |
+| `APP_IDENTIFY_RETRY_MS` / `APP_IDENTIFY_FAST_TRIES` | 1000 / 3 | 未识别设备快探：1 s 一次，约 3 次 |
+| `APP_IDENTIFY_SLOW_MS` | 10000 | 未识别设备慢探间隔（PC/非 OTA 设备走这档） |
+| `APP_POLL_INTERVAL_MS` | 5000 | UDP 心跳间隔 |
+| `APP_REST_POLL_MS` | 8000 | REST `/device` 轮询间隔（OTA 期间整体挂起） |
+| `APP_REST_SCAN_MS` | 30000 | mDNS 扫描周期 |
+| `APP_REST_PROBE_MS` | 60000 | 兜底探测周期（有租约但未识别的 IP） |
+| `APP_REST_HTTP_TIMEOUT_MS` | 3000 | REST 单次请求超时 |
+| `APP_DEV_OFFLINE_MISS` | 2 | 连续几次 REST 失败判离线 |
+| `APP_OFFLINE_PROBE_MS` | 30000 | 判离线后的降级复探间隔（复活通道） |
+| `APP_SHELL_TASK_STACK` | 24576 | 串口任务栈（`tinfl_decompressor` 占 11 KB，必须给足） |
 
-## 升级会话（阶段 5，TCP 4011）
+OTA 相关的超时不在这个文件：发送单次读写超时在 `fw_ota.h` 的 `FW_OTA_HTTP_TIMEOUT_MS`，
+发完等响应另用 `FW_OTA_RESP_TIMEOUT_MS`，回读窗口在 `fw_batch.c` 的 `VERIFY_TIMEOUT_MS`
+（90 s）与 `VERIFY_NV_GRACE_MS`（30 s）。
 
-工具是 **TCP 客户端**，设备 `listen(4011)`。一次会话：
+## 升级会话（Basic OTA，`POST /ota`）
 
-```
-connect → OTA_BEGIN(64B)  ──►  ◄── BEGIN_ACK(12B，设备报 chunk/window)
-        → OTA_DATA(4+N) ×窗口 ──►  ◄── DATA_ACK(5B，累计 next_offset)
-        → OTA_END          ──►  ◄── OTA_RESULT(6B)
-        → REBOOT           ──►  （设备不回应答，直接重启）
-        → 等设备重新上线  ◄── QUERY_INFO 回报的版本 == 目标版本 → 成功
-```
-
-**成功只看最后一步**：`OTA_RESULT(OK)` 只说明"写完了、校验过了"，跳转失败 / 看门狗复位 /
-回滚都会让它变成假成功。所以 `do_verify()` 必须等到设备自报目标版本才算过。
-
-### 串口命令（UI 出来前的入口）
+工具是 **HTTP 客户端**，设备 `:80` 上跑 httpd。一次升级：
 
 ```
-help            命令列表
-dev             设备表（编号与日志里的 [n] 一致）
-status          当前/上一次会话：状态、进度、错误码、用时
-ota <n> [KB]    对第 n 台发起升级，合成镜像，默认 256 KB（16~2048）
+POST /ota  HTTP/1.1
+Content-Type: application/ota-stream
+Content-Length: <镜像字节数>
+Module: IOTM | SCM | DCM        ← DCM 是 DMX/ELV/PANEL 三颗共用的模块名
+Address: <十进制>                ← 仅 DCM 需要：DMX 117741713 / ELV 167772157 / PANEL 134217729
+
+（请求体就是裸的 .bin，不包任何帧）
+──► 200 {"result":"0"}           ← 0 成功；-5 与当前镜像相同；-1~-12 各类失败
 ```
 
-`ota 0 256` 之后：
+**成功不能只看 result**：
+
+- `result 0` 只说明"镜像收完、校验过、写进备用分区"，设备还没重启跑新镜像；
+- 尤其 DCM（ELV/DMX/PANEL）那一路，设备收完会闷头写目标芯片、写完直接重启，
+  **根本不回 200**。这种情况（`sent == total` 但等响应超时）不算失败，交给回读；
+- 真正的判定是**回读版本**：`/device`（IOTM/SCM）、`/fixture {"action":3,"addr":N}`
+  （ELV/PANEL）、`/dmx {"action":6}`（DMX），读到 `expect_ver` 才算 SUCCESS。
+
+回读窗口 90 s，其中前 30 s 允许"设备在线但还没报出版本"（刚重启，controller
+尚未跟模组握手完），期满仍为空才判 `not verified`。结论四态：
+
+| 回读结论 | 含义 | 界面 |
+|---|---|---|
+| 一致 | 读到版本 == 期望 | **success** |
+| 未生效 | 读到了，但不是期望值 | not applied |
+| 未上线 | 一直没连上 | unconfirmed |
+| 跳过 | 在线但读不到版本（如 DCM 无回读路径） | not verified |
+
+### 串口命令
 
 ```
-I (xxxx) ota_client: 开始升级 54:ee:75:a3:47:aa（SIM-LED-4CH，fw=1.0.0.1，256 KB）
-I (xxxx) ota_image: 镜像 'synthetic-256K' model='SIM-LED-4CH' hw=1.0~1.0 fw=1.0.0.1 size=256 KB crc32=0x...
-I (xxxx) ota_client: 协商成功：session=0x2b9c53e2 chunk=1024 window=4 续传起点=0
-I (xxxx) ota_client: 进度 10%（26214/262144 B）
-...
-I (xxxx) ota_client: 设备校验通过
-I (xxxx) ota_client: 已请求设备重启，等它重新上线…
-I (xxxx) ota_client: 设备已用新固件上线：fw=1.0.0.1
-I (xxxx) ota_client: 会话结束：成功 —— 升级成功（设备已用新固件上线）
+help                 命令列表
+dev                  设备表（编号与日志里的 [n] 一致）
+status               批次/下载状态、进度、错误码
+fwcat [links|verify] 列 TF 卡固件库；links 打印每条的下载直链
+fwsync               拉清单并解压（gzip），与本地文件对账
+fwget <module>       下载该模块最新包（.tmp + MD5 + rename）
+dns <host>           DNS 诊断
+stop                 取消当前批次/下载
 ```
 
-PC 侧同时启动模拟器即可（模拟器现在也扮演设备侧 TCP 服务）：
+一次典型的 ELV 升级（17 KB，DCM 通道不回响应，靠回读确认）：
 
-```powershell
-cd ..\tools
-python ota_sim.py --fw 1.0.0.0
-# 故障注入验证：
-python ota_sim.py --drop-ack 2        # 丢 ACK → 工具超时重发 → 设备幂等补 ACK
-python ota_sim.py --fail-at 65536     # 写 Flash 失败 → 工具报 0x08
-python ota_sim.py --bad-model         # 型号不符 → 工具报 0x01
-python ota_sim.py --chunk 256 --window 2
+```
+fw_batch: 批次开始：ELV-05-84-0000.bin（17 KB）Module=ELV  共 1 台  期望版本 05.84.0000
+fw_ota:   → 192.168.31.200 /sdcard/.../ELV-05-84-0000.bin  ELV（Module=DCM Address=167772157）  17 KB
+fw_batch: [1/1] 镜像已发完（18025 B）但设备没回响应，改由回读确认
+fw_batch: 回读确认：期望 05.84.0000，等设备重启上线（最多 90 s）
+fw_batch: [1/1] 回读一致：设备报 05.84.0000
+fw_batch: 批次结束：成功 1，已最新 0，失败 0，取消 0（共 1）；回读一致 1 / 未生效 0 / 未上线 0 / 跳过 0
 ```
 
-### 设备端实现时必须注意的两条
+排查口诀：`not verified` = 没问到；`not applied` = 问到了但不是期望值（真失败）；
+`unconfirmed` = 一直没上线。
 
-1. **重复 `OTA_DATA` 必须幂等**：`offset < next_offset` 时丢弃数据、立刻回
-   `DATA_ACK(next_offset, OK)`。工具的重传是"整窗从确认点重发"，重复帧是常态。
-   不做这条的后果实测过：丢一个 ACK 就永久失败（设备回 `E_OFFSET`）。
-2. **`LEN` 上限是 1028 不是 1024**：`OTA_DATA` 载荷 = 4 B offset + N，N 最大 1024。
+### 私有 TCP 通道（阶段 5，4011，已停用）
+
+`ota_frame.c` / `ota_sim.py` 那套 BEGIN/DATA/ACK 滑窗协议仍在代码里，但默认关闭，
+不再是升级的主路径。留它是为了模拟器和私有从机对拼，不参与正式流程。
 
 ## 三个容易踩的坑（代码里已规避）
 
@@ -464,10 +653,27 @@ python ota_sim.py --chunk 256 --window 2
    池里写 100~150（51 个地址）也不会让你同时挂 51 台。
    已在 `sdkconfig.defaults` 调到 16，需要更多就继续调大。
 
+## v1.0.1 已知边界
+
+这几个都是**有意的取舍**，不是待修 bug：
+
+1. **DCM 三颗的"当前版本"依赖识别时那次探测**（`/fixture action 3` / `/dmx action 6`）。
+   如果那颗模组当时没插、没回版本，界面显示 `-`，结论是"未知"，此时**不做降级拦截**
+   —— 拿未知当已知更危险。
+2. **回读的 SKIP 不等于失败**，只等于"没问到"。真失败看 `not applied`（读到了但不等于期望值）。
+   如果目标版本与设备当前版本相同，"回读一致"证明的只是设备在跑这个版本，**不能证明这次写入成功**。
+3. **"线上"那一行依赖已解析的清单**。没跑过 `fwsync` 时它显示 `-`，第一级版本对比不生效，
+   第二级（卡上 vs 设备）与按钮逻辑照常工作。
+4. **同版本重刷**：设备会回 `result -5`，走"已最新"，不写 flash、不重启、不回读。
+   想强制重刷同一版本，需要设备侧策略配合，工具侧不做规避。
+5. **字体源不随仓库分发**（`design/PingFangSC-main` / `design/MIsans` 共 170 MB，第三方版权）。
+   改界面文案后要重生成字库，需自行放回 ttf，再跑 `../tools/fontgen/gen_fonts.py`
+   —— 它从 `i18n.c` 自动提取字符集，不会漏字。
+
 ## 下一步
 
-- 阶段 6：设备端 Bootloader（**设备固件团队实现**，本工程只提供协议与 `ota_sim.py` 参考）
-- 阶段 7：固件导入到 `storage` 分区（SPIFFS/FAT，11 MB）+ `.fwp` 包头解析，
-  把 `ota_image_make_synthetic()` 换成读文件即可，`ota_client.c` 一行不用改
-- 阶段 8：LVGL 设备列表页（数据源就是 `dev_table_snapshot()` 与 `ota_client_get_status()`，
-  串口命令可以直接删掉）
+- ESP32-P4 侧的 OTA 工具本身已具备完整闭环；后续主要是设备端配合项
+  （DCM 通道回响应、`/batchOTA` 版本字段补齐）
+- 界面文案改动必须重跑字库生成，否则新汉字在 16/22/30 三档里是空心方块
+- 屏幕文本一律走 `i18n_t()`：诊断/错误串（如 `fw_ota_err_str`）是给串口日志用的中文，
+  直接贴到屏幕上会在英文界面渲染成方块

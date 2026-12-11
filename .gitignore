@@ -7,10 +7,13 @@ dist/
 managed_components/
 dependencies.lock.bak
 
-# ---- 字体源文件（93 MB，Apple 版权，商用需授权）----
+# ---- 字体源文件（共 170 MB，均为第三方版权字体，商用需授权）----
 # 字库产物 main/fonts/ui_font_zh_*.c 已入库，正常构建不需要这些 ttf。
 # 只有重跑 tools/fontgen/gen_fonts.py 才需要，请自行放回本地。
+# PingFangSC-main：93 MB，Apple
+# MIsans：78 MB，小米（免费商用，但 78 MB 不该进仓库）
 design/PingFangSC-main/
+design/MIsans/
 
 # ---- 日志 ----
 *.log

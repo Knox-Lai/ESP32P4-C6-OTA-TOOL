@@ -9,6 +9,7 @@
  * 中文字库是子集：只包含这些字符串里出现过的汉字（见 tools/fontgen）。
  * 所以**改文案后必须重跑 gen_fonts.py 重新生成字库**，否则新加的字会显示成方块。
  */
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -58,19 +59,23 @@ static const char *const k_str[][2] = {
 /* H_TAGLINE         */ { "Ethernet + Wi-Fi",                        "以太网 + WiFi" },
 
 /* D_TITLE           */ { "Devices",                                  "设备" },
-/* D_FW              */ { "fw %u.%u.%u.%u",                           "固件 %u.%u.%u.%u" },
+/* D_FW              */ { "iotm %u.%u.%u.%u",                         "主控 %u.%u.%u.%u" },
 /* D_FW_NONE         */ { "fw -",                                     "固件 -" },
 
 /* DT_TITLE          */ { "Device",                                   "设备详情" },
-/* DT_MODEL          */ { "MODEL",                                    "型号" },
-/* DT_IP             */ { "IP",                                       "IP 地址" },
-/* DT_FIRMWARE       */ { "FIRMWARE",                                 "固件版本" },
-/* DT_HARDWARE       */ { "HARDWARE",                                 "硬件版本" },
-/* DT_FLASH          */ { "FLASH",                                    "闪存容量" },
-/* DT_CAPS           */ { "CAPS",                                     "功能位" },
-/* DT_UID            */ { "UID",                                      "唯一 ID" },
-/* DT_HOST           */ { "HOST",                                     "主机名" },
-/* DT_MAC            */ { "MAC",                                      "MAC 地址" },
+/* 下面这些标签两列故意写成同一串：都是 /device 的字段名，
+ * 技术字段名不该翻译，否则界面上又查不回文档。 */
+/* DT_MODEL          */ { "systemType",                               "systemType" },
+/* DT_IP             */ { "IP",                                       "IP" },
+/* DT_FW_IOTM        */ { "iotmVer",                                  "iotmVer" },
+/* DT_FW_SCM         */ { "scmVer",                                   "scmVer" },
+/* DT_REST_VER       */ { "restVer",                                  "restVer" },
+/* DT_DATE_CODE      */ { "dateCode",                                 "dateCode" },
+/* DT_ACC            */ { "accessoryType",                            "accessoryType" },
+/* DT_HOST           */ { "deviceName",                               "deviceName" },
+/* DT_MAC            */ { "staMac",                                   "staMac" },
+/* DT_AP_MAC         */ { "apMac",                                    "apMac" },
+/* DT_BLE_MAC        */ { "bleMac",                                   "bleMac" },
 /* DT_UPGRADE_THIS   */ { "Upgrade this device",                      "升级此设备" },
 
 /* U_TITLE           */ { "Upgrade",                                  "升级" },
@@ -198,6 +203,73 @@ static const char *const k_str[][2] = {
 /* AB_TIP            */ { "Join the hotspot, open the address above in a phone browser, pick the .bin file and upload. Do not power off during the update.",
                          "手机连上热点后，用浏览器打开上面的地址，选择 .bin 固件上传。升级过程中请勿断电。" },
 /* W_UNNAMED         */ { "(no name)",                                  "(无名称)" },
+/* U_FW_TITLE        */ { "Firmware",                                   "固件" },
+/* U_FW_EMPTY        */ { "no .bin on TF card",                         "没有固件文件" },
+/* U_PICK_FMT        */ { "%d selected",                                "已选 %d 台" },
+/* U_START_N         */ { "Start (%d)",                                 "开始升级（%d 台）" },
+/* U_CANCEL          */ { "Cancel",                                     "取消" },
+/* U_WAIT_Q          */ { "Waiting",                                    "等待" },
+/* U_UPGRADING       */ { "Updating",                                   "升级中" },
+/* U_PICK_HINT       */ { "select devices first",                       "请先选择设备" },
+/* U_SUM_FMT         */ { "ok %d   fail %d",                            "成功 %d   失败 %d" },
+/* U_LATEST          */ { "up to date",                                 "已是最新" },
+/* U_DL              */ { "Download",                                   "下载" },
+/* U_DL_RUN          */ { "Downloading",                                "下载中" },
+/* U_DL_DONE         */ { "download done",                              "下载完成" },
+/* U_DL_FAIL         */ { "download failed",                            "下载失败" },
+
+/* 升级页版本对比块。英文列故意写短：这两行右侧还要放版本号，
+ * 标签占太宽会把值挤出去（值靠右对齐，标签只占左边一截）。 */
+/* U_VER_NOW         */ { "device running",                             "设备当前运行" },
+/* U_VER_CARD        */ { "TF card",                                    "TF卡" },
+/* U_VER_NEW         */ { "newer",                                      "可升级" },
+/* U_VER_LOW         */ { "older than device",                          "版本更低" },
+/* U_CONFIRM         */ { "Confirm",                                    "确认" },
+
+/* 降级：卡上包比设备旧。第二条是"再点一次到底确认什么"的说明 ——
+ * 只把按钮从"开始升级"改成"确认"，没人知道在确认什么。 */
+/* U_DL_NEW          */ { "Get latest",                                 "下载最新" },
+/* U_DG_WARN         */ { "older than device; upgrade will downgrade",   "版本更低，升级会降级刷写" },
+/* U_DG_TIP          */ { "tap again to confirm downgrade",              "再点一次按钮即确认降级" },
+/* U_DG_CONFIRM      */ { "Downgrade",                                  "确认降级" },
+
+/* 第二级对比：卡上 vs 线上（清单） */
+/* U_VER_ONLINE      */ { "online",                                     "线上" },
+/* U_CARD_OLD        */ { "not latest",                                 "非最新" },
+/* U_CARD_OK         */ { "latest",                                     "最新" },
+/* U_VER_ONLINE_NEW  */ { "newer online",                               "线上有新版" },
+
+/* 回读确认：等设备重启上线 + 四种结论。英文列都很短，这一行下面还压着
+ * 文件名/版本号，长了会被 440 宽裁掉。 */
+/* U_WAIT_FOR        */ { "waiting for",                                "等待" },
+/* U_STILL           */ { "still",                                      "仍是" },
+/* U_NOT_APPLIED     */ { "not applied",                                "未生效" },
+/* U_NOT_CONFIRMED   */ { "unconfirmed",                                "未确认" },
+/* U_DEV_OFFLINE     */ { "device is offline",                          "设备未上线" },
+/* U_NOT_VERIFIED    */ { "not verified",                               "未校验" },
+
+/* OTA 失败原因。英文列尽量短：这一行下面还压着文件名/耗时，太长会截断。
+ * 中文列和服务端 result 码的官方说法对齐，串口日志里那套中文保持不动。 */
+/* O_ERR_ARG         */ { "bad file or args",                           "参数或文件无效" },
+/* O_ERR_FILE        */ { "cannot read file",                           "读文件失败" },
+/* O_ERR_CONN        */ { "cannot connect",                             "连不上设备" },
+/* O_ERR_HTTP        */ { "bad response",                               "响应异常" },
+/* O_ERR_DEVICE      */ { "device refused",                             "设备拒绝" },
+/* O_ERR_TIMEOUT     */ { "no response in time",                        "等响应超时" },
+/* O_ERR_UNKNOWN     */ { "unknown error",                              "未知错误" },
+/* O_RES_NONE        */ { "no reply from device",                       "无响应" },
+/* O_RES_DEVFAIL     */ { "device failed",                              "设备执行失败" },
+/* O_RES_NOSTART     */ { "update not started",                         "更新未启动" },
+/* O_RES_IMGBAD      */ { "image check failed",                         "镜像校验失败" },
+/* O_RES_FINISH      */ { "finish failed",                              "结束失败" },
+/* O_RES_SETBOOT     */ { "set boot slot failed",                       "设置启动分区失败" },
+/* O_RES_BUSY        */ { "update already running",                     "已有升级在进行" },
+/* O_RES_NOPART      */ { "no OTA slot",                                "找不到升级分区" },
+/* O_RES_TOOBIG      */ { "image too large",                            "镜像过大" },
+/* O_RES_START       */ { "start update failed",                        "启动更新失败" },
+/* O_RES_ARG         */ { "invalid argument",                           "参数无效" },
+/* O_RES_WRITE       */ { "write failed",                               "写入失败" },
+/* O_RES_UNKNOWN     */ { "unknown result",                             "未知返回码" },
 };
 /* clang-format on */
 
@@ -276,8 +348,37 @@ const char *i18n_t(i18n_str_t id)
     return k_str[id][s_lang == LANG_ZH ? 1 : 0];
 }
 
+/**
+ * UI_TXT_XLARGE 专用字体：34 px ASCII + 缺字回退到 30 px 中文全字库。
+ *
+ * 为什么不按语言分开：中文没有 36 px 档 —— 全字库要多吃约 900 KB，而 app
+ * 分区只剩约 1 MB。XLARGE 目前只用于详情页 deviceName / systemType 两格，
+ * 它们的值（WAC_CS_7E2FD0 / colorscaping）都是 ASCII；只有当设备被改过中文名
+ * 时才会走到 fallback，那时画 30 px 中文，既不出方框、也不会比标签还小。
+ *
+ * 结构体是拷贝而不是改原字体：ui_font_en_34 是 const，字模数组仍指向它，
+ * 这里只多存一份 lv_font_t 头和 fallback 指针（约 100 字节）。
+ */
+static lv_font_t s_font_xl;
+static bool      s_font_xl_ready;
+
+static const lv_font_t *font_xl(void)
+{
+    if (!s_font_xl_ready) {
+        s_font_xl = ui_font_en_34;
+        s_font_xl.fallback = &ui_font_zh_30;
+        s_font_xl_ready = true;
+    }
+    return &s_font_xl;
+}
+
 const lv_font_t *i18n_font(ui_txt_size_t size)
 {
+    /* 这一档中英共用，所以在语言分支之前就返回 */
+    if (size == UI_TXT_XLARGE) {
+        return font_xl();
+    }
+
     if (s_lang == LANG_ZH) {
         switch (size) {
         case UI_TXT_LARGE: return &ui_font_zh_30;

@@ -19,6 +19,14 @@ dependencies:
   espressif/esp_lcd_touch_gt911:
     version: "^1"
 
+  # ---------------- 设备发现：WAC IoT REST ----------------
+  # 真设备用 mDNS 广告 _easylink._tcp（TXT: Firmware Ver / Protocol / Protocol Ver / MAC），
+  # 工具查到这个服务后用 POST /device 读身份。协议见 docs/IoT_Interface.docx。
+  # 版本交给组件管理器按 IDF 版本选：mdns 在 1.x/2.x 之间 API 有变动，
+  # 若编译报 mdns_query_ptr/mdns_query_a 签名不符，把这里钉到具体版本再对齐。
+  espressif/mdns:
+    version: "*"
+
   # ---------------- WiFi（ESP32-P4 没有射频，靠板载 C6 经 SDIO 提供） ----------------
   # esp_hosted 负责 SDIO 传输层 + C6 侧 slave 固件构建规则，
   # esp_wifi_remote 把标准 esp_wifi_* 调用转发给 C6 —— 上层代码不需要区分本地/远程。

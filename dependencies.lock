@@ -144,6 +144,16 @@ dependencies:
     - esp32p4
     - esp32s31
     version: 1.1.0
+  espressif/mdns:
+    component_hash: ef0766474b37459f6ad22461e453a8713e780e831a7c993b16919d817988dff6
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.14.1
   espressif/wifi_remote_over_eppp:
     component_hash: 1fd6968af20f0b19e421f6b519b0a8caf81d689afc3783b564c28559e45f66ef
     dependencies:
@@ -176,7 +186,8 @@ direct_dependencies:
 - espressif/esp_lvgl_port
 - espressif/esp_wifi_remote
 - espressif/ip101
+- espressif/mdns
 - lvgl/lvgl
-manifest_hash: 9b34904dbb759e64e6327ffd16a9281dbe3db6a51b6d8df77d6d816a1961319a
+manifest_hash: 264e5a43f4f97e145a85f9b0f2ffdeea2203772c319a161e6e8b492940a6b4c2
 target: esp32p4
 version: 3.0.0

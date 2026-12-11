@@ -15,15 +15,31 @@
 #define APP_PHY_ADDR            1
 
 /* ---------------- OTA 工具自身网络 ---------------- */
-/* 网段：10.77.0.0/24
+/* 网段：192.168.31.0/24
  *
  * 换网段只改这里的 A/B/C 和下面地址池的起止主机号 —— netif 静态 IP、
  * DHCP 地址池、DISCOVER 广播地址（.255）全部由这几个宏派生，别处没有硬编码。
- * 旧网段留档备查：A=192 B=168 C=4，池 100~150。
+ *
+ * 三个约束：
+ *   1. **不能是 192.168.4.x** —— WiFi 热点（net_wifi.c 的 s_ap_ip）占着
+ *      192.168.4.1/24，以太网再选同一段，两个 netif 会撞车。
+ *   2. **不能是家用路由的默认段**（192.168.1.x / 192.168.0.x / 192.168.31.x 之外
+ *      的常见段）。板子的 WiFi 是 STA 模式，会连现场路由器并拿到同段地址；
+ *      一旦与这里的 A/B/C 重合，板子上就有两个同网段 netif，目的地在范围内时
+ *      lwIP 走哪个接口不确定 —— 探测包很可能从 WiFi 出去，设备（在 eth 侧）
+ *      永远收不到，表现为"DHCP 租约正常、mDNS 有实例名、HTTP 却一直 SYN 超时"。
+ *      TPLink 家用路由默认网关就是 192.168.1.1，与工具静态地址撞同一个 IP，
+ *      比撞段更狠（两个 MAC 抢一个地址）。
+ *   3. PC 侧如果要访问工具，必须走直连网线或板子自己的 WiFi AP；只连现场
+ *      路由器是到不了这个网段的。
+ *
+ * 历史留档：10.77.0.0/24 → 192.168.4.0/24（池 100~150）→ 192.168.1.0/24
+ *          → 192.168.31.0/24（2026-12-10，现场 WiFi 为 TPLink_E6C0=192.168.1.x，
+ *            板子 STA 又拿到 192.168.1.116，双接口同段 + 网关撞车）。
  */
-#define APP_NET_A               10
-#define APP_NET_B               77
-#define APP_NET_C               0
+#define APP_NET_A               192
+#define APP_NET_B               168
+#define APP_NET_C               31
 
 /* 工具自身地址（PC 的"默认网关"与"DHCP 服务器"都应显示这个） */
 #define APP_TOOL_HOST           1
@@ -70,47 +86,59 @@
 /* 轮询任务的唤醒粒度：决定 DHCP 事件到首次 QUERY_INFO 的延迟上限 */
 #define APP_POLL_TASK_TICK_MS       500
 
-/* 连续多少次无应答判离线 */
-#define APP_DEV_OFFLINE_MISS        3
+/* 连续多少次无应答判离线。
+ * 心跳周期 8 s（Windows 侧拔线后 ARP 失效也要一两秒），2 次 ≈ 16 s 变灰。
+ * 取 1 会被单次丢包误判，取 3 就要 24 s，现场感觉"拔了线还是绿的"。 */
+#define APP_DEV_OFFLINE_MISS        2
+
+/* ---------------- 发现通道选择 ----------------
+ * 两条通道并存，靠下面两个宏切换（可以同时为 1，互不干扰：一个走 UDP 4010，
+ * 一个走 mDNS + HTTP，设备表按 MAC/IP 合并）。
+ *
+ * LEGACY：自研 UDP 4010 DISCOVER。没有文档时为了先跑通做的，
+ *         现在只剩 tools/ota_sim.py 和自家 P4 从机在用，默认关。
+ *         （原来配套的 4011 传固件通道已整个删除，升级统一走 REST /ota。）
+ * REST  ：WAC IoT Unified REST 规范（docs/IoT_Interface.docx）：
+ *         mDNS 服务 _easylink._tcp 发现，POST /device 读身份。
+ *         真设备（systemType = strut / colorscaping / gen3fan）走这条。
+ */
+#define APP_DISC_LEGACY             0
+#define APP_DISC_REST               1
+
+/* mDNS 重扫周期。真设备不会频繁上下线，30 s 足够；
+ * 太短会让 mdns_query_ptr 反复占用组播，太长则插上设备后要等很久才出现。 */
+#define APP_REST_SCAN_MS            30000
+
+/* 已识别设备的 /device 刷新周期（兼作心跳）。
+ * 15 s → 8 s：拔线后要"连续 MISS 次都失败"才判离线，周期越长反应越慢。
+ * 每轮对在线设备发一次 /device，8 台 ≈ 1 req/s，局域网和设备的 HTTP 都吃得下。
+ * 判死用的是 200 ms 的 TCP 判活，不走 HTTP 超时（见 dev_rest.c poll_identified）。 */
+#define APP_REST_POLL_MS            8000
+
+/* 兜底直探周期：mDNS 收不到组播时（WiFi/C6 路径、交换机 IGMP snooping），
+ * 对表内"有 IP 但未识别"的槽直接 POST /device。只试 80 端口，图快。 */
+#define APP_REST_PROBE_MS           60000
+
+/* 单次 HTTP 事务超时。设备就在直连网段，正常 <50 ms；
+ * 3 s 只为兜住"ARP 到了但 HTTP 没起"的情况，不能让 UI 等太久。 */
+#define APP_REST_HTTP_TIMEOUT_MS    3000
+
+/* /device 响应缓冲上限。实测完整 JSON 约 1.2~1.8 KB，
+ * 给 4 KB 留足（含 RGBPreset 数组和 nwkState 的全部字段）。 */
+#define APP_REST_RESP_MAX           4096
 
 /* 判离线后的降级探测间隔：留一条"复活"通道，设备重新上电/恢复后能自己回到 ONLINE */
 #define APP_OFFLINE_PROBE_MS        30000
 
-/* ---------------- OTA 升级会话（阶段 5） ---------------- */
-/* 升级走 TCP，发现走 UDP，两者独立：升级期间心跳照跑，
- * 所以能用"心跳还在不在"区分"设备在擦 Flash"和"设备掉线"。 */
-#define APP_OTA_PORT                4011
+/* ---------------- 固件升级 ---------------- */
+/* 走 IoT_Interface 文档的 Basic OTA：POST http://<ip>/ota，
+ * 头部 Content-Type: application/ota-stream + Module，body 是模块 .bin 本体。
+ * 超时、块大小都在 fw_ota.h 里（属于传输层自己的参数，不放全局配置）。
+ * 原来的自研 UDP 4010 发现 + TCP 4011 传固件那一套已整体删除。 */
 
-/* 建连超时。设备就在直连网段上，正常 <10 ms；这里给 3 s 只为兜住"端口没开"。 */
-#define APP_OTA_CONNECT_TIMEOUT_MS  3000
-
-/* 等 BEGIN_ACK / DATA_ACK 的超时（对应协议 T_ACK） */
-#define APP_OTA_T_ACK_MS            2000
-
-/* 等 OTA_RESULT 的超时。设备要读完整个分区算 CRC32 + SHA-256，
- * 1 MB 在 4 MB Flash 上大约 1~3 s，留到 30 s 是给慢速 SPI 与校验算法兜底。 */
-#define APP_OTA_T_RESULT_MS         30000
-
-/* 单帧重传次数（协议 N_RETRY） */
-#define APP_OTA_N_RETRY             3
-
-/* 默认分片与窗口。chunk 以设备 BEGIN_ACK 报的为准，这里只是发 BEGIN 之前的值 */
-#define APP_OTA_DEFAULT_CHUNK       1024
-#define APP_OTA_DEFAULT_WINDOW      4
-
-/* 工具侧允许的最大窗口。设备报得更大也按这个截断，避免一次塞爆 lwIP 发送缓冲。 */
-#define APP_OTA_WINDOW              4
-
-/* REBOOT 后等设备以新版本重新出现在设备表的上限，以及轮询粒度 */
-#define APP_OTA_T_REBOOT_MS         60000
-#define APP_OTA_VERIFY_PERIOD_MS    500
-
-/* 会话任务栈：两帧缓冲（各约 1 KB）在栈上，必须给足 */
-#define APP_OTA_TASK_STACK          8192
-
-/* 合成测试镜像（阶段 5 用；阶段 7 会换成从 storage 分区读 .fwp） */
-#define APP_OTA_SYNTH_SIZE_KB       256
-#define APP_OTA_SYNTH_SEED          20261105u
-
-/* 命令行任务栈（生成合成镜像时要 1 KB 缓冲 + 计算摘要） */
-#define APP_SHELL_TASK_STACK        6144
+/* 命令行任务栈：
+ *   - cmd_ota 同步调 fw_ota_run（esp_http_client，明文 80），6 KB 会溢出 → 12 KB；
+ *   - cmd_fwsync 走 HTTPS + gzip：TLS 握手约 2 KB，ROM 里的
+ *     tinfl_decompress_mem_to_mem 自带一个 ~5 KB 的 tinfl_decompressor（在栈上），
+ *     12 KB 实测在 TLS 之后、解压前后炸栈（Stack protection fault）→ 24 KB。 */
+#define APP_SHELL_TASK_STACK        24576

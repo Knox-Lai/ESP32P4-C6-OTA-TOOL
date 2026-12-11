@@ -26,6 +26,7 @@
 #include "bsp_display.h"        /* 重启前熄屏：避开"无信号"时的那片蓝 */
 #include "esp_app_desc.h"       /* project_name：网页拼文件名规范用 */
 #include "esp_err.h"
+#include "esp_heap_caps.h"      /* 32 KB 接收缓冲放 PSRAM，省 internal RAM */
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -54,8 +55,9 @@ static const char *TAG = "ota_srv";
  * 改成先攒满 32 KB 再写，写次数降到 50 次左右，观感从"一直闪"变成"偶尔顿"。
  * 再往大调（64 KB）单次停顿会超过 80 ms，反而更容易被看出来，32 KB 是折中。
  *
- * 32 KB 静态放内部 RAM（不是 PSRAM）：spi_flash 写要求缓冲可被 DMA 访问，
- * 且对齐 4 字节，省掉 esp_ota_write 内部的一次拷贝。 */
+ * 缓冲必须是**内部 RAM**（spi_flash 写要求 DMA 可达，PSRAM 不满足）。
+ * 原来 32 KB 是静态 .bss，现在改成首次上传时 heap_caps_malloc，
+ * 常态下不占 RAM（见 ota_buf()）。 */
 #define OTA_BUF_SIZE     (32 * 1024)
 /* 槽大小 3 MB（见 partitions_p4.csv）。超过这个数一定写不下，
  * 与其让 esp_ota_write 写到一半返回 ESP_ERR_INVALID_SIZE，不如提前拒。 */
@@ -93,8 +95,39 @@ static volatile bool s_want_on = false;
  * "现在能不能拆"（任务在跑就交给任务拆）。 */
 static volatile bool s_boot_alive = false;
 
-/* 只被 httpd 任务引用，放静态区省 4 KB 栈 */
-static uint8_t s_buf[OTA_BUF_SIZE] __attribute__((aligned(4)));
+/* 接收缓冲：只在一次上传期间需要，**首次上传时才申请**，之后一直留着复用。
+ *
+ * 为什么不放静态 .bss：32 KB 常驻在整机 internal RAM 里太贵（main 静态本来就有
+ * 125 KB，整个 .dram0.bss 才 143 KB）。改成惰性申请后，"没人用本机 OTA"的
+ * 常态下这 32 KB 是回到堆里的。
+ *
+ * 为什么不放 PSRAM：spi_flash 写要求缓冲可被 DMA 访问，PSRAM 不满足，
+ * esp_ota_write 会走内部拷一份的慢路径甚至失败 —— 这点别动。
+ *
+ * 拿不到 32 KB 就退让到 8 KB：写次数变多、屏幕更抖，但升级能完成。 */
+static uint8_t *s_buf;
+static size_t   s_buf_len;
+
+static uint8_t *ota_buf(size_t *cap)
+{
+    if (s_buf == NULL) {
+        s_buf = heap_caps_malloc(OTA_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        s_buf_len = OTA_BUF_SIZE;
+        if (s_buf == NULL) {
+            s_buf = heap_caps_malloc(8 * 1024, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            s_buf_len = 8 * 1024;
+            if (s_buf == NULL) {
+                ESP_LOGE(TAG, "接收缓冲申请失败（32 KB / 8 KB 都不行）");
+                return NULL;
+            }
+            ESP_LOGW(TAG, "内部内存紧张，接收缓冲退让到 8 KB（上传时屏幕会更抖）");
+        }
+    }
+    if (cap != NULL) {
+        *cap = s_buf_len;
+    }
+    return s_buf;
+}
 
 /* ---------------- 内嵌页面 ----------------
  *
@@ -437,6 +470,13 @@ static esp_err_t upload_post(httpd_req_t *req)
         return reply_msg(req, "413 Payload Too Large", "固件超过 3 MB，装不进 OTA 分区");
     }
 
+    /* 接收缓冲按需申请（internal，DMA 可用）。拿不到就别开始，免得写到一半失败。 */
+    size_t   buf_cap = 0;
+    uint8_t *buf     = ota_buf(&buf_cap);
+    if (buf == NULL) {
+        return reply_msg(req, "500 Internal Server Error", "内存不足，无法接收固件");
+    }
+
     /* 写"当前没在跑"的那个槽。只有一个槽或分区表不对时返回 NULL。 */
     const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
     if (part == NULL) {
@@ -472,16 +512,16 @@ static esp_err_t upload_post(httpd_req_t *req)
     const int total    = (int)req->content_len;
     int      last_pct  = -1;
     int      timeouts  = 0;
-    size_t   fill      = 0;          /* s_buf 里已经攒了多少字节 */
+    size_t   fill      = 0;          /* buf 里已经攒了多少字节 */
 
     while (remaining > 0 || fill > 0) {
-        /* 攒满 OTA_BUF_SIZE 或收完了才落盘：httpd_req_recv 一次只给 1~2 KB
+        /* 攒满缓冲或收完了才落盘：httpd_req_recv 一次只给 1~2 KB
          * （TCP MSS），每收一小段就 esp_ota_write 一次的话，1.6 MB 会变成
          * 上千次 flash 操作，屏幕在整个上传过程里持续抽 —— 详见 OTA_BUF_SIZE。 */
-        if (fill < OTA_BUF_SIZE && remaining > 0) {
-            size_t room = OTA_BUF_SIZE - fill;
+        if (fill < buf_cap && remaining > 0) {
+            size_t room = buf_cap - fill;
             int    want = ((size_t)remaining < room) ? remaining : (int)room;
-            int    got  = httpd_req_recv(req, (char *)s_buf + fill, want);
+            int    got  = httpd_req_recv(req, (char *)buf + fill, want);
 
             if (got == HTTPD_SOCK_ERR_TIMEOUT) {
                 /* 手机切后台或信号抖动：给几次机会，别立刻把半截镜像留在槽里 */
@@ -518,8 +558,8 @@ static esp_err_t upload_post(httpd_req_t *req)
          * 才报 —— 用户得先把 1.6 MB 传完。ESP 镜像头首字节恒为 0xE9
          * （分区表是 0xAA 0x50），一眼就能分开。 */
         if (!begun) {
-            if (fill == 0 || s_buf[0] != OTA_IMG_MAGIC) {
-                ESP_LOGW(TAG, "不是 ESP 镜像：首字节 0x%02X", fill ? s_buf[0] : 0);
+            if (fill == 0 || buf[0] != OTA_IMG_MAGIC) {
+                ESP_LOGW(TAG, "不是 ESP 镜像：首字节 0x%02X", fill ? buf[0] : 0);
                 s_error = OTA_SRV_ERR_IMAGE;
                 s_state = OTA_SRV_FAIL;
                 return reply_msg(req, "400 Bad Request",
@@ -535,10 +575,10 @@ static esp_err_t upload_post(httpd_req_t *req)
              * 就是 1 KB 以上，fill 不足 96 时跳过，不影响主流程。 */
             if (fill >= 96) {
                 uint32_t magic = 0;
-                memcpy(&magic, s_buf + 32, sizeof(magic));
+                memcpy(&magic, buf + 32, sizeof(magic));
                 if (magic == 0xABCD5432u) {
                     char up_ver[33];
-                    memcpy(up_ver, s_buf + 32 + 16, 32);
+                    memcpy(up_ver, buf + 32 + 16, 32);
                     up_ver[32] = '\0';
                     if (strcmp(up_ver, APP_VERSION) == 0) {
                         ESP_LOGW(TAG, "上传镜像版本 %s（与本机相同，重刷）", up_ver);
@@ -557,7 +597,7 @@ static esp_err_t upload_post(httpd_req_t *req)
             begun = true;
         }
 
-        err = esp_ota_write(otah, s_buf, fill);
+        err = esp_ota_write(otah, buf, fill);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_write 失败：%s（剩余 %d 字节）",
                      esp_err_to_name(err), remaining);
