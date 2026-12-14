@@ -97,6 +97,7 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
         return ESP_ERR_INVALID_SIZE;
     }
     rewind(f);
+    setvbuf(f, NULL, _IONBF, 0);        /* 直接走 8 KB 块读，跳过 stdio 小缓冲二次拷贝 */
 
     res->total = (uint32_t)sz;
 

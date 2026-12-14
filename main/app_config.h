@@ -138,7 +138,6 @@
 
 /* 命令行任务栈：
  *   - cmd_ota 同步调 fw_ota_run（esp_http_client，明文 80），6 KB 会溢出 → 12 KB；
- *   - cmd_fwsync 走 HTTPS + gzip：TLS 握手约 2 KB，ROM 里的
- *     tinfl_decompress_mem_to_mem 自带一个 ~5 KB 的 tinfl_decompressor（在栈上），
- *     12 KB 实测在 TLS 之后、解压前后炸栈（Stack protection fault）→ 24 KB。 */
-#define APP_SHELL_TASK_STACK        24576
+ *   - cmd_fwsync 走 HTTPS（TLS 握手约 2 KB），tinfl_decompressor 已移至堆/PSRAM，
+ *     不再压栈，14 KB 足够安全。 */
+#define APP_SHELL_TASK_STACK        14336

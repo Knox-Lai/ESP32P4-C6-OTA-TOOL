@@ -17,6 +17,7 @@ static const char *TAG = "dev_table";
 
 static dev_entry_t s_table[APP_DEV_MAX];
 static SemaphoreHandle_t s_lock = NULL;
+static volatile uint32_t s_gen = 1;
 
 /* ------------------------------------------------------------------ */
 /* 内部：调用前必须已持锁                                               */
@@ -164,7 +165,13 @@ void dev_table_clear(void)
 {
     lock();
     memset(s_table, 0, sizeof(s_table));
+    s_gen++;
     unlock();
+}
+
+uint32_t dev_table_generation(void)
+{
+    return s_gen;
 }
 
 int dev_table_count(void)
@@ -273,6 +280,7 @@ dev_entry_t *dev_table_upsert_lease(const uint8_t mac[6], uint32_t ip_net, const
         e->hostname[sizeof(e->hostname) - 1] = '\0';
     }
     e->next_poll_ms = 0;   /* 立刻探测一次 */
+    s_gen++;
 
     unlock();
     return e;
@@ -290,6 +298,7 @@ dev_entry_t *dev_table_claim_ip(uint32_t ip_net, const char *why)
             e->acc_type = 0xFF;
             e->ip = ip_net;
             e->online = true;
+            s_gen++;
             ESP_LOGI(TAG, "新设备进表（%s）：%08" PRIx32, why ? why : "未知来源", ip_net);
         }
     }
@@ -318,6 +327,7 @@ void dev_table_apply_identity(dev_entry_t *e, const dev_identity_t *id, uint32_t
     if (e->first_seen_ms == 0) {
         e->first_seen_ms = now_ms;
     }
+    s_gen++;
     unlock();
 }
 
@@ -333,6 +343,7 @@ void dev_table_apply_rest_extra(dev_entry_t *e, const dev_rest_extra_t *x)
         strncpy(e->hostname, x->name, sizeof(e->hostname) - 1);
         e->hostname[sizeof(e->hostname) - 1] = '\0';
     }
+    s_gen++;
     if (x->acc_type >= 0 && x->acc_type <= 0xFF) {
         e->acc_type = (uint8_t)x->acc_type;
     }
@@ -387,6 +398,7 @@ void dev_table_apply_mod_ver(dev_entry_t *e, const dev_mod_ver_t *v)
         strncpy(e->mod_panel, v->panel, sizeof(e->mod_panel) - 1);
         e->mod_panel[sizeof(e->mod_panel) - 1] = '\0';
     }
+    s_gen++;
     unlock();
 }
 
@@ -445,6 +457,7 @@ void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms)
     if (e->online && e->miss >= APP_DEV_OFFLINE_MISS) {
         e->online = false;
         e->next_poll_ms = now_ms + APP_OFFLINE_PROBE_MS;
+        s_gen++;
         ESP_LOGW(TAG, "设备离线：%s（REST /device 连续 %u 次失败），改用 %d s 复探",
                  dev_mac_str(e->mac), (unsigned)e->miss, APP_OFFLINE_PROBE_MS / 1000);
     }
@@ -486,6 +499,7 @@ void dev_table_refresh_online(uint32_t now_ms)
 {
     lock();
     refresh_online_locked(now_ms);
+    s_gen++;
     unlock();
 }
 

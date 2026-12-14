@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -296,14 +297,29 @@ static int gunzip_to(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_
     }
 
     const size_t body = in_len - hdr - 8;   /* 去掉 8 字节 trailer */
-    const size_t got = tinfl_decompress_mem_to_mem(out, out_cap, in + hdr, body,
-                                                  TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-    if (got == 0 || got == (size_t)-1 || got >= out_cap) {
-        ESP_LOGE(TAG, "解压失败（压缩 %u 字节，输出上限 %u）",
-                 (unsigned)body, (unsigned)out_cap);
+    tinfl_decompressor *r = heap_caps_malloc(sizeof(tinfl_decompressor),
+                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (r == NULL) {
+        r = malloc(sizeof(tinfl_decompressor));
+    }
+    if (r == NULL) {
+        ESP_LOGE(TAG, "解压状态机申请失败（%u 字节）", (unsigned)sizeof(tinfl_decompressor));
         return -1;
     }
-    return (int)got;
+
+    tinfl_init(r);
+    size_t in_bytes = body;
+    size_t out_bytes = out_cap;
+    const tinfl_status st = tinfl_decompress(r, in + hdr, &in_bytes, out, out, &out_bytes,
+                                             TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    free(r);
+
+    if (st != TINFL_STATUS_DONE || out_bytes == 0 || out_bytes >= out_cap) {
+        ESP_LOGE(TAG, "解压失败（status=%d，压缩 %u 字节，输出 %u/%u）",
+                 (int)st, (unsigned)body, (unsigned)out_bytes, (unsigned)out_cap);
+        return -1;
+    }
+    return (int)out_bytes;
 }
 
 /* ---------------- 下载 ---------------- */

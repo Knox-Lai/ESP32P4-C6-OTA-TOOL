@@ -32,6 +32,7 @@
 #define SHELL_HAS_USJ 0
 #endif
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "app_config.h"
@@ -63,7 +64,8 @@ static const char *TAG = "shell";
 /* 快照缓冲不再常驻：原来 s_fw_items[32] + s_fw_cat[24] 静态占 ≈13.5 KB internal RAM，
  * 而它只在敲命令时用一瞬间。现在由各命令自己 malloc/free（失败就给一句提示）。
  * s_dev_snap 保留静态：dev/devjson/fwver/dev_ip_at 多处共用，且只有 3 KB。 */
-static dev_entry_t s_dev_snap[APP_DEV_MAX];
+/* 放 PSRAM（init 时申请），省下 ~4 KB 内部 .bss。 */
+static dev_entry_t *s_dev_snap = NULL;
 
 static void print_help(void)
 {
@@ -1840,6 +1842,17 @@ static void shell_task(void *arg)
 
 esp_err_t ota_shell_init(void)
 {
+    if (s_dev_snap == NULL) {
+        s_dev_snap = heap_caps_calloc(APP_DEV_MAX, sizeof(dev_entry_t),
+                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_dev_snap == NULL) {
+            s_dev_snap = calloc(APP_DEV_MAX, sizeof(dev_entry_t));
+        }
+        if (s_dev_snap == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+
     /* 控制台 UART 的驱动可能已被别处装过（返回非 OK 也不影响 read），
      * 所以这里不校验返回值，只看能不能读。 */
     esp_err_t err = uart_driver_install(SHELL_UART, 2048, 0, 0, NULL, 0);

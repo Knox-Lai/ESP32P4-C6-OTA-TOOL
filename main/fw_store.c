@@ -16,6 +16,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "wear_levelling.h"
@@ -37,8 +38,8 @@ static wl_handle_t       s_wl        = WL_INVALID_HANDLE;
 static bool              s_int_mounted = false;
 static SemaphoreHandle_t s_mtx       = NULL;
 
-static fw_item_t s_cache[FW_STORE_MAX];
-static int       s_count = 0;
+static fw_item_t *s_cache = NULL;
+static int        s_count = 0;
 
 /* 扫描暂存区改为**每次扫描时堆分配**：条目 32 × ~196 B ≈ 6.3 KB，
  * 常驻在 .bss 里白占 internal RAM（整机已经很紧），而扫描本身只在
@@ -561,6 +562,16 @@ static void fw_store_task(void *arg)
 
 esp_err_t fw_store_init(void)
 {
+    if (s_cache == NULL) {
+        s_cache = heap_caps_calloc(FW_STORE_MAX, sizeof(fw_item_t),
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_cache == NULL) {
+            s_cache = calloc(FW_STORE_MAX, sizeof(fw_item_t));
+        }
+        if (s_cache == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     if (s_mtx == NULL) {
         s_mtx = xSemaphoreCreateMutex();
         if (s_mtx == NULL) {

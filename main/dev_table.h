@@ -126,6 +126,9 @@ void dev_table_clear(void);
 /** @brief 已用槽位数 */
 int dev_table_count(void);
 
+/** @brief 变更代数：每次设备表内容/在线状态变化时递增，用于 O(1) 跳过无变化快照 */
+uint32_t dev_table_generation(void);
+
 /** @brief 当前在线的 OTA 设备台数（已识别 + 心跳正常），桌面"设备"卡片用 */
 int dev_table_online_count(void);
 

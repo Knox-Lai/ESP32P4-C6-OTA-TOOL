@@ -682,7 +682,10 @@ static esp_err_t post_json(const char *ip_str, const char *path, const char *bod
 
 static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
 {
-    static char resp[APP_REST_RESP_MAX];
+    char *resp = malloc(APP_REST_RESP_MAX);
+    if (resp == NULL) {
+        return false;
+    }
 
     char url[64];
     snprintf(url, sizeof(url), "http://%s/batchOTA", ip);
@@ -700,6 +703,7 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
 
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (c == NULL) {
+        free(resp);
         return false;
     }
 
@@ -712,11 +716,13 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
     esp_err_t err = esp_http_client_open(c, body_len);
     if (err != ESP_OK) {
         esp_http_client_cleanup(c);
+        free(resp);
         return false;
     }
     if (esp_http_client_write(c, BODY, body_len) != body_len) {
         esp_http_client_close(c);
         esp_http_client_cleanup(c);
+        free(resp);
         return false;
     }
 
@@ -724,8 +730,8 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
     const int status = esp_http_client_get_status_code(c);
 
     int off = 0;
-    while (off + 1 < (int)sizeof(resp)) {
-        int n = esp_http_client_read(c, resp + off, (int)sizeof(resp) - 1 - off);
+    while (off + 1 < APP_REST_RESP_MAX) {
+        int n = esp_http_client_read(c, resp + off, APP_REST_RESP_MAX - 1 - off);
         if (n <= 0) {
             break;
         }
@@ -748,6 +754,7 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
     if (status != 200) {
         ESP_LOGW(TAG, "%s /batchOTA 不可用（HTTP %d），四个扩展模块版本留空",
                  ip, status);
+        free(resp);
         return false;
     }
 
@@ -768,6 +775,7 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
          * 上传过镜像的设备才有内容；没上传过就只剩 IOTMVer。
          * 这是设备状态，不是解析失败，别升到 W 级刷日志。 */
         ESP_LOGD(TAG, "%s /batchOTA 没有扩展模块版本（镜像表为空）：%.200s", ip, resp);
+        free(resp);
         return false;
     }
 
@@ -786,6 +794,7 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
     ESP_LOGI(TAG, "%s 模块版本：RGBWW=%s DMX=%s ELV=%s PANEL=%s", ip,
              ok_rgb ? v_rgb : "-", ok_dmx ? v_dmx : "-",
              ok_elv ? v_elv : "-", ok_pan ? v_pan : "-");
+    free(resp);
     return true;
 }
 
@@ -1901,8 +1910,8 @@ static uint32_t pool_ip(int host)
 
 static void sweep_pool_once(void)
 {
-    /* 独立缓冲：s_resp 是 rest_task 的，两个任务同时写会串包 */
-    static char resp[APP_REST_RESP_MAX];
+    /* 按需申请（仅当地址池内发现未入表且 80 端口可达的主机时），省掉 4 KB 常驻 .bss */
+    char *resp = NULL;
 
     int found = 0;
 
@@ -1925,12 +1934,19 @@ static void sweep_pool_once(void)
             continue;
         }
 
+        if (resp == NULL) {
+            resp = malloc(APP_REST_RESP_MAX);
+            if (resp == NULL) {
+                break;
+            }
+        }
+
         esp_ip4_addr_t a = {.addr = ip};
         char ip_str[16];
         esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
 
         int status = 0;
-        esp_err_t e = rest_read_device(ip_str, resp, sizeof(resp), &status);
+        esp_err_t e = rest_read_device(ip_str, resp, APP_REST_RESP_MAX, &status);
         if (e == ESP_OK && status == 200 && apply_device(ip, ip_str, resp)) {
             s_sweep_miss[k] = 0;
             found++;
@@ -1939,6 +1955,8 @@ static void sweep_pool_once(void)
             s_sweep_miss[k] = now_ms();
         }
     }
+
+    free(resp);
 
     if (found > 0) {
         ESP_LOGI(TAG, "地址池扫描：本轮新识别 %d 台", found);

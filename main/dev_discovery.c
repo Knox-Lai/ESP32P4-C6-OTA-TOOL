@@ -38,12 +38,11 @@ static const char *TAG = "dev_disc";
     (int)((ip) & 0xFF), (int)(((ip) >> 8) & 0xFF), \
     (int)(((ip) >> 16) & 0xFF), (int)(((ip) >> 24) & 0xFF)
 
+static uint32_t s_rx_frames = 0;
+
+#if APP_DISC_LEGACY
 static int s_sock = -1;
 static uint32_t s_seq = 0;
-
-/* 累计收到的 UDP 包数。用处很直接：设备表里一直有“身份未知”的条目时，
- * 看这个计数就能分清是「对端没回」还是「包根本没进来」。 */
-static uint32_t s_rx_frames = 0;
 
 /* 发送缓冲是共享的：poll 任务、启动时的一次性广播、将来 UI 的"刷新"按钮都会走到这里，
  * 必须串行化，否则两个上下文同时写 s_tx_frame 会发出错帧。 */
@@ -278,6 +277,7 @@ static void poll_task(void *arg)
         }
     }
 }
+#endif /* APP_DISC_LEGACY */
 
 /* ------------------------------------------------------------------ */
 /* DHCP 租约事件：被动发现的主入口                                      */
@@ -314,7 +314,9 @@ static void on_dhcp_lease(void *arg, esp_event_base_t base, int32_t id, void *da
 
 esp_err_t dev_discovery_init(void)
 {
+#if APP_DISC_LEGACY
     ESP_RETURN_ON_FALSE(s_sock < 0, ESP_ERR_INVALID_STATE, TAG, "重复初始化");
+#endif
 
     ESP_RETURN_ON_ERROR(dev_table_init(), TAG, "设备表初始化失败");
 
@@ -328,8 +330,7 @@ esp_err_t dev_discovery_init(void)
     ESP_LOGI(TAG, "私有 UDP %d 发现已关闭（APP_DISC_LEGACY=0），仅保留 DHCP 租约入表",
              APP_DISCOVERY_PORT);
     return ESP_OK;
-#endif
-
+#else
     if (s_tx_lock == NULL) {
         s_tx_lock = xSemaphoreCreateMutex();
         ESP_RETURN_ON_FALSE(s_tx_lock != NULL, ESP_ERR_NO_MEM, TAG, "创建发送锁失败");
@@ -365,14 +366,14 @@ esp_err_t dev_discovery_init(void)
     ESP_LOGI(TAG, "发现模块就绪：UDP %d，广播周期 %d ms，保活 %d ms",
              APP_DISCOVERY_PORT, APP_DISCOVER_BROADCAST_MS, APP_POLL_INTERVAL_MS);
     return ESP_OK;
+#endif
 }
 
 esp_err_t dev_discovery_start(void)
 {
 #if !APP_DISC_LEGACY
     return ESP_OK;
-#endif
-
+#else
     ESP_RETURN_ON_FALSE(s_sock >= 0, ESP_ERR_INVALID_STATE, TAG, "先调 dev_discovery_init");
 
     if (xTaskCreate(rx_task, "dev_rx", 4096, NULL, tskIDLE_PRIORITY + 4, NULL) != pdPASS) {
@@ -384,14 +385,14 @@ esp_err_t dev_discovery_start(void)
 
     dev_discovery_broadcast_now();
     return ESP_OK;
+#endif
 }
 
 void dev_discovery_broadcast_now(void)
 {
 #if !APP_DISC_LEGACY
     return;                     /* 私有通道关闭，没有 DISCOVER 可广播 */
-#endif
-
+#else
     /* 链路没起来时广播必然发不出去（sendto 只会返回 ENETUNREACH 并留一条 WARN），
      * 启动阶段没插网线就是这种情况。静默跳过，等链路 UP 后由上层补发。 */
     if (!net_eth_link_up()) {
@@ -403,6 +404,7 @@ void dev_discovery_broadcast_now(void)
                OTA_CMD_DISCOVER, NULL, 0);
     ESP_LOGI(TAG, "已广播 DISCOVER 到 %d.%d.%d.255:%d",
              APP_NET_A, APP_NET_B, APP_NET_C, APP_DISCOVERY_PORT);
+#endif
 }
 
 /* 表内容签名：槽数 + 每台 IP / 在线 / 已识别 / 固件版本 / 型号。
@@ -427,26 +429,33 @@ static uint32_t table_signature(const dev_entry_t *snap, int n)
 
 void dev_discovery_log_table(void)
 {
+    static uint32_t last_gen = 0;
     static uint32_t last_sig = 0;
     static bool     have_sig = false;
 
-    /* 快照必须放静态区。
-     * 这个函数由 dev_rx / dev_poll 任务调用，那两个任务栈各只有 4 KB；
-     * dev_entry_t 加上模块版本字段后一条约 200 B，16 槽就是 3.2 KB，
-     * 放栈上会直接踩穿（现场表现：开机几秒一次栈溢出重启）。
-     * 只有一个任务在读，一份静态足够。 */
-    static dev_entry_t s_log_snap[APP_DEV_MAX];
-    dev_entry_t *snap = s_log_snap;
+    const uint32_t gen = dev_table_generation();
+    if (have_sig && gen == last_gen) {
+        return;                     /* 表未变更：O(1) 跳过拷贝与哈希 */
+    }
+    last_gen = gen;
+
+    /* 按需申请（PSRAM 优先），省下 3.2 KB 常驻内部 .bss */
+    dev_entry_t *snap = malloc(sizeof(dev_entry_t) * APP_DEV_MAX);
+    if (snap == NULL) {
+        return;
+    }
     int n = dev_table_snapshot(snap, APP_DEV_MAX);
 
     uint32_t sig = table_signature(snap, n);
     if (have_sig && sig == last_sig) {
+        free(snap);
         return;                     /* 表没变：一个字都不打 */
     }
     have_sig = true;
     last_sig = sig;
 
     if (n == 0) {
+        free(snap);
         ESP_LOGI(TAG, "设备表为空（等待 PC/设备接入；累计收包 %" PRIu32 "，若一直为 0 说明包没进来，"
                       "查 PC 防火墙是否放行 UDP %d）",
                  s_rx_frames, APP_DISCOVERY_PORT);
@@ -476,4 +485,5 @@ void dev_discovery_log_table(void)
                      e->online ? "待识别" : "无应答");
         }
     }
+    free(snap);
 }

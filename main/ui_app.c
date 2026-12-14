@@ -4349,10 +4349,24 @@ static void refresh_cb(lv_timer_t *t)
      * 否则从别的页面回来折线上就是一段空白。 */
     home_stat_update(now_us);
 
-    /* ---- 设备列表 ---- */
+    /* ---- 设备列表 / 详情 / 升级页才需要设备快照 ----
+     * 停在桌面/WiFi/设置/关于页时跳过 3.5 KB 拷贝与哈希，也跳过表未变更时的重复拷贝。 */
+    static uint32_t s_snap_gen = 0;
+    static int      s_snap_n   = 0;
+    static uint32_t s_snap_sig = 0;
     dev_entry_t *snap = s_dsnap;
-    int n = dev_table_snapshot(snap, APP_DEV_MAX);
-    uint32_t sig = dev_sig(snap, n);
+    int n = s_snap_n;
+    uint32_t sig = s_snap_sig;
+    if (s_cur == APP_DEVICES || s_cur == APP_DETAIL || s_cur == APP_UPGRADE) {
+        const uint32_t gen = dev_table_generation();
+        if (gen != s_snap_gen) {
+            s_snap_gen = gen;
+            n = dev_table_snapshot(snap, APP_DEV_MAX);
+            sig = dev_sig(snap, n);
+            s_snap_n = n;
+            s_snap_sig = sig;
+        }
+    }
 
     if (s_cur == APP_DEVICES) {
         {

@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "bsp_sdcard.h"
@@ -52,9 +53,9 @@ static const char *const k_mani_paths[] = {
 
 static SemaphoreHandle_t s_mtx = NULL;
 
-static fw_cat_entry_t s_entries[FW_CAT_MAX];
-static int            s_n = 0;
-static uint32_t       s_gen = 0;
+static fw_cat_entry_t *s_entries = NULL;
+static int             s_n = 0;
+static uint32_t        s_gen = 0;
 
 static bool s_mani_ok = false;
 static char s_mani_path[FW_STORE_PATH_LEN] = "";
@@ -66,13 +67,8 @@ static uint32_t s_mani_mtime_seen = 0;
 
 /* ---------------- 依赖数据的暂存区（静态，任何任务里调都不顶栈） ---------------- */
 
-/* 这两块曾经都是静态 .bss（32 × 196 + 48 × 236 ≈ 17.8 KB），把整机 internal RAM
- * 顶得很紧。现在：
- *   - 固件库快照改成 refresh() 里堆分配（只在刷新时存在，≈6.3 KB）；
- *   - 清单表只收受支持产品的条目（≤24 条，≈5.8 KB），靠 FW_CAT_MAX 兜住。
- * 条目表 s_entries 必须常驻（UI/串口随时 snapshot），保留静态。 */
-static fw_mf_item_t s_mf[FW_CAT_MAX];       /* 清单解析结果（已按产品过滤） */
-static bool        s_used[FW_STORE_MAX];    /* 这个文件已经被某条清单条目认领 */
+/* 清单暂存区与认领标记改为 refresh() 内临时堆分配（PSRAM 优先），
+ * s_entries 放在 PSRAM 常驻（init 时申请），省下 ~15 KB 内部 .bss。 */
 
 /* ---------------- 小工具 ---------------- */
 
@@ -139,16 +135,23 @@ static void publish(int n)
 
 esp_err_t fw_catalog_refresh(void)
 {
-    /* 1) 固件库：文件侧的 path/size/src（临时堆缓冲，刷新完就还） */
+    if (s_entries == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    /* 1) 固件库：文件侧的 path/size/src + 清单暂存区（临时堆缓冲，刷新完就还） */
     fw_item_t *items = malloc(sizeof(fw_item_t) * FW_STORE_MAX);
-    if (items == NULL) {
-        ESP_LOGE(TAG, "固件库快照申请失败（%u 字节），保留上次结果",
-                 (unsigned)(sizeof(fw_item_t) * FW_STORE_MAX));
+    fw_mf_item_t *mf = malloc(sizeof(fw_mf_item_t) * FW_CAT_MAX);
+    bool *used = calloc(FW_STORE_MAX, sizeof(bool));
+    if (items == NULL || mf == NULL || used == NULL) {
+        free(items);
+        free(mf);
+        free(used);
+        ESP_LOGE(TAG, "目录刷新暂存申请失败，保留上次结果");
         return ESP_ERR_NO_MEM;
     }
 
     const int nf = fw_store_snapshot(items, FW_STORE_MAX);
-    memset(s_used, 0, sizeof(s_used));
 
     /* 2) 清单：版本/MD5 侧。读不到不是错误 —— 照样把手上的文件列出来。
      *    按白名单解析，只留受支持的产品（清单里 36 条 → 这里 ≤16 条）。 */
@@ -159,7 +162,7 @@ esp_err_t fw_catalog_refresh(void)
     for (size_t i = 0; i < sizeof(k_mani_paths) / sizeof(k_mani_paths[0]); i++) {
         copy_str(s_mani_path, sizeof(s_mani_path), k_mani_paths[i]);
         int n = 0;
-        if (fw_manifest_load_filter(k_mani_paths[i], s_mf, FW_CAT_MAX, &n,
+        if (fw_manifest_load_filter(k_mani_paths[i], mf, FW_CAT_MAX, &n,
                                     k_products,
                                     (int)(sizeof(k_products) / sizeof(k_products[0]))) == ESP_OK) {
             nm = n;
@@ -176,7 +179,7 @@ esp_err_t fw_catalog_refresh(void)
     /* 3) 合并：清单条目优先，按 fw_mf_file_name() 推的文件名去库里认领 */
     int n = 0;
     for (int i = 0; i < nm && n < FW_CAT_MAX; i++) {
-        const fw_mf_item_t *m = &s_mf[i];
+        const fw_mf_item_t *m = &mf[i];
         if (!product_supported(m->product)) {
             continue;               /* 解析时已过滤，这里是双保险 */
         }
@@ -207,7 +210,7 @@ esp_err_t fw_catalog_refresh(void)
         int hit = -1;
         for (int pass = 0; pass < 4 && hit < 0; pass++) {
             for (int j = 0; j < nf; j++) {
-                if (s_used[j]) {
+                if (used[j]) {
                     continue;
                 }
                 const bool name_ok = (strcasecmp(items[j].name, want) == 0);
@@ -232,7 +235,7 @@ esp_err_t fw_catalog_refresh(void)
         }
 
         if (hit >= 0) {
-            s_used[hit] = true;
+            used[hit] = true;
             copy_str(e->path, sizeof(e->path), items[hit].path);
             copy_str(e->name, sizeof(e->name), items[hit].name);
             e->size = items[hit].size;
@@ -247,7 +250,7 @@ esp_err_t fw_catalog_refresh(void)
 
     /* 4) 清单里没有的文件（手拖副本、还没写进清单的新包）也列出来 */
     for (int j = 0; j < nf && n < FW_CAT_MAX; j++) {
-        if (s_used[j]) {
+        if (used[j]) {
             continue;
         }
         entry_from_file(&s_entries[n], &items[j]);
@@ -255,6 +258,8 @@ esp_err_t fw_catalog_refresh(void)
     }
 
     publish(n);
+    free(used);
+    free(mf);
     free(items);
 
     int have = 0;
@@ -496,6 +501,16 @@ void fw_catalog_log(void)
 
 esp_err_t fw_catalog_init(void)
 {
+    if (s_entries == NULL) {
+        s_entries = heap_caps_calloc(FW_CAT_MAX, sizeof(fw_cat_entry_t),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_entries == NULL) {
+            s_entries = calloc(FW_CAT_MAX, sizeof(fw_cat_entry_t));
+        }
+        if (s_entries == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+    }
     if (s_mtx == NULL) {
         s_mtx = xSemaphoreCreateMutex();
         if (s_mtx == NULL) {
