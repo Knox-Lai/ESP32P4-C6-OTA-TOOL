@@ -21,6 +21,8 @@ idf_component_register(
          "net_eth.c"
          "net_wifi.c"
          "ota_frame.c"
+         "ota_plan.c"
+         "ota_sched.c"
          "ota_server.c"
          "ota_shell.c"
          "sys_clock.c"

@@ -17,6 +17,6 @@
 #define APP_NAME     "Automatic Firmware Update Tool"
 
 /* 显示用版本号，带 "v" 前缀。界面关于页和网页都直接显示这个串。 */
-#define APP_VERSION  "v1.0.1"
+#define APP_VERSION  "v1.0.2"
 
 #endif /* APP_INFO_H */

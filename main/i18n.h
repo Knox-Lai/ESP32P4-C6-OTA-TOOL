@@ -302,6 +302,52 @@ typedef enum {
     O_RES_WRITE,          /* "写入失败" */
     O_RES_UNKNOWN,        /* "未知返回码" */
 
+    /* 自动升级（Phase 4A）：进页面询问固件来源 + 五模块计划队列 + 行状态。
+     * 新增汉字：拉、取、使、需、析、计、划、模、块、清、单、缺、高、更、问、目
+     * —— 加完必须重跑 tools/fontgen/gen_fonts.py，否则这些字在屏上是空白。 */
+    U_ASK_SYNC,           /* "拉取线上最新固件？" */
+    U_ASK_SYNC_HINT,      /* 两行说明：会更新清单、只补本机缺的；选本地则不走网络 */
+    U_ASK_FETCH,          /* "拉取最新固件" */
+    U_ASK_LOCAL,          /* "使用本地固件" */
+    U_PLAN_SUM_FMT,       /* "需升级 %d 个模块" */
+    U_PLAN_NONE,          /* "无需升级" */
+    U_PLAN_ANALYZING,     /* "分析中…" */
+    U_PLAN_SYNCING,       /* "拉取清单中…" */
+    U_PLAN_DONE,          /* "升级完成" */
+    U_PLAN_SUM2_FMT,      /* "成功 %d  已最新 %d  未执行 %d  失败 %d" */
+    U_MF_FMT,             /* "清单 %s"（%s = 缓存时间） */
+    U_MF_NONE,            /* "无清单" */
+    U_SYNC_OK,            /* "清单已更新" */
+    U_SYNC_FAIL,          /* "拉取失败，用本地清单" */
+    U_DL_FW,              /* "下载固件"：卡上缺、清单里有 */
+    U_ST_PENDING,         /* "待升级" */
+    U_ST_NOFW,            /* "缺固件" */
+    U_ST_HIGHER,          /* "版本更高" */
+    U_ST_VERUNK,          /* "版本未知" */
+    U_ST_NOMF,            /* "无清单" */
+    U_ST_PAUSED,          /* "已暂停" */
+
+    /* 升级页（2026-12 全自动版）：顶部状态栏 + 行内一句话状态 + 提示浮层。
+     * 卡片上的"五行模块队列 / 版本号 / 模块名"全部撤掉 —— 给普通操作员用，
+     * 只看"插了几台、升到哪了、有几台红的"，细节去串口 plan 看。 */
+    U_PENDING_UP,         /* "待升级"（行内状态：还没轮到这一台） */
+    U_SB_DEV_FMT,         /* "接入 %d 台" */
+    U_SB_DONE_FMT,        /* "完成 %d" */
+    U_SB_TODO_FMT,        /* "待升级 %d" */
+    U_SB_FAIL_FMT,        /* "失败 %d" */
+    U_MSG_TITLE,          /* "提示"（浮层小标题） */
+    U_MSG_OK,             /* "知道了" */
+    U_ERR_NO_SD,          /* "未检测到 SD 卡…" */
+    U_ERR_NO_NET,         /* "网络未连接…" */
+    U_ERR_SYNC,           /* "拉取失败，请检查网络" */
+    U_ERR_DL,             /* "固件下载失败" */
+    U_AUTO_WAIT,          /* "等待设备接入…" */
+    U_PREPARING,          /* "准备中…" */
+    U_ALL_DONE,           /* "全部升级完成" */
+    U_FAIL_N_FMT,         /* "%d 台未成功，请重试" */
+    U_RETRY,              /* "重试"（跑失败/被拦下后重新走一遍询问） */
+    U_FW_LATEST,          /* "已是最新固件"（卡上固件逐条比对清单后无缺件） */
+
     I18N_STR_MAX
 } i18n_str_t;
 

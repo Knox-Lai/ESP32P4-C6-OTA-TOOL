@@ -36,6 +36,7 @@
 #include "fw_batch.h"
 #include "fw_dl.h"
 #include "fw_catalog.h"
+#include "ota_sched.h"
 #include "ota_shell.h"
 #include "bsp_display.h"
 #include "bsp_sdcard.h"
@@ -276,6 +277,7 @@ void app_main(void)
     /* 7) 升级：批量推送调度 + 串口命令行（阶段 5） */
     ESP_ERROR_CHECK(fw_dl_init());
     ESP_ERROR_CHECK(fw_batch_init());
+    ESP_ERROR_CHECK(ota_sched_init());      /* 多设备判版队列与调度（Phase 4A/4B） */
     ESP_ERROR_CHECK(ota_shell_init());
 
     /* 8) 显示与界面（阶段 8）。屏/触摸起不来不该拖死整个工具：

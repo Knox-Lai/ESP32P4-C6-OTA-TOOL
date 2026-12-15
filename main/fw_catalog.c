@@ -225,7 +225,16 @@ esp_err_t fw_catalog_refresh(void)
                 case 0: ok = name_ok && prod_ok && items[j].module[0] != '\0' && mod_ok; break;
                 case 1: ok = name_ok && prod_ok; break;
                 case 2: ok = mod_ok && prod_ok; break;
-                default: ok = name_ok; break;
+                /* 3) 只认文件名，**仅限没有产品归属的散落副本**（卡根 / 旧
+                 * firmware/ 平铺目录）。这里必须排除 product 非空的文件：
+                 * 线上清单里 ventrix 和 colorscaping 的 iotm/dmx 用的是同一个
+                 * 文件名（都叫 IOTM-01-04-0196.bin / DMX-01-30-0000.bin），
+                 * 而 ventrix 在 JSON 里排在前面。若这一轮不看产品，ventrix
+                 * 条目会把 colorscaping/<module>/ 里的新包先领走，colorscaping
+                 * 的同名条目就只能退到第 2 轮捡目录里剩下的旧包，再拿新版本的
+                 * MD5 去校验旧文件 —— 现场表现就是"刚下完的新固件仍显示
+                 * no file / MD5 不符"。 */
+                default: ok = name_ok && items[j].product[0] == '\0'; break;
                 }
                 if (ok) {
                     hit = j;
@@ -341,6 +350,28 @@ int fw_catalog_pending(void)
         if (s_entries[i].in_manifest && !s_entries[i].has_file) {
             k++;
         }
+    }
+    if (s_mtx != NULL) {
+        xSemaphoreGive(s_mtx);
+    }
+    return k;
+}
+
+int fw_catalog_pending_product(const char *product)
+{
+    int k = 0;
+    if (s_mtx != NULL) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+    }
+    for (int i = 0; i < s_n; i++) {
+        if (!s_entries[i].in_manifest || s_entries[i].has_file) {
+            continue;
+        }
+        if (product != NULL && product[0] != '\0' &&
+            strcasecmp(s_entries[i].product, product) != 0) {
+            continue;
+        }
+        k++;
     }
     if (s_mtx != NULL) {
         xSemaphoreGive(s_mtx);

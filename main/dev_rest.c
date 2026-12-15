@@ -39,6 +39,7 @@
 #include "dev_table.h"
 #include "net_eth.h"
 #include "fw_batch.h"   /* 升级期间暂停 REST 轮询（见 rest_task） */
+#include "ota_sched.h"  /* 自动/批量升级跑的时候同样别敲设备（ota_busy） */
 
 static const char *TAG = "dev_rest";
 
@@ -1714,13 +1715,14 @@ static bool tcp_alive(uint32_t ip_net, uint16_t port, int timeout_ms);   /* 定�
 /*
  * 拔线后要多久才能显示"离线"，取决于这里的三件事：
  *   1. APP_REST_POLL_MS —— 每轮心跳的间隔（现在 8 s）
- *   2. APP_DEV_OFFLINE_MISS —— 连续几次失败判离线（现在 2 次）
+ *   2. APP_DEV_OFFLINE_MISS —— 连续几次失败判离线（现在 1 次）
  *   3. 单台失败要多久 —— 这是关键：直接调 read_and_apply 的话，设备拔了线
  *      TCP 连不上要等满 3 s 超时，8 台全拔就是 24 s 才轮完一圈，
- *      实际表现是"拔线后半分钟才变灰"。
+ *      实际表现是"拔线后好几十秒才变灰"。
  *
  * 所以每台先做一次 200 ms 的 TCP 判活：不通直接记 miss，不再走 HTTP。
- * 全拔 8 台 ≈ 1.6 s 一轮，两轮约 16 s 内变灰；在线设备照常读 /device。
+ * 全拔 8 台 ≈ 1.6 s 一轮，下一轮（8 s）就变灰；在线设备照常读 /device。
+ * 判灰后再过 APP_DEV_OFFLINE_TTL_MS（20 s）条目被 dev_table 删掉。
  */
 static void poll_identified(void)
 {
@@ -1811,6 +1813,11 @@ static void probe_unknown(void)
         int status = 0;
         esp_err_t e = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status);
         if (e != ESP_OK || status != 200) {
+            /* 记一次 miss：未识别条目原来没人更新 online，会永远以"在线"留在
+             * 表里（PC 拔了半个月也还在设备页上）。连续 2 次失败置 offline 之后，
+             * dev_table 的 TTL 淘汰才能把它清掉。 */
+            dev_table_note_miss(dev_table_find_ip(snap[i].ip), now_ms());
+
             /* 每台未识别 IP 每轮都失败的情况很常见（PC 就在表里）。
              * 全局限流 10 s，既能看见"到底连不上还是 404"，又不刷屏。 */
             static uint32_t last_miss_ms;
@@ -2037,8 +2044,12 @@ static void rest_task(void *arg)
          * HTTP 处理时间，设备表的版本号靠它照样能刷新。
          *
          * 不更新 last_poll / last_probe：批次一结束就到点，立刻补一轮，
-         * 界面不用再等 8 s 才看到最新状态。 */
-        const bool ota_busy = fw_batch_busy();
+         * 界面不用再等 8 s 才看到最新状态。
+         *
+         * ota_plan 也要算进来：Phase 4A 的自动升级走自己的任务，
+         * fw_batch_busy() 一直是 false，不挡的话心跳会去敲正在收固件的设备，
+         * 连续超时还会把设备判成离线 —— 那颗 90 s 的回读窗口就白等了。 */
+        const bool ota_busy = fw_batch_busy() || ota_sched_busy();
 
         if (!ota_busy && (s_scan_req || now - last_scan >= APP_REST_SCAN_MS)) {
             s_scan_req = false;
@@ -2058,6 +2069,12 @@ static void rest_task(void *arg)
             probe_unknown();
             last_probe = now_ms();
         }
+
+        /* 淘汰离线超过 TTL 的槽（已识别 10 分钟 / 未识别 5 分钟）。
+         * 私有发现通道默认是关的（APP_DISC_LEGACY=0），poll_pass 不编译，
+         * 所以这一拍必须由 REST 这边驱动，否则设备页会一直挂着已关机的设备。
+         * 不放在 ota_busy 里挡：升级期间同样要清掉早就离线的其它设备。 */
+        (void)dev_table_expire(now);
 
         vTaskDelay(pdMS_TO_TICKS(500));
     }

@@ -1,24 +1,26 @@
 # ESP32-P4 Ethernet OTA 工具 —— 固件工程
 
-**版本 v1.0.1**（唯一来源：`main/app_info.h` 的 `APP_VERSION`，界面关于页、设备网页、
+**版本 v1.0.2**（唯一来源：`main/app_info.h` 的 `APP_VERSION`，界面关于页、设备网页、
 产物文件名三处都从这里派生）
 
 一台带 1024×600 MIPI 屏的掌上工具：网口做 DHCP Server，自动发现同链路上的
 colorscaping 灯具，按芯片（IOTM / SCM / DMX / ELV / PANEL）从 TF 卡挑包、
 逐个 Basic OTA 下发，并用**回读版本**确认真升级成功了才报成功。
 
-v1.0.1 已实现：
+v1.0.2 已实现：
 
 | 能力 | 入口 |
 |---|---|
 | 设备自动发现（mDNS + `POST /device` + DHCP 租约兜底） | 主页设备计数 / 设备页 |
 | 五颗芯片版本读取（`/device`、`/fixture action 3`、`/dmx action 6`） | 设备详情页 |
 | TF 卡三层固件库 `firmware/<product>/<module>/*.bin` 扫描与挑包 | 升级页 |
-| 两级版本对比（卡上 vs 线上清单 / 卡上 vs 设备当前） | 升级页 |
-| 缺包时从清单直链下载（.tmp + MD5 + rename） | 升级页「下载」 |
-| Basic OTA 批量下发 + 回读确认（90 s 窗口，含重启宽限） | 升级页「开始升级」 |
-| 升级/下载/结果三态 UI、降级二次确认 | 升级页 |
-| 串口命令行（`dev` / `status` / `fwcat` / `fwsync` / `fwget` / `dns`） | UART 调试口 |
+| 进页面询问"拉取线上最新固件 / 使用本地固件"（离线也能升） | 升级页弹窗 |
+| 运行版本 / 卡上版本 / 线上目标三方比对 → 五模块自动计划队列 | 升级页五行队列 · 串口 `plan` |
+| 卡上缺件按需补下（.tmp + MD5 + rename，只下本机缺的那几颗） | 升级页「下载固件」 |
+| 按 `PANEL → ELV → DMX → SCM → IOTM` 自动执行 + 整轮回读确认 | 升级页「这台」 |
+| 多设备批量升级：每台一个队列，单路 POST，一台等重启时先发下一台 | 升级页「全部 N 台」· 串口 `plan all` |
+| 失败隔离：单台失败只暂停该台，其余继续；取消后重跑即恢复 | 升级页「取消」· `plan stop` |
+| 串口命令行（`dev` / `status` / `fwcat` / `fwsync` / `fwget` / `plan` / `dns`） | UART 调试口 |
 | 本机自升级（网页上传 .bin，A/B 双槽） | 设置 → 关于 → 固件升级 |
 
 ## 目录
@@ -305,8 +307,8 @@ mDNS 查 _easylink._tcp  →  hostname / port(443) / TXT(Protocol, MAC, Firmware
    dev_table（按 staMac / IP 合并）
 ```
 
-- 重扫 30 s 一次（`APP_REST_SCAN_MS`），已识别设备 15 s 重读一次 `/device` 当心跳
-  （`APP_REST_POLL_MS`），连续 3 次失败按离线处理。任务起来 1 s 后先各跑一轮，
+- 重扫 30 s 一次（`APP_REST_SCAN_MS`），已识别设备 8 s 重读一次 `/device` 当心跳
+  （`APP_REST_POLL_MS`），1 次失败即判离线（`APP_DEV_OFFLINE_MISS`）。任务起来 1 s 后先各跑一轮，
   不等满一个周期。
 - **`query` 必须发布尔 `true`**。文档把 `query` 标成 `Any` 并说 "the value will not
   be used"，但真机固件做了类型校验：`{"query":1}` 会回
@@ -489,16 +491,22 @@ I (xxx) dev_disc: 设备表：1 台
 I (xxx) dev_disc:   [0] 10.77.0.200 54:ee:75:a3:47:aa DG0431     ONLINE  model='P4-COLOR-4CH' hw=1.2 fw=1.0.3.12 4096KB
 ```
 
-拔掉设备后约 15 s（3 次心跳丢失）出现 `设备离线：...`，之后降级为 30 s 探一次，
-设备恢复后自动回到 `ONLINE`。
+拔掉设备后约 8 s（1 次心跳丢失，`APP_DEV_OFFLINE_MISS=1`）出现 `设备离线：...`，
+之后每 8 s 复探一次（`APP_OFFLINE_PROBE_MS`）；判离线满 20 s
+（`APP_DEV_OFFLINE_TTL_MS`）直接从设备表移除，设备页上不再显示这台 ——
+表只有 16 槽，挂着已关机的设备只会误导人。移除不影响复活：设备再上电时
+DHCP 租约 / mDNS / ANNOUNCE 都会让它重新进表（最多再等 30 s 的 mDNS 重扫）。
+
+> 代价：设备**自己**重启超过 20 s（不在本工具发起的升级流程里）会先消失再回来，
+> 设备页会闪一下。本工具发起的升级不受影响 —— `ota_busy` 期间跳过心跳，不会判离线。
 
 > **正常现象（很重要，别当成故障）**：PC 自己不跑模拟器时，设备表里会出现一条
 > `无应答 / 仅 DHCP 租约，未响应发现协议` 的条目——那是 PC 的 DHCP 租约
 > （有 MAC、有 IP、有主机名），但 PC 上没人监听 UDP 4010。
 >
-> 这种情况分两档处理，不会刷 W 级警告：
-> - **未识别设备**：1 s 快探 3 次，之后 **10 s 慢探**，只打一条 INFO 提示；
-> - **已识别设备**：5 s 心跳，3 次丢失才报 `设备离线`（W 级）。
+> 它每 60 s 被兜底探一次（`APP_REST_PROBE_MS`），失败 1 次即置离线，
+> 再过 20 s 移出表；全程只打一条 INFO，不刷 W 级警告。
+> 真机（已识别）才打 `设备离线`（W 级）和 `移出设备表`。
 >
 > 在 PC 上启动 `ota_sim.py` 后，同一个槽会在 ≤5 s（下一次兜底广播 DISCOVER 的应答）内
 > 变成 `ONLINE` 并补全型号版本。
@@ -653,7 +661,7 @@ fw_batch: 批次结束：成功 1，已最新 0，失败 0，取消 0（共 1）
    池里写 100~150（51 个地址）也不会让你同时挂 51 台。
    已在 `sdkconfig.defaults` 调到 16，需要更多就继续调大。
 
-## v1.0.1 已知边界
+## v1.0.2 已知边界
 
 这几个都是**有意的取舍**，不是待修 bug：
 

@@ -105,6 +105,14 @@ int fw_catalog_snapshot(fw_cat_entry_t *out, int max, const char *product);
 int fw_catalog_pending(void);
 
 /**
+ * @brief 指定产品的"待下载数"（清单里有、本地没文件）
+ * @param product  产品 key；NULL/空 = 全部产品
+ * @return 0 = 这个产品的清单固件已全部在卡上（逐条版本匹配），可直接跳过下载
+ * @note  纯内存查表；用前先 fw_catalog_ensure() 保证目录是最新。
+ */
+int fw_catalog_pending_product(const char *product);
+
+/**
  * @brief 清单里这个模块的"最新版本"（不关心本地有没有文件）
  * @param product  产品 key（NULL/空 = 不限产品）
  * @param module   模块 key，如 "iotm" / "panel"（内部按别名归一，`ctrl_panel` 也认）

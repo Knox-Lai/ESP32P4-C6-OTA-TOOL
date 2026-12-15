@@ -33,8 +33,14 @@ dependencies:
   # 版本取自开发板配套的 xiaozhi-esp32 工程（同一块 P4V3 板，已验证 WiFi 可用）。
   # 关键 sdkconfig：CONFIG_SLAVE_IDF_TARGET_ESP32C6=y（见 sdkconfig.defaults），
   # 默认引脚 CLK=18 CMD=19 D0~D3=14~17 RESET=54，与本板 C6 连线一致。
+  # 钉死 3.0.10（= dependencies.lock 里的版本），不用 ^ 范围：
+  # 3.1.0 的清单里加了可选 USB 依赖（espressif/usb_host_cdc_acm / cherryusb /
+  # espressif/iot_usbh_rndis），带 if: ESP_HOSTED_HOST_USB_*_MANIFEST 条件；
+  # 组件管理器求解时会读到这些条件、却按已解析版本的 Kconfig 校验，
+  # 于是报 "Kconfig variables used in if clauses, but not found in any Kconfig file"，
+  # configure 直接失败。要升 3.1.0 得连同这些 USB 组件一起评估，不能只改版本号。
   espressif/esp_hosted:
-    version: "^3.0.7"
+    version: "3.0.10"
     rules:
     - if: target in [esp32p4]
   espressif/esp_wifi_remote:

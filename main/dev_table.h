@@ -115,6 +115,12 @@ typedef struct {
     uint32_t last_seen_ms;              /* 最后一次收到应答的时刻 */
     uint32_t next_poll_ms;
     uint8_t  miss;                      /* 连续未应答次数，收到应答清零 */
+    /**
+     * 判离线的时刻，0 = 在线（或还没判过）。
+     * 淘汰按这个时间算，不按 last_seen_ms：last_seen 是"最后一次成功应答"，
+     * 用它会让 TTL 把判灰前的 8 s 也算进去，界面上灰色一闪就没。
+     */
+    uint32_t offline_since_ms;
 } dev_entry_t;
 
 /** @brief 建表并初始化互斥量（在 app_main 早期调用一次） */
@@ -230,6 +236,16 @@ void dev_table_poll_pass(uint32_t now_ms, dev_poll_cb_t cb);
 
 /** @brief 按 miss 计数刷新 online 标志（poll_pass 结尾会自动调用一次，一般不必手动调） */
 void dev_table_refresh_online(uint32_t now_ms);
+
+/**
+ * @brief 淘汰离线超过 APP_DEV_OFFLINE_TTL_MS（20 s）的条目。
+ * @return 本次删掉的个数；0 = 表没动（不会递增 s_gen，UI 不白重建）
+ *
+ * @note  REST 真机路径下 APP_DISC_LEGACY=0，poll_pass 不编译，要靠 REST 的
+ *        sweep 任务每拍调这个函数，否则淘汰永远不触发。函数幂等，两条通道
+ *        都调没有副作用。
+ */
+int dev_table_expire(uint32_t now_ms);
 
 /** @brief 拷贝一份快照，供打印/UI 使用（避免持锁渲染） */
 int dev_table_snapshot(dev_entry_t *out, int max);

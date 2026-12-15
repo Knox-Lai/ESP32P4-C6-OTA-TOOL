@@ -188,6 +188,6 @@ direct_dependencies:
 - espressif/ip101
 - espressif/mdns
 - lvgl/lvgl
-manifest_hash: 264e5a43f4f97e145a85f9b0f2ffdeea2203772c319a161e6e8b492940a6b4c2
+manifest_hash: 50666a204eb9714100f9fe3b1a99a917e7b44ca8b0899cfc2d1cee7731330f03
 target: esp32p4
 version: 3.0.0

@@ -9,6 +9,7 @@
 #include "freertos/semphr.h"
 
 #include "esp_log.h"
+#include "esp_timer.h"
 
 #include "app_config.h"
 #include "dev_table.h"
@@ -35,6 +36,14 @@ static inline void unlock(void)
     if (s_lock) {
         xSemaphoreGive(s_lock);
     }
+}
+
+/* 与 dev_rest / dev_discovery 同一个时钟源：last_seen_ms 全部由这个基准写入，
+ * 不混用 tick 计数，否则两边的毫秒数对不上，淘汰会算错。
+ * 名字不带 now_ms：refresh_online_locked 的形参就叫 now_ms。 */
+static inline uint32_t tbl_now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
 }
 
 static dev_entry_t *find_ip_locked(uint32_t ip_net)
@@ -104,8 +113,50 @@ static dev_entry_t *alloc_locked(void)
     return victim;
 }
 
+/* 淘汰离线超过 TTL 的槽。返回删掉的个数（=0 表示表没动）。
+ *
+ * 时钟从 offline_since_ms（判离线那一刻）起算，不是 last_seen_ms：
+ * 后者是"最后一次成功应答"，拿它算会把判灰前的那一轮心跳也吃进 20 s 里，
+ * 界面上灰色只剩十来秒。
+ *
+ * 只在 !online 时考虑：在线条目绝不删，判定依据仍是 miss 计数，
+ * 与"掉线"语义完全一致。 */
+static int expire_locked(uint32_t now_ms)
+{
+    int n = 0;
+    for (int i = 0; i < APP_DEV_MAX; i++) {
+        if (!s_table[i].used || s_table[i].online ||
+            s_table[i].offline_since_ms == 0) {
+            continue;
+        }
+        if ((uint32_t)(now_ms - s_table[i].offline_since_ms) < APP_DEV_OFFLINE_TTL_MS) {
+            continue;
+        }
+
+        if (s_table[i].identified) {
+            ESP_LOGW(TAG, "设备离线 %u s，移出设备表：%s（%s）",
+                     (unsigned)(APP_DEV_OFFLINE_TTL_MS / 1000u),
+                     dev_mac_str(s_table[i].mac),
+                     s_table[i].hostname[0] ? s_table[i].hostname : "未命名");
+        } else {
+            ESP_LOGI(TAG, "离线 %u s，移出设备表：%08" PRIx32 "（非 OTA 设备）",
+                     (unsigned)(APP_DEV_OFFLINE_TTL_MS / 1000u), s_table[i].ip);
+        }
+        memset(&s_table[i], 0, sizeof(s_table[i]));
+        s_gen++;
+        n++;
+    }
+    return n;
+}
+
 static void refresh_online_locked(uint32_t now_ms)
 {
+    /* 先淘汰长期离线的槽，再刷新 online。
+     *
+     * 顺序不能反：下面"状态没变就 continue"会把一直是离线的槽跳过去，
+     * 淘汰放在后面就永远轮不到它们。 */
+    (void)expire_locked(now_ms);
+
     /* 两条判定线，语义不同，日志级别也不同：
      *   已识别设备：连续 APP_DEV_OFFLINE_MISS 次心跳无应答 -> 真掉线，W 级；
      *   未识别设备：它压根不响应该协议（典型是 PC 或非 OTA 设备），
@@ -122,8 +173,9 @@ static void refresh_online_locked(uint32_t now_ms)
         }
 
         if (!s_table[i].online) {
+            s_table[i].offline_since_ms = now_ms;   /* 淘汰的计时钟从这里开始 */
             if (s_table[i].identified) {
-                /* 已识别设备掉线：降级为低频探测，留一条“复活”通道 */
+                /* 已识别设备掉线：降级为复探，留一条“复活”通道 */
                 s_table[i].next_poll_ms = now_ms + APP_OFFLINE_PROBE_MS;
                 ESP_LOGW(TAG, "设备离线：%s（连续 %u 次心跳无应答），改用 %d s 探测",
                          dev_mac_str(s_table[i].mac), (unsigned)s_table[i].miss,
@@ -137,9 +189,12 @@ static void refresh_online_locked(uint32_t now_ms)
                              s_table[i].ip, APP_IDENTIFY_SLOW_MS / 1000);
                 }
             }
-        } else if (s_table[i].identified) {
-            /* 离线期的慢探探到了：补一条恢复日志，否则只有离线警告、没有闭环 */
-            ESP_LOGI(TAG, "设备恢复在线：%s", dev_mac_str(s_table[i].mac));
+        } else {
+            s_table[i].offline_since_ms = 0;
+            if (s_table[i].identified) {
+                /* 离线期的复探探到了：补一条恢复日志，否则只有离线警告、没有闭环 */
+                ESP_LOGI(TAG, "设备恢复在线：%s", dev_mac_str(s_table[i].mac));
+            }
         }
     }
 }
@@ -274,12 +329,16 @@ dev_entry_t *dev_table_upsert_lease(const uint8_t mac[6], uint32_t ip_net, const
     }
     e->ip = ip_net;
     e->online = true;
+    e->offline_since_ms = 0;   /* 租约回来 = 又在线，清掉淘汰计时钟 */
     e->miss = 0;
     if (hostname && hostname[0]) {
         strncpy(e->hostname, hostname, sizeof(e->hostname) - 1);
         e->hostname[sizeof(e->hostname) - 1] = '\0';
     }
     e->next_poll_ms = 0;   /* 立刻探测一次 */
+    /* 租约事件说明这台设备刚在网络上出现过，算一次"收到消息"：
+     * 不写的话新建槽的 last_seen 是 0，淘汰逻辑会一直跳过它。 */
+    e->last_seen_ms = tbl_now_ms();
     s_gen++;
 
     unlock();
@@ -298,6 +357,7 @@ dev_entry_t *dev_table_claim_ip(uint32_t ip_net, const char *why)
             e->acc_type = 0xFF;
             e->ip = ip_net;
             e->online = true;
+            e->last_seen_ms = tbl_now_ms();   /* 见 upsert_lease：占槽即有活动 */
             s_gen++;
             ESP_LOGI(TAG, "新设备进表（%s）：%08" PRIx32, why ? why : "未知来源", ip_net);
         }
@@ -321,6 +381,7 @@ void dev_table_apply_identity(dev_entry_t *e, const dev_identity_t *id, uint32_t
     e->model_id = dev_model_match(id->model);   /* 只算一次，UI/匹配都用它 */
     e->identified = true;
     e->online = true;
+    e->offline_since_ms = 0;   /* 复活：淘汰的计时钟清零 */
     e->miss = 0;
     e->next_poll_ms = 0;   /* 从离线状态复活时，立刻恢复高频心跳 */
     e->last_seen_ms = now_ms;
@@ -454,12 +515,27 @@ void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms)
     if (e->miss < 0xFF) {
         e->miss++;
     }
-    if (e->online && e->miss >= APP_DEV_OFFLINE_MISS) {
+
+    /* 未识别条目刚进表（15 s 内）第一次失败先不算：
+     * 真设备的 DHCP 租约一到就会触发一次立刻探测，而那一刻 httpd 可能还没起来
+     * （尤其刚重启时）。APP_DEV_OFFLINE_MISS=1 之下，这一次失败就会判离线、
+     * 20 s 后删条目 —— 设备页会"闪一下又回来"。
+     * PC 不受影响：它进表 60 s 后才有第一轮探测，那时早过了宽限期。 */
+    const bool grace = !e->identified &&
+                       (uint32_t)(now_ms - e->last_seen_ms) < 15000u;
+
+    if (e->online && !grace && e->miss >= APP_DEV_OFFLINE_MISS) {
         e->online = false;
+        e->offline_since_ms = now_ms;      /* 淘汰的计时钟从这里开始 */
         e->next_poll_ms = now_ms + APP_OFFLINE_PROBE_MS;
         s_gen++;
-        ESP_LOGW(TAG, "设备离线：%s（REST /device 连续 %u 次失败），改用 %d s 复探",
-                 dev_mac_str(e->mac), (unsigned)e->miss, APP_OFFLINE_PROBE_MS / 1000);
+        if (e->identified) {
+            ESP_LOGW(TAG, "设备离线：%s（REST /device 连续 %u 次失败），改用 %d s 复探",
+                     dev_mac_str(e->mac), (unsigned)e->miss, APP_OFFLINE_PROBE_MS / 1000);
+        } else {
+            ESP_LOGI(TAG, "未识别条目离线：%08" PRIx32 "，%d s 复探",
+                     e->ip, APP_OFFLINE_PROBE_MS / 1000);
+        }
     }
     unlock();
 }
@@ -501,6 +577,14 @@ void dev_table_refresh_online(uint32_t now_ms)
     refresh_online_locked(now_ms);
     s_gen++;
     unlock();
+}
+
+int dev_table_expire(uint32_t now_ms)
+{
+    lock();
+    const int n = expire_locked(now_ms);
+    unlock();
+    return n;
 }
 
 int dev_table_snapshot(dev_entry_t *out, int max)

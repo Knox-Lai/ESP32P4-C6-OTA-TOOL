@@ -51,6 +51,8 @@
 #include "net_wifi.h"
 #include "fw_batch.h"
 #include "fw_ota.h"
+#include "ota_plan.h"
+#include "ota_sched.h"
 #include "sys_clock.h"
 #include "ota_shell.h"
 
@@ -89,6 +91,11 @@ static void print_help(void)
            "  status          上一次/当前升级会话的状态\r\n"
            "  ota <n> <module> <k>\r\n"
            "                  对第 n 台推固件库第 k 项，module=iotm|scm|dcm\r\n"
+           "  plan <n> [产品]  自动判版：打印设备/本地/清单三方版本与结论（不下发）\r\n"
+           "  plan run <n> [产品]\r\n"
+           "                  只升第 n 台：按 PANEL→ELV→DMX→SCM→IOTM 推送并回读确认\r\n"
+           "  plan all        所有在线且已识别的设备批量升级（同一时刻只发一路）\r\n"
+           "  plan            看本轮各台进度；plan stop 取消\r\n"
            "  fw ls           列出固件库（TF + 内部仓库，列之前先探一次 TF 卡）\r\n"
            "  fw info <n>     单个文件的路径 / 大小 / 来源\r\n"
            "  fw import <n>   把 TF 卡上的第 n 项复制进内部仓库\r\n"
@@ -343,6 +350,182 @@ static void cmd_ota(int argc, char **argv)
                fw_ota_err_str(res.err), res.http_status, res.result,
                fw_ota_result_str(res.result));
     }
+}
+
+/* plan —— 自动判版 + 单台/批量升级（开发文档 v1.2 §5.4 Phase 4A，§5.5~5.8 Phase 4B）
+ *
+ * 和 ota 的区别：ota 是"人指定包 + 模块"，plan 是"工具自己判断该刷哪颗、什么版本"。
+ * 打印的 run / local / target 三列就是文档 §5.2 的三方版本。 */
+
+static void plan_usage(void)
+{
+    printf("\r\n[计划] 还没有计划\r\n"
+           "  plan <n> [产品]       只判版：打印三方版本与每颗的结论（不下发）\r\n"
+           "  plan run <n> [产品]   只升第 n 台：PANEL→ELV→DMX→SCM→IOTM\r\n"
+           "  plan all              所有在线且已识别的设备批量升级\r\n"
+           "  plan                  看本轮各台进度；plan stop 取消\r\n"
+           "  产品可省略：按设备型号推（colorscaping / ventrix）\r\n\r\n");
+}
+
+static void plan_print_one(int i, const ota_plan_status_t *ps)
+{
+    const char *s = (ps->st == OTA_PLAN_ANALYZING) ? "判版中"
+                  : (ps->st == OTA_PLAN_RUNNING)   ? "执行中"
+                  : (ps->st == OTA_PLAN_ABORTED)   ? "已取消"
+                                                   : "已结束";
+
+    printf("  [%d] %u.%u.%u.%u  %s  产品=%s  状态=%s  清单=%s",
+           i,
+           (unsigned)((ps->ip >> 0) & 0xFF), (unsigned)((ps->ip >> 8) & 0xFF),
+           (unsigned)((ps->ip >> 16) & 0xFF), (unsigned)((ps->ip >> 24) & 0xFF),
+           ps->dev_name[0] ? ps->dev_name : "-",
+           ps->product[0] ? ps->product : "-", s,
+           ps->manifest_ok ? "可用" : "不可用");
+    if (ps->elapsed_ms != 0) {
+        printf("  用时 %u s", (unsigned)(ps->elapsed_ms / 1000));
+    }
+    printf("\r\n");
+    printf("       待升级 %d / 成功 %d / 已最新 %d / 受阻 %d / 失败 %d / 未知 %d\r\n",
+           ps->todo, ps->ok, ps->uptodate, ps->blocked, ps->failed, ps->unknown);
+
+    for (int k = 0; k < ps->n; k++) {
+        const ota_task_t *t = &ps->task[k];
+        printf("    %d) %-5s run=%-10s local=%-10s target=%-10s  %s",
+               k, fw_module_str(t->module),
+               t->ver_run[0] ? t->ver_run : "-",
+               t->ver_local[0] ? t->ver_local : "-",
+               t->ver_target[0] ? t->ver_target : "-",
+               ota_plan_task_str(t->st));
+        if (t->st == OTA_T_SENDING && t->total != 0) {
+            printf(" %u%% %u/%u B",
+                   (unsigned)(((uint64_t)t->sent * 100u) / t->total),
+                   (unsigned)t->sent, (unsigned)t->total);
+        }
+        if (t->note[0] != '\0') {
+            printf("（%s）", t->note);
+        }
+        printf("\r\n");
+    }
+}
+
+static void plan_print(void)
+{
+    ota_sched_status_t ss;
+    ota_sched_status(&ss);
+    const int n = ota_sched_count();
+
+    if (n == 0 && ss.st == OTA_SCHED_IDLE) {
+        plan_usage();
+        return;
+    }
+
+    const char *s = (ss.st == OTA_SCHED_ANALYZING) ? "判版中"
+                  : (ss.st == OTA_SCHED_RUNNING)   ? "执行中"
+                  : (ss.st == OTA_SCHED_ABORTED)   ? "已取消"
+                                                   : "已结束";
+    printf("\r\n[批量] %s  %d 台（已判版 %d / 已结束 %d）"
+           "  成功 %d / 无需升级 %d / 有失败或未确认 %d",
+           s, ss.ndev, ss.analyzed, ss.finished,
+           ss.dev_ok, ss.uptodate, ss.dev_bad);
+    if (ss.cur >= 0) {
+        printf("  正在发 [%d]", ss.cur);
+    }
+    if (ss.elapsed_ms != 0) {
+        printf("  用时 %u s", (unsigned)(ss.elapsed_ms / 1000));
+    }
+    printf("\r\n\r\n");
+
+    ota_plan_status_t ps;
+    for (int i = 0; i < n; i++) {
+        if (ota_sched_at(i, &ps)) {
+            plan_print_one(i, &ps);
+            printf("\r\n");
+        }
+    }
+}
+
+static void cmd_plan(int argc, char **argv)
+{
+    if (argc >= 1 && strcmp(argv[0], "stop") == 0) {
+        ota_sched_cancel();
+        printf("\r\n已请求取消（正在发的包会在块边界停下）\r\n\r\n");
+        return;
+    }
+
+    /* plan all —— 全自动批量（设备由扫描结果挑） */
+    if (argc >= 1 && strcmp(argv[0], "all") == 0) {
+        if (ota_sched_busy()) {
+            printf("\r\n已有任务在跑：plan 看进度，plan stop 取消\r\n\r\n");
+            return;
+        }
+        const esp_err_t err = ota_sched_start(NULL, 0);
+        if (err != ESP_OK) {
+            printf("\r\n启动失败：%s（没有在线且已识别的设备？先 dev 看一下）\r\n\r\n",
+                   esp_err_to_name(err));
+            return;
+        }
+        printf("\r\n已开始批量：先逐台判版，再一轮一轮发（同一时刻只发一路）\r\n"
+               "进度看 plan，取消用 plan stop\r\n\r\n");
+        return;
+    }
+
+    bool run = false;
+    int a = 0;
+    if (argc >= 1 && strcmp(argv[0], "run") == 0) {
+        run = true;
+        a = 1;
+    }
+    if (argc <= a) {
+        plan_print();
+        return;
+    }
+
+    const int idx = atoi(argv[a]);
+    const char *product = (argc > a + 1) ? argv[a + 1] : NULL;
+
+    dev_entry_t snap[APP_DEV_MAX];
+    const int n = dev_table_snapshot(snap, APP_DEV_MAX);
+    if (idx < 0 || idx >= n) {
+        printf("\r\n没有第 %d 台（当前 %d 台，先 dev 看一下）\r\n\r\n", idx, n);
+        return;
+    }
+    if (snap[idx].ip == 0) {
+        printf("\r\n第 %d 台还没有 IP（等 DHCP 或先 readver %d）\r\n\r\n", idx, idx);
+        return;
+    }
+    if (ota_sched_busy()) {
+        printf("\r\n已有任务在跑：plan 看进度，plan stop 取消\r\n\r\n");
+        return;
+    }
+    if (!snap[idx].identified) {
+        printf("\r\n第 %d 台身份未知：读不到型号/版本，先 readver %d 识别一次\r\n\r\n",
+               idx, idx);
+        return;
+    }
+
+    if (run) {
+        const uint32_t ip = snap[idx].ip;
+        const esp_err_t err = ota_sched_start(&ip, 1);
+        if (err != ESP_OK) {
+            printf("\r\n启动失败：%s\r\n\r\n", esp_err_to_name(err));
+            return;
+        }
+        printf("\r\n已开始：先判五颗，再按 PANEL→ELV→DMX→SCM→IOTM 执行\r\n"
+               "进度看 plan，取消用 plan stop\r\n\r\n");
+        return;
+    }
+
+    /* plan <n>：同步判版（串口任务里做，几秒），只打印不下发 */
+    ota_plan_status_t ps;
+    const esp_err_t err = ota_plan_build(&ps, snap[idx].ip, product);
+    if (err != ESP_OK) {
+        printf("\r\n判版失败：%s（设备不在表里？）\r\n\r\n", esp_err_to_name(err));
+        return;
+    }
+    ota_plan_log(&ps);
+    printf("\r\n");
+    plan_print_one(idx, &ps);
+    printf("\r\n");
 }
 
 /* 触摸定标：把 GT911 的原始坐标量程映射到 1024x600。
@@ -1770,6 +1953,8 @@ static void handle_line(char *line)
         print_status();
     } else if (strcmp(cmd, "ota") == 0) {
         cmd_ota(argc, argv);
+    } else if (strcmp(cmd, "plan") == 0) {
+        cmd_plan(argc, argv);
     } else if (strcmp(cmd, "touch") == 0) {
         cmd_touch(argc, argv);
     } else if (strcmp(cmd, "time") == 0) {
