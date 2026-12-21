@@ -20,6 +20,13 @@
       "unicode_decimal": 58964
     },
     {
+      "icon_id": "1169856",
+      "name": "buy-webhosting-step1-dns",
+      "font_class": "buywebhostingstep1dns",
+      "unicode": "e697",
+      "unicode_decimal": 59031
+    },
+    {
       "icon_id": "1232441",
       "name": "云端同步",
       "font_class": "yunduantongbu",
@@ -153,11 +160,39 @@
       "unicode_decimal": 59038
     },
     {
+      "icon_id": "12711585",
+      "name": "双模式切换",
+      "font_class": "shuangmoshiqiehuan",
+      "unicode": "e612",
+      "unicode_decimal": 58898
+    },
+    {
       "icon_id": "12865693",
       "name": "setting",
       "font_class": "setting",
       "unicode": "e6f0",
       "unicode_decimal": 59120
+    },
+    {
+      "icon_id": "23363636",
+      "name": "设置-版本切换",
+      "font_class": "banbenqiehuan",
+      "unicode": "e668",
+      "unicode_decimal": 58984
+    },
+    {
+      "icon_id": "26717580",
+      "name": "DHCP",
+      "font_class": "DHCP",
+      "unicode": "e694",
+      "unicode_decimal": 59028
+    },
+    {
+      "icon_id": "42976297",
+      "name": "发现设备",
+      "font_class": "faxianshebei",
+      "unicode": "e60b",
+      "unicode_decimal": 58891
     },
     {
       "icon_id": "43448335",

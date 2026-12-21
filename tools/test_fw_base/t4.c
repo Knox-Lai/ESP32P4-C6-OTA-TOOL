@@ -42,13 +42,17 @@ int main(int argc, char **argv)
     printf("真实清单：%d 条\n", n);
     fw_manifest_log(v, n);
 
-    ck("条目数 36（11 个产品里带 version 的模块对象）", n == 36);
+    /* 白名单只关心三款产品；其余产品的模块对象解析仍保留，flat 产品不合成 */
     ck("colorscaping = 6 个模块", count_product(v, n, "colorscaping") == 6);
     ck("ventrix = 10 个模块", count_product(v, n, "ventrix") == 10);
-    ck("fan_g4 = 3 个（另一个 S3 桶的产品也解析）", count_product(v, n, "fan_g4") == 3);
-    ck("gen2fan 出 0 条（产品下直接是字段）", count_product(v, n, "gen2fan") == 0);
-    ck("gen3fan 出 0 条（flat + remotes 数组）", count_product(v, n, "gen3fan") == 0);
-    ck("uvcfan 出 0 条", count_product(v, n, "uvcfan") == 0);
+    ck("WAC Home（清单 sls）的网关模块能解析到 wachome",
+       fw_manifest_find(v, n, "sls", "sls_gateway_host") != NULL &&
+       fw_manifest_find(v, n, "sls", "sls_gateway_linux") != NULL &&
+       count_product(v, n, "wachome") > 0);
+    ck("gen2fan / gen3fan / uvcfan 不合成条目",
+       count_product(v, n, "gen2fan") == 0 &&
+       count_product(v, n, "gen3fan") == 0 &&
+       count_product(v, n, "uvcfan") == 0);
 
     const fw_mf_item_t *d  = fw_manifest_find(v, n, "ventrix", "dcm");
     const fw_mf_item_t *d2 = fw_manifest_find(v, n, "ventrix", "dcm2");

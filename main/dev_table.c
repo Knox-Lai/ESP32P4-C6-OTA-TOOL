@@ -134,12 +134,12 @@ static int expire_locked(uint32_t now_ms)
         }
 
         if (s_table[i].identified) {
-            ESP_LOGW(TAG, "设备离线 %u s，移出设备表：%s（%s）",
+            ESP_LOGW(TAG, "设备离线后 %u s 未恢复，移出设备表：%s（%s）",
                      (unsigned)(APP_DEV_OFFLINE_TTL_MS / 1000u),
                      dev_mac_str(s_table[i].mac),
                      s_table[i].hostname[0] ? s_table[i].hostname : "未命名");
         } else {
-            ESP_LOGI(TAG, "离线 %u s，移出设备表：%08" PRIx32 "（非 OTA 设备）",
+            ESP_LOGI(TAG, "离线后 %u s 未恢复，移出设备表：%08" PRIx32 "（非 OTA 设备）",
                      (unsigned)(APP_DEV_OFFLINE_TTL_MS / 1000u), s_table[i].ip);
         }
         memset(&s_table[i], 0, sizeof(s_table[i]));
@@ -167,7 +167,8 @@ static void refresh_online_locked(uint32_t now_ms)
             continue;
         }
         bool was = s_table[i].online;
-        s_table[i].online = (s_table[i].miss < APP_DEV_OFFLINE_MISS);
+        s_table[i].online = (s_table[i].miss < APP_DEV_OFFLINE_MISS) ||
+                            ((int32_t)(s_table[i].grace_until_ms - now_ms) > 0);
         if (was == s_table[i].online) {
             continue;
         }
@@ -327,18 +328,30 @@ dev_entry_t *dev_table_upsert_lease(const uint8_t mac[6], uint32_t ip_net, const
     if (mac) {
         memcpy(e->mac, mac, 6);
     }
+    const bool was_online = e->online;
     e->ip = ip_net;
     e->online = true;
     e->offline_since_ms = 0;   /* 租约回来 = 又在线，清掉淘汰计时钟 */
     e->miss = 0;
     if (hostname && hostname[0]) {
-        strncpy(e->hostname, hostname, sizeof(e->hostname) - 1);
-        e->hostname[sizeof(e->hostname) - 1] = '\0';
+        /* 名字优先级（高→低）：deviceName > mDNS 实例名 > DHCP 主机名 > 默认名。
+         * 租约事件不覆盖已有名字：DHCP 续租/重连回调比识别晚到很常见，
+         * 之前无条件 strncpy 会把设备自报的 deviceName 冲成 DHCP 主机名；
+         * 只有空名（或占位 "-"）时才用租约主机名填。 */
+        if (e->hostname[0] == '\0' || strcmp(e->hostname, "-") == 0) {
+            strncpy(e->hostname, hostname, sizeof(e->hostname) - 1);
+            e->hostname[sizeof(e->hostname) - 1] = '\0';
+        }
     }
     e->next_poll_ms = 0;   /* 立刻探测一次 */
     /* 租约事件说明这台设备刚在网络上出现过，算一次"收到消息"：
      * 不写的话新建槽的 last_seen 是 0，淘汰逻辑会一直跳过它。 */
     e->last_seen_ms = tbl_now_ms();
+    /* DHCP 租约同样比 httpd 先到：刚租到地址/重新插回时给一段启动宽限，
+     * 避免 httpd 就绪前 TCP 单次失败把它立刻判离线（与 mDNS 兜底同一套）。 */
+    if (!was_online) {
+        e->grace_until_ms = e->last_seen_ms + APP_IDENTIFY_GRACE_MS;
+    }
     s_gen++;
 
     unlock();
@@ -376,12 +389,15 @@ void dev_table_apply_identity(dev_entry_t *e, const dev_identity_t *id, uint32_t
     /* 身份变了 = 换了设备（IP 被别人抢走），清掉旧身份重新填 */
     if (e->identified && memcmp(e->id.uid, id->uid, DEV_UID_LEN) != 0) {
         ESP_LOGW(TAG, "IP %08" PRIx32 " 上的设备已更换（UID 变化），刷新身份", e->ip);
+        /* 旧设备的 /device 完整读取结果作废：换设备后快速轮必须重新读一次 */
+        e->rest_full = false;
     }
     e->id = *id;
     e->model_id = dev_model_match(id->model);   /* 只算一次，UI/匹配都用它 */
     e->identified = true;
     e->online = true;
     e->offline_since_ms = 0;   /* 复活：淘汰的计时钟清零 */
+    e->grace_until_ms = 0;     /* 有完整身份/设备信息了，不再需要启动宽限 */
     e->miss = 0;
     e->next_poll_ms = 0;   /* 从离线状态复活时，立刻恢复高频心跳 */
     e->last_seen_ms = now_ms;
@@ -389,6 +405,46 @@ void dev_table_apply_identity(dev_entry_t *e, const dev_identity_t *id, uint32_t
         e->first_seen_ms = now_ms;
     }
     s_gen++;
+    unlock();
+}
+
+void dev_table_mdns_present(dev_entry_t *e, uint32_t now_ms, bool grant_grace)
+{
+    if (e == NULL) {
+        return;
+    }
+
+    lock();
+    const bool was_online = e->online;
+    if (!was_online) {
+        e->online = true;
+        e->offline_since_ms = 0;
+        e->miss = 0;
+        e->next_poll_ms = 0;
+        s_gen++;
+    } else if (e->miss != 0) {
+        /* 在线设备收到真实 mDNS 应答：证明它还活着，清掉 HTTP 忙期间的
+         * TCP 判活失败累计，避免慢 httpd 被误判离线（Ventrix 反复掉线）。 */
+        e->miss = 0;
+    }
+    if (grant_grace || !was_online) {
+        e->grace_until_ms = now_ms + APP_IDENTIFY_GRACE_MS;
+    }
+    e->last_seen_ms = now_ms;
+    unlock();
+}
+
+void dev_table_note_http_slow(dev_entry_t *e, uint32_t now_ms)
+{
+    if (e == NULL) {
+        return;
+    }
+
+    lock();
+    const uint32_t until = now_ms + APP_HTTP_SLOW_GRACE_MS;
+    if ((int32_t)(until - e->grace_until_ms) > 0) {
+        e->grace_until_ms = until;
+    }
     unlock();
 }
 
@@ -419,6 +475,10 @@ void dev_table_apply_rest_extra(dev_entry_t *e, const dev_rest_extra_t *x)
         strncpy(e->scm_ver_raw, x->scm_ver_raw, sizeof(e->scm_ver_raw) - 1);
         e->scm_ver_raw[sizeof(e->scm_ver_raw) - 1] = '\0';
     }
+    if (x->host_ver != NULL) {
+        strncpy(e->host_ver, x->host_ver, sizeof(e->host_ver) - 1);
+        e->host_ver[sizeof(e->host_ver) - 1] = '\0';
+    }
     if (x->ap_mac != NULL) {
         memcpy(e->ap_mac, x->ap_mac, sizeof(e->ap_mac));
     }
@@ -432,6 +492,9 @@ void dev_table_apply_rest_extra(dev_entry_t *e, const dev_rest_extra_t *x)
     if (x->rest_ver != NULL) {
         strncpy(e->rest_ver, x->rest_ver, sizeof(e->rest_ver) - 1);
         e->rest_ver[sizeof(e->rest_ver) - 1] = '\0';
+    }
+    if (x->service_port > 0 && x->service_port <= 0xFFFF) {
+        e->service_port = (uint16_t)x->service_port;
     }
     unlock();
 }
@@ -473,6 +536,16 @@ void dev_table_mark_mod_ver_asked(dev_entry_t *e)
     unlock();
 }
 
+void dev_table_mark_rest_full(dev_entry_t *e)
+{
+    if (e == NULL) {
+        return;
+    }
+    lock();
+    e->rest_full = true;
+    unlock();
+}
+
 bool dev_table_mod_ver_tried(dev_entry_t *e, bool got)
 {
     if (e == NULL) {
@@ -505,13 +578,9 @@ void dev_table_invalidate_mod_ver(dev_entry_t *e)
     unlock();
 }
 
-void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms)
+/* 调用前必须已持锁。note_miss / note_identify_miss 共用这一段。 */
+static void note_miss_locked(dev_entry_t *e, uint32_t now_ms)
 {
-    if (e == NULL) {
-        return;
-    }
-
-    lock();
     if (e->miss < 0xFF) {
         e->miss++;
     }
@@ -520,9 +589,17 @@ void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms)
      * 真设备的 DHCP 租约一到就会触发一次立刻探测，而那一刻 httpd 可能还没起来
      * （尤其刚重启时）。APP_DEV_OFFLINE_MISS=1 之下，这一次失败就会判离线、
      * 20 s 后删条目 —— 设备页会"闪一下又回来"。
-     * PC 不受影响：它进表 60 s 后才有第一轮探测，那时早过了宽限期。 */
-    const bool grace = !e->identified &&
-                       (uint32_t)(now_ms - e->last_seen_ms) < 15000u;
+     * PC 不受影响：它也会被立即探一次，但每次失败都记 miss，宽限期一过就
+     * 置离线，20 s 后照样被淘汰。 */
+    /* 两段宽限，都只在"设备刚出现、httpd 还没就绪"的窗口内生效：
+     *   - 未识别条目：进表 APP_IDENTIFY_GRACE_MS 内不判离线；
+     *   - mDNS 兜底识别的条目：mDNS 先响应、httpd 晚几秒才起（真机实测 10 s+），
+     *     宽限期内 probe_alive 的 TCP 单次失败不转离线，否则会被 5 s TTL
+     *     移出表再被 mDNS 加回来，界面反复掉线。 */
+    const bool unid_grace = !e->identified &&
+                            (uint32_t)(now_ms - e->last_seen_ms) < APP_IDENTIFY_GRACE_MS;
+    const bool mdns_grace = (int32_t)(e->grace_until_ms - now_ms) > 0;
+    const bool grace = unid_grace || mdns_grace;
 
     if (e->online && !grace && e->miss >= APP_DEV_OFFLINE_MISS) {
         e->online = false;
@@ -537,6 +614,46 @@ void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms)
                      e->ip, APP_OFFLINE_PROBE_MS / 1000);
         }
     }
+}
+
+void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms)
+{
+    if (e == NULL) {
+        return;
+    }
+
+    lock();
+    note_miss_locked(e, now_ms);
+    unlock();
+}
+
+void dev_table_note_alive(dev_entry_t *e, uint32_t now_ms)
+{
+    if (e == NULL) {
+        return;
+    }
+
+    lock();
+    e->last_seen_ms = now_ms;
+    e->miss = 0;
+    unlock();
+}
+
+void dev_table_note_identify_miss(dev_entry_t *e, uint32_t now_ms)
+{
+    if (e == NULL) {
+        return;
+    }
+
+    lock();
+    note_miss_locked(e, now_ms);
+    /* 重探排期（见头文件注释）。宽限期内 miss 虽在涨但 online 仍为 true，
+     * 所以按 miss 档位走快慢档；判离线后一律 8 s 等复活。 */
+    const uint32_t iv = e->online
+        ? ((e->miss < APP_IDENTIFY_FAST_TRIES) ? APP_IDENTIFY_RETRY_MS
+                                               : APP_IDENTIFY_SLOW_MS)
+        : APP_OFFLINE_PROBE_MS;
+    e->next_poll_ms = now_ms + iv;
     unlock();
 }
 
@@ -587,6 +704,51 @@ int dev_table_expire(uint32_t now_ms)
     return n;
 }
 
+/* ---- 快照排序：产品分组 → IPv4 地址升序 ---------------------------- */
+/*
+ * 分组顺序与 prod_cfg.c 的产品表一致：ColorScaping → WAC Home → Ventrix，
+ * 未识别条目（以及白名单外型号）排最后。组内按 IP 的 a.b.c.d 数值升序。
+ * 只在快照里排，不动 s_table 槽位：设备表的查找/复用逻辑全按槽位，
+ * 排序放到表里会打乱 alloc 回收等行为的稳定预期。
+ */
+static int entry_rank(const dev_entry_t *e)
+{
+    if (!e->used || !e->identified) {
+        return 3;
+    }
+    switch (e->model_id) {
+    case FW_MODEL_CS_XFMR: return 0;   /* ColorScaping */
+    case FW_MODEL_WAC_GW:  return 1;   /* WAC Home */
+    case FW_MODEL_VENTRIX: return 2;   /* Ventrix */
+    default:               return 3;   /* UNKNOWN / 白名单外型号 */
+    }
+}
+
+/* ip 是网络字节序：内存里首字节是 a（ESP32 小端下位于最低 8 位）。
+ * 先把 a 折到高位，比较结果才等于人读的 192.168.1.2 < 192.168.1.10。 */
+static uint32_t ip_sort_key(uint32_t ip_net)
+{
+    return ((ip_net & 0x000000FFu) << 24) |
+           ((ip_net & 0x0000FF00u) << 8)  |
+           ((ip_net & 0x00FF0000u) >> 8)  |
+           ((ip_net & 0xFF000000u) >> 24);
+}
+
+static bool entry_before(const dev_entry_t *a, const dev_entry_t *b)
+{
+    const int ra = entry_rank(a);
+    const int rb = entry_rank(b);
+    if (ra != rb) {
+        return ra < rb;
+    }
+    const uint32_t ka = ip_sort_key(a->ip);
+    const uint32_t kb = ip_sort_key(b->ip);
+    if (ka != kb) {
+        return ka < kb;
+    }
+    return false;   /* 相等：插入排序保持原槽位先后（稳定） */
+}
+
 int dev_table_snapshot(dev_entry_t *out, int max)
 {
     int n = 0;
@@ -600,6 +762,17 @@ int dev_table_snapshot(dev_entry_t *out, int max)
         }
     }
     unlock();
+
+    /* 槽位最多 APP_DEV_MAX(16) 个，插入排序足够且稳定 */
+    for (int i = 1; i < n; i++) {
+        const dev_entry_t key = out[i];
+        int j = i - 1;
+        while (j >= 0 && entry_before(&key, &out[j])) {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = key;
+    }
     return n;
 }
 

@@ -3,6 +3,7 @@ idf_component_register(
     SRCS "app_main.c"
          "bsp_display.c"
          "bsp_sdcard.c"
+         "disc_cfg.c"
          "dev_discovery.c"
          "dev_model.c"
          "dev_rest.c"
@@ -17,9 +18,12 @@ idf_component_register(
          "fw_sync.c"
          "fw_dl.c"
          "i18n.c"
-         "net_dhcps.c"
+         "net_dhcps.c"      # IP Scan 模式：以太网静态地址 + 直连 lwIP dhcpserver
          "net_eth.c"
+         "net_iface.c"      # 发现/升级出口选择：ETH 优先、WiFi STA 兜底
          "net_wifi.c"
+         "prod_cfg.c"
+         "sp_record.c"      # 特殊版本：已刷写包记录（避免重复升级）
          "ota_frame.c"
          "ota_plan.c"
          "ota_sched.c"
@@ -44,6 +48,7 @@ idf_component_register(
          "fonts/ui_font_en_34.c"
          "fonts/ui_icon_40.c"
          "fonts/ui_icon_24.c"
+         "fonts/ui_icon_96.c"
     INCLUDE_DIRS "."
     # 依赖必须写全，否则链接期才报 undefined reference。
     #   esp_eth        : EMAC 驱动、netif glue、ioctl

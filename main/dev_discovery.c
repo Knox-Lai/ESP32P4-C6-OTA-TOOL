@@ -120,9 +120,9 @@ static uint32_t on_poll_due(const dev_entry_t *e, uint32_t now)
         return e->online ? APP_POLL_INTERVAL_MS : APP_OFFLINE_PROBE_MS;
     }
 
-    /* 未识别：1 s 快探 3 次，之后 10 s 慢探。
+    /* 未识别：1 s 快探 APP_IDENTIFY_FAST_TRIES 次，之后 10 s 慢探。
      * 快档用于抓"设备刚拿到租约、UDP 服务已起来"的常见场景；
-     * 慢档避免对 PC / 非 OTA 设备持续刷包（miss 在此前已累加到 ≥3）。 */
+     * 慢档避免对 PC / 非 OTA 设备持续刷包（miss 在此前已累加到 ≥ 快探次数）。 */
     return (e->miss < APP_IDENTIFY_FAST_TRIES) ? APP_IDENTIFY_RETRY_MS
                                                : APP_IDENTIFY_SLOW_MS;
 }
@@ -270,10 +270,10 @@ static void poll_task(void *arg)
 
         /* 兜底广播：覆盖静态 IP 设备、以及工具重启后租约表为空的情况 */
         if (now - last_bcast >= APP_DISCOVER_BROADCAST_MS) {
-            send_frame(ESP_IP4TOADDR(APP_NET_A, APP_NET_B, APP_NET_C, 255),
+            send_frame(ESP_IP4TOADDR(255, 255, 255, 255),
                        OTA_CMD_DISCOVER, NULL, 0);
             last_bcast = now;
-            ESP_LOGD(TAG, "广播 DISCOVER -> %d.%d.%d.255", APP_NET_A, APP_NET_B, APP_NET_C);
+            ESP_LOGD(TAG, "广播 DISCOVER -> 255.255.255.255");
         }
     }
 }
@@ -283,29 +283,40 @@ static void poll_task(void *arg)
 /* DHCP 租约事件：被动发现的主入口                                      */
 /* ------------------------------------------------------------------ */
 
+void dev_discovery_handle_lease(uint32_t ip_net, const uint8_t mac[6], const char *hostname)
+{
+    dev_entry_t *entry = dev_table_upsert_lease(mac, ip_net, hostname != NULL ? hostname : "");
+    if (entry == NULL) {
+        return;
+    }
+
+    ESP_LOGI(TAG, "租约入表：%d.%d.%d.%d  %s  host='%s'，立即探测身份",
+             (int)(ip_net & 0xFF), (int)((ip_net >> 8) & 0xFF),
+             (int)((ip_net >> 16) & 0xFF), (int)((ip_net >> 24) & 0xFF),
+             dev_mac_str(mac), hostname != NULL ? hostname : "");
+    /* next_poll_ms 已被置 0，poll 任务下一拍（≤500 ms）就会发 QUERY_INFO */
+
+#if APP_DISC_REST
+    /* REST 通道：租约入表已把 next_poll_ms 置 0，probe_unknown 下一拍
+     * （≤200 ms）就会直接 POST /device 问身份，不需要再触发整 /24 扫描
+     * （IP Scan 一轮列 254 个地址要十几秒，会把这台刚拿到地址的设备拖在后面）。
+     * 只续一下宽限期，避免判空缓存挡住刚上线的地址。 */
+    dev_rest_lease_kick();
+#endif
+}
+
 static void on_dhcp_lease(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
+    (void)arg;
+    (void)base;
+    (void)id;
     const ip_event_assigned_ip_to_client_t *e = (const ip_event_assigned_ip_to_client_t *)data;
 
     char host[sizeof(e->hostname) + 1];
     memcpy(host, e->hostname, sizeof(e->hostname));
     host[sizeof(e->hostname)] = '\0';
 
-    dev_entry_t *entry = dev_table_upsert_lease(e->mac, e->ip.addr, host);
-    if (entry == NULL) {
-        return;
-    }
-
-    ESP_LOGI(TAG, "租约入表：%d.%d.%d.%d  %s  host='%s'，立即探测身份",
-             IP4_OCTETS(e->ip.addr), dev_mac_str(e->mac), host);
-    /* next_poll_ms 已被置 0，poll 任务下一拍（≤500 ms）就会发 QUERY_INFO */
-
-#if APP_DISC_REST
-    /* REST 通道有自己的 30 s 扫描 / 60 s 兜底周期。租约刚下来这一刻
-     * 设备 IP 已经确定，是唯一能"立刻"认出它的时机 —— 不踢一下，
-     * 插上设备后要干等半分钟界面上才有反应。 */
-    dev_rest_scan_now();
-#endif
+    dev_discovery_handle_lease(e->ip.addr, e->mac, host);
 }
 
 /* ------------------------------------------------------------------ */
@@ -400,10 +411,9 @@ void dev_discovery_broadcast_now(void)
         return;
     }
 
-    send_frame(ESP_IP4TOADDR(APP_NET_A, APP_NET_B, APP_NET_C, 255),
+    send_frame(ESP_IP4TOADDR(255, 255, 255, 255),
                OTA_CMD_DISCOVER, NULL, 0);
-    ESP_LOGI(TAG, "已广播 DISCOVER 到 %d.%d.%d.255:%d",
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_DISCOVERY_PORT);
+    ESP_LOGI(TAG, "已广播 DISCOVER 到 255.255.255.255:%d", APP_DISCOVERY_PORT);
 #endif
 }
 

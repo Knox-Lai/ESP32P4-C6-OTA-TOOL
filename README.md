@@ -1,24 +1,26 @@
 # ESP32-P4 Ethernet OTA 工具 —— 固件工程
 
-**版本 v1.0.2**（唯一来源：`main/app_info.h` 的 `APP_VERSION`，界面关于页、设备网页、
+**版本 v1.4**（唯一来源：`main/app_info.h` 的 `APP_VERSION`，界面关于页、设备网页、
 产物文件名三处都从这里派生）
 
-一台带 1024×600 MIPI 屏的掌上工具：网口做 DHCP Server，自动发现同链路上的
-colorscaping 灯具，按芯片（IOTM / SCM / DMX / ELV / PANEL）从 TF 卡挑包、
-逐个 Basic OTA 下发，并用**回读版本**确认真升级成功了才报成功。
+一台带 1024×600 MIPI 屏的掌上工具：以太网做 **DHCP Client**（与设备同挂在路由器下），
+自动发现同局域网里的 ColorScaping / WAC Home / Ventrix 设备（mDNS 为主、IP Scan 回退），
+按产品模块表从 TF 卡挑包、逐个 Basic OTA 下发，并用 **回读版本**确认真升级成功了才报成功。
 
-v1.0.2 已实现：
+v1.4 已实现：
 
 | 能力 | 入口 |
 |---|---|
-| 设备自动发现（mDNS + `POST /device` + DHCP 租约兜底） | 主页设备计数 / 设备页 |
+| 设备自动发现（mDNS 查询 `_easylink._tcp` + `POST /device`；可切 IP Scan 回退） | 主页设备计数 / 设备页 |
+| 设置 → 设备发现：Discovery Mode（mDNS / IP Scan）、Auto Scan 开关、立即扫描与诊断 | 设置 → 设备发现 |
 | 五颗芯片版本读取（`/device`、`/fixture action 3`、`/dmx action 6`） | 设备详情页 |
 | TF 卡三层固件库 `firmware/<product>/<module>/*.bin` 扫描与挑包 | 升级页 |
-| 进页面询问"拉取线上最新固件 / 使用本地固件"（离线也能升） | 升级页弹窗 |
+| 设置 → 固件更新：ColorScaping / WAC Home / Ventrix 产品切换，检查清单时间与缺件数，按产品模块表展示「线上版本 vs 卡上版本」对比表，一键只下载真正需更新的固件并删除旧版本文件（升级页不弹窗） | 设置 → 固件更新 |
+| 设置页布局：通用（亮度/语言）· 固件（固件更新 → 升级模式）· 网络（WiFi/设备发现）· 关于，整页可纵向滚动；固件更新行右侧联网拉清单显示「有 N 个可更新 / 已是最新」，无有效网络或特殊版本显示 `-` | 设置 |
 | 运行版本 / 卡上版本 / 线上目标三方比对 → 五模块自动计划队列 | 升级页五行队列 · 串口 `plan` |
 | 卡上缺件按需补下（.tmp + MD5 + rename，只下本机缺的那几颗） | 升级页「下载固件」 |
 | 按 `PANEL → ELV → DMX → SCM → IOTM` 自动执行 + 整轮回读确认 | 升级页「这台」 |
-| 多设备批量升级：每台一个队列，单路 POST，一台等重启时先发下一台 | 升级页「全部 N 台」· 串口 `plan all` |
+| 多设备批量升级：每台一个队列，最多 4 路并发发送（同台仍逐颗串行） | 升级页「全部 N 台」· 串口 `plan all` |
 | 失败隔离：单台失败只暂停该台，其余继续；取消后重跑即恢复 | 升级页「取消」· `plan stop` |
 | 串口命令行（`dev` / `status` / `fwcat` / `fwsync` / `fwget` / `plan` / `dns`） | UART 调试口 |
 | 本机自升级（网页上传 .bin，A/B 双槽） | 设置 → 关于 → 固件升级 |
@@ -36,15 +38,16 @@ firmware/
 └── main/
     ├── CMakeLists.txt
     ├── idf_component.yml     # espressif/ip101（PHY 驱动）+ lvgl + esp-tls
-    ├── app_config.h          # 所有可调参数：引脚 / 网段 / 地址池 / 发现周期 / 超时
+    ├── app_config.h          # 所有可调参数：引脚 / 发现周期与超时 / 扫描并发 / 超时
     ├── app_info.h            # 工具名 + APP_VERSION（唯一版本出处）
     │
-    ├── net_eth.c/.h          # EMAC + IP101 + esp_netif 装配（静态 192.168.31.1）
-    ├── net_dhcps.c/.h        # DHCP Server + 启动自检 + 租约日志
+    ├── net_eth.c/.h          # EMAC + IP101 + esp_netif 装配（if_key=ETH_DEF，DHCP Client）
+    ├── net_dhcps.c/.h        # IP Scan 模式：直接调 lwIP dhcpserver（启动/停止/租约回调）
     ├── net_wifi.c/.h         # C6 侧 WiFi STA（只做外网出口，供清单/固件下载）
     │
     ├── dev_table.c/.h        # 设备表（16 槽）+ 身份/模块版本字段
-    ├── dev_rest.c/.h         # REST 发现：mDNS + POST /device + controller 模组版本
+    ├── disc_cfg.c/.h         # 设备发现配置：Discovery Mode / Auto Scan（NVS namespace "disc"）
+    ├── dev_rest.c/.h         # 发现与 REST：mDNS（PTR/SRV/TXT/A）+ IP Scan + POST /device
     ├── dev_model.c/.h        # 型号显示名归一
     ├── dev_discovery.c/.h    # 私有 UDP 发现（默认关闭，仅自家从机/模拟器）
     │
@@ -98,6 +101,17 @@ cd E:\ESP32P4\ESP32P4-colorscaping\firmware
 .\build.bat -Flash          # 编译 + 烧写 + 串口监视 (COM69)
 .\build.bat -Flash -Port COM12
 ```
+
+> **增量编译**：`build.ps1` 固定使用 ESP-IDF 自带的 ninja
+> （`C:\Espressif\tools\ninja\1.12.1\ninja.exe`，写 `build/.ninja_log` v6），
+> 并保证 `build/CMakeCache.txt` 的 `CMAKE_MAKE_PROGRAM` 指向它；随后直接执行
+> `ninja -C build`，只编译改动过的文件。
+> 原因是本机还有一套 MSYS ninja 1.13.2（`D:\msys64\ucrt64\bin\ninja.exe`，写 v7）：
+> 两版互相读到对方的 `.ninja_log` 会报 `build log version is too old/new; starting over`，
+> 丢掉全部历史记录、把 2000+ 个目标全部重编。VS Code 的 ESP-IDF 插件点“编译”
+> 走的是 IDF 环境（1.12.1），所以脚本这边也必须统一到 1.12.1，否则交替执行就会全量。
+> Git Bash 里如果手动跑 `ninja`，请用
+> `/c/Espressif/tools/ninja/1.12.1/ninja.exe -C build`，不要用系统 PATH 里的 1.13.2。
 
 > **为什么用 `build.bat` 而不是直接 `.\build.ps1`**：本机 PowerShell 执行策略是 Restricted，
 > 直接跑 `.ps1` 会报 “禁止运行脚本”，连 IDF 激活脚本都 dot-source 不了。
@@ -241,7 +255,7 @@ C6 上跑的是 esp_hosted 2.3.2 的 slave 固件（host 侧组件 3.0.10，版�
    `http://192.168.4.1`；
 4. 页面右上角可切中英文，选 `.bin`，点「Upload and install / 上传并升级」；
    选中后虚线框会变成实线框，里面直接显示**文件名 + 大小**，再点一次可换文件；
-   **文件名必须是 `<工程名>_v<主>.<次>.<修订>.bin`**（如 `esp32p4_otatool_v1.0.2.bin`），
+   **文件名必须是 `<工程名>_v<主>.<次>[.<修订>].bin`**（如 `esp32p4_otatool_v1.4.bin`），
    不合规会弹窗说明并清空选择，按钮保持禁用；
    选中的固件**版本与当前相同或更旧**时会再弹一次确认框（可取消，也可「仍要升级」，
    继续后框体变橙色并标注版本差）；
@@ -281,7 +295,7 @@ C6 上跑的是 esp_hosted 2.3.2 的 slave 固件（host 侧组件 3.0.10，版�
 
 ```bash
 # 上传 build/ 下带版本号的那份（版本号取自 main/app_info.h 的 APP_VERSION）
-curl --data-binary @build/esp32p4_otatool_v1.0.2.bin http://192.168.4.1/upload
+curl --data-binary @build/esp32p4_otatool_v1.4.bin http://192.168.4.1/upload
 ```
 
 `idf.py build` 会同时产出两份内容相同的 app 镜像：`build/esp32p4_otatool.bin`
@@ -292,36 +306,60 @@ curl --data-binary @build/esp32p4_otatool_v1.0.2.bin http://192.168.4.1/upload
 slave 固件没编进 AP 模式（`esp_wifi_set_mode(WIFI_APSTA)` 返回 `ESP_ERR_NOT_SUPPORTED`），
 这种情况只能改用网线 + 现有以太网升级通道。
 
-## 设备发现（REST / mDNS，默认通道）
+## 设备发现（mDNS 为主 + IP Scan 回退）
 
-真设备（`systemType` = `strut` / `colorscaping` / `gen3fan`）跑的是
-WAC IoT Unified REST（`docs/IoT_Interface.docx`），发现和读身份都按它的规范来：
+按 `docs/mdns_device_discovery_development_plan.md` 实现。工具以太网为 **DHCP Client**
+（netif key `ETH_DEF`，由路由器分配地址）；WiFi STA 既做出网通道（拉清单 / 下固件），
+也支持作为发现/升级通道：**工具不插网线、只连路由器 WiFi，设备也挂在路由器上时，
+mDNS 查询和 `/device`、`/ota` 请求会按目标 IP 自动走 WiFi STA**。出口选择由
+`net_iface.c` 统一处理（目标在本机哪个接口的网段就绑哪个接口，优先以太网、其次
+WiFi STA），避免多网卡同网段时请求从错误接口出去。
 
 ```
-mDNS 查 _easylink._tcp  →  hostname / port(443) / TXT(Protocol, MAC, Firmware Ver)
-        ↓ mdns_query_a
-      IPv4
-        ↓ POST /device  {"query":true}  Content-Type: application/json
-   200 + {"result":"0", "systemType":..., "iotmVer":..., ...}
-        ↓
-   dev_table（按 staMac / IP 合并）
+mDNS 查 _easylink._tcp.local（PTR/SRV/TXT/A，3 s 收集窗口）
+   → 实例名 / hostname / port / TXT(Firmware Ver, Protocol, Protocol Ver, MAC)
+   → 按 IP + MAC 去重，Protocol 前缀 com.waclighting*
+   → SRV 端口存入设备表 service_port（实际通信仍固定 80，真机实测 443 不通）
+   → POST /device {"query":true} → 落表（TXT MAC 与 staMac 不一致时记异常、不合并）
+   → /device 读不到时用 mDNS/TXT 兜底（实例名前缀 → 型号、Firmware Ver → IOTM 版本）
 ```
 
-- 重扫 30 s 一次（`APP_REST_SCAN_MS`），已识别设备 8 s 重读一次 `/device` 当心跳
-  （`APP_REST_POLL_MS`），1 次失败即判离线（`APP_DEV_OFFLINE_MISS`）。任务起来 1 s 后先各跑一轮，
-  不等满一个周期。
-- **`query` 必须发布尔 `true`**。文档把 `query` 标成 `Any` 并说 "the value will not
-  be used"，但真机固件做了类型校验：`{"query":1}` 会回
-  `{"result":"-100","status":"expect boolean value of [true] as only valid input"}`，
-  `{"query":true}` 才返回完整信息。文档此处与实现不一致，以实测为准。
-- 端口先按 mDNS 广告的 443 走 HTTPS，失败再退 80 —— 文档 `591` 行写 HTTP 80、
-  `594` 行 mDNS 又广告 443，两处自相矛盾，只能实测。设备用自签证书，
-  代码里关掉了证书链与 CN 校验。
-- TXT 里的 `Protocol` 只做前缀校验（`com.waclighting*`）。文档写死 `com.waclighting.strut`，
-  但同一套 easylink 服务也用在 colorscaping 上，卡太死会把真设备挡在门外。
-- `/device` 读不到（连不上 / 非 200 / 字段对不上）时，用 mDNS 自身信息兜底认设备：
-  实例名前缀 → 型号、TXT `Firmware Ver` → IOTM 版本、TXT `MAC` → MAC。
-  已经识别过的条目不覆盖，避免心跳偶发超时把详细数据冲掉。
+**设置 → 设备发现（`APP_DISC`）**
+
+| 设置项 | 说明 |
+|---|---|
+| Discovery Mode | `mDNS`（默认，图标 e697）/ `IP Scan`（图标 e694 DHCP）单选，切换后由独立任务重配网卡（有 DHCP 地址只换扫描方式；无地址进入静态地址 + DHCP Server）、清旧判空缓存并立刻按新方式重扫，无需重启。**IP Scan 任何时候都可选** |
+| DHCP Address | 发现方式卡内的子行（缩进 42、小字、无图标），**两种模式下始终显示**：右侧显示本机当前实际 IPv4（以太网优先、其次 WiFi STA，mDNS 模式下也能看到路由器分配给主机的地址）；都无地址时显示静态回退地址（默认 `192.168.1.100`）。点击弹出 4 段 IPv4 输入框（点号分隔，每段 0–255，填满 3 位自动跳下一段），修改无 DHCP 地址时 IP Scan 使用的静态地址（/24 与 DHCP Server 网段）。存 NVS `disc` / `ip` |
+| Auto Scan | 开启 = 每 30 s 自动做一次完整重扫（`APP_REST_SCAN_MS`），mDNS 模式下另外每 500 ms 做一次 250 ms 短窗口快速探测（`APP_DISC_MDNS_FAST_MS` / `APP_DISC_MDNS_FAST_TIMEOUT_MS`，只更新设备表、不闪“扫描中…”；已在线且拿到完整 /device 信息的设备快速轮跳过 HTTP，新设备先 120 ms TCP 判活、80 未开时按 mDNS 入表并等下一轮快探补全 /device）；关闭 = 只在点"立即扫描"或切模式时扫 |
+| 发现状态 / 诊断 | 子页说明卡顶部显示：等待 IP（以太网或 WiFi）/ 扫描中… / 尚未扫描 / 未收到 mDNS 应答 / 已发现 N 台；下方提示 mDNS 组播失败时切 IP Scan |
+| 立即扫描（设备页） | 按钮在设备页（Devices）标题栏右侧，点一下按当前发现方式重扫一轮；扫描中按钮文字变为“扫描中…” |
+
+- 配置存 NVS（namespace `disc`，key `mode`/`auto`，`disc_cfg.c/.h`），改值先内存生效，
+  再由独立任务写盘（不把 nvs_commit 压在 LVGL 任务上）。
+- **IP Scan（工具当 DHCP Server）**：只在以太网 DHCP Client 没拿到地址时可用。
+  进入时停 DHCP Client → 把 IP Scan 地址（默认 `192.168.1.100`，可在子项里改）设为
+  本机静态 IP /24 → 在同一个以太网 netif 上直接调 lwIP `dhcpserver` 启动 DHCP Server
+  （`net_dhcps.c`，绕过 esp_netif 的 dhcps 封装；地址池由 lwIP 按服务器地址自动推导，
+  192.168.1.100 → .101~.200，最多 100 租约，租约 3600 s）；退出时停 Server 并恢复
+  DHCP Client。租约回调把设备入表并触发扫描。扫描按 IP Scan 地址所在 /24 做非阻塞
+  `connect(TCP 80)`（每批 8 路、超时 250 ms、`SO_BINDTODEVICE` 绑定以太网），通了的
+  再 `POST /device` 入表；判空缓存 60 s。不依赖 ICMP 与组播。
+  开机若保存的是 IP Scan，会先等 DHCP Client：拿到地址就切回 mDNS，链路起来 6 s
+  仍无地址才进入静态 + DHCP Server。
+- **全局 DNS 保护**：本工程 `CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF` 关闭，DNS 存在
+  lwIP 全局表。以太网 link up 时 glue 的 `action_connected` 会自动 `dhcpc_start(ETH)`，
+  以及 IP Scan 的 `set_ip_info` / 退出时 `dhcpc_start`，esp_netif 内部都会清空全局表；
+  直连设备时以太网拿不到新 DNS，就会出现 WiFi 已连接但域名解析 EAI_FAIL（固件更新失败）。
+  `net_wifi.c` 在 STA GOT_IP 时缓存路由器下发的 DNS，`net_eth.c` 在 ETH START / CONNECTED /
+  GOT_IP 及 IP Scan 进入/退出前后写回，`fw_sync.c` 解析前再兜底恢复一次并打印 DNS 诊断。
+- 已识别设备 8 s 重读一次 `/device` 当心跳（`APP_REST_POLL_MS`）；另有每 2 s 一次的轻量 TCP 80 判活（`APP_REST_ALIVE_MS`）专门抓拔线，2 次失败即判离线（`APP_DEV_OFFLINE_MISS=2`，约 4 s 判灰），离线超过 3 s（`APP_DEV_OFFLINE_TTL_MS=3000`）由 `dev_table_expire()` 清槽（复探间隔 `APP_OFFLINE_PROBE_MS=2000`，3 s 内可救回一次）。
+- 切换发现方式不依赖重启：`disc_apply_task` 独立任务完成网卡重配/落盘后调 `dev_rest_on_mode_change()`——清 IP Scan 60 s 判空缓存、置 20 s 宽限期（期间探测失败不写缓存），立刻整轮重扫；`net_eth_get_ip_info()/net_eth_has_dhcp_ip()` 在事件缓存未刷新时直接向 esp_netif 查当前 IPv4；DHCP 租约事件只调 `dev_rest_lease_kick()` 续宽限期（由 `probe_unknown` 直接识别），不再触发整 /24 重扫。
+- 升级期间（`fw_batch_busy()` / `ota_sched_busy()`）暂停扫描与心跳，避免和 OTA 抢 httpd。
+- **`query` 必须发布尔 `true`**（`{"query":1}` 真机会回 `result=-100`）。
+- `/device` 读不到时用 mDNS/TXT 兜底认设备；已识别条目不覆盖。
+- 旧静态网段 / 地址池（10.77.0.x）/ 租约事件入表已移除；DHCP Server 只在 IP Scan
+  模式按需临时启动（`net_dhcps.c`），mDNS 模式下以太网仍是 DHCP Client；
+  `dev_discovery.c` 的租约入表通过 `dev_discovery_handle_lease()` 同时服务两种来源。
 
 **字段映射（UI 只画 `/device` 真能返回的字段）**
 
@@ -400,7 +438,8 @@ PC 网卡设成**自动获取**，从 P4 拿到 `10.77.0.x` 再启动 —— P4 
 
 1. **升级已切到 `/ota`（Basic OTA）**，TCP 4011 + `.fwp` 那条私有通道停用（代码保留，默认关闭）。
    `/ota` 的 Module/Address 报文见「升级会话」一节。
-2. mDNS 依赖组播。以太网路径正常；**WiFi（C6 远程）路径未验证**。收不到组播时走兜底：
+2. mDNS 依赖组播。以太网和 WiFi STA（工具只连 WiFi、设备接路由器）路径都支持；
+   若路由器开了 AP 隔离/组播过滤仍可能收不到应答，此时走兜底：
    对"有 DHCP 租约但未识别"的 IP 直接 `POST /device`，80 和 443 都试，
    能绕开 mDNS 认出设备。触发时机有三个：开机 1 s 后第一轮、**每次 DHCP 新租约**
    （设备刚插上就能探）、以及每 60 s 的周期扫描。
@@ -491,22 +530,30 @@ I (xxx) dev_disc: 设备表：1 台
 I (xxx) dev_disc:   [0] 10.77.0.200 54:ee:75:a3:47:aa DG0431     ONLINE  model='P4-COLOR-4CH' hw=1.2 fw=1.0.3.12 4096KB
 ```
 
-拔掉设备后约 8 s（1 次心跳丢失，`APP_DEV_OFFLINE_MISS=1`）出现 `设备离线：...`，
-之后每 8 s 复探一次（`APP_OFFLINE_PROBE_MS`）；判离线满 20 s
+拔掉设备后约 2–3 s（轻量 TCP 判活失败，`APP_DEV_OFFLINE_MISS=1`）出现 `设备离线：...`，
+之后每 3 s 复探一次（`APP_OFFLINE_PROBE_MS`）；判离线满 5 s
 （`APP_DEV_OFFLINE_TTL_MS`）直接从设备表移除，设备页上不再显示这台 ——
 表只有 16 槽，挂着已关机的设备只会误导人。移除不影响复活：设备再上电时
-DHCP 租约 / mDNS / ANNOUNCE 都会让它重新进表（最多再等 30 s 的 mDNS 重扫）。
+DHCP 租约 / mDNS / ANNOUNCE 都会让它重新进表；mDNS + Auto Scan 下快速探测
+每 500 ms 一次（250 ms 窗口，与 IP Scan 的快探节奏对齐），设备 mDNS 就绪后
+约 1 s 内即可入表并补全 /device（完整扫描与兜底直探仍按原周期保底）。
+mDNS 结果若不在本机以太网网段（跨网段旧 A 记录，如 `192.168.1.121`）会直接忽略，避免 /device 超时阻塞其他设备识别。
 
-> 代价：设备**自己**重启超过 20 s（不在本工具发起的升级流程里）会先消失再回来，
+> 代价：设备**自己**重启超过 5 s（不在本工具发起的升级流程里）会先消失再回来，
 > 设备页会闪一下。本工具发起的升级不受影响 —— `ota_busy` 期间跳过心跳，不会判离线。
 
 > **正常现象（很重要，别当成故障）**：PC 自己不跑模拟器时，设备表里会出现一条
 > `无应答 / 仅 DHCP 租约，未响应发现协议` 的条目——那是 PC 的 DHCP 租约
 > （有 MAC、有 IP、有主机名），但 PC 上没人监听 UDP 4010。
 >
-> 它每 60 s 被兜底探一次（`APP_REST_PROBE_MS`），失败 1 次即置离线，
-> 再过 20 s 移出表；全程只打一条 INFO，不刷 W 级警告。
-> 真机（已识别）才打 `设备离线`（W 级）和 `移出设备表`。
+> 它进表后立刻被直探一次，失败按 1 s 快档 ×3 → 10 s 慢档重探；
+> 过 15 s 宽限期后失败 1 次即置离线，再过 20 s 移出表；全程只打一条 INFO，
+> 不刷 W 级警告。真机（已识别）才打 `设备离线`（W 级）和 `移出设备表`。
+>
+> 真设备"先拿到 DHCP 租约、几秒后 httpd 才起来"也是靠同一套快档兜住的：
+> 租约入表那一拍（≤500 ms）先直探（排在 mDNS 扫描之前），失败 1 s 后重探，
+> 不再等旧的 60 s 全局周期 —— 拔插后先显示 UNKNOWN 的时间从最长约 60 s
+> 降到 httpd 就绪后 ≤10 s（慢档间隔）。
 >
 > 在 PC 上启动 `ota_sim.py` 后，同一个槽会在 ≤5 s（下一次兜底广播 DISCOVER 的应答）内
 > 变成 `ONLINE` 并补全型号版本。
@@ -561,15 +608,19 @@ I (10342) app: link=UP 100M/full | ip=10.77.0.1 | dhcps=STARTED | lease=1 | heap
 | `APP_DISCOVERY_PORT` | 4010 | 设备发现 UDP 端口（私有通道，PC 模拟器必须一致） |
 | `APP_DEV_MAX` | 16 | 设备表槽位数（满了回收最久离线的槽） |
 | `APP_DISCOVER_BROADCAST_MS` | 5000 | 兜底广播周期 |
-| `APP_IDENTIFY_RETRY_MS` / `APP_IDENTIFY_FAST_TRIES` | 1000 / 3 | 未识别设备快探：1 s 一次，约 3 次 |
+| `APP_IDENTIFY_RETRY_MS` / `APP_IDENTIFY_FAST_TRIES` | 1000 / 15 | 未识别设备快探：1 s 一次，约 15 次（覆盖设备重启后 httpd 约 13 s 才就绪） |
 | `APP_IDENTIFY_SLOW_MS` | 10000 | 未识别设备慢探间隔（PC/非 OTA 设备走这档） |
 | `APP_POLL_INTERVAL_MS` | 5000 | UDP 心跳间隔 |
 | `APP_REST_POLL_MS` | 8000 | REST `/device` 轮询间隔（OTA 期间整体挂起） |
-| `APP_REST_SCAN_MS` | 30000 | mDNS 扫描周期 |
-| `APP_REST_PROBE_MS` | 60000 | 兜底探测周期（有租约但未识别的 IP） |
+| `APP_REST_ALIVE_MS` | 2000 | 轻量 TCP 80 判活周期（拔线快速检测，不读 /device） |
+| `APP_REST_SCAN_MS` | 30000 | mDNS 完整扫描周期 |
+| `APP_DISC_MDNS_FAST_MS` / `APP_DISC_MDNS_FAST_TIMEOUT_MS` | 200 / 500 | mDNS 快速探测周期与短窗口（加速拔插后重新识别；500 ms 覆盖 Avahi/WAC Home 的共享记录随机延迟） |
 | `APP_REST_HTTP_TIMEOUT_MS` | 3000 | REST 单次请求超时 |
-| `APP_DEV_OFFLINE_MISS` | 2 | 连续几次 REST 失败判离线 |
-| `APP_OFFLINE_PROBE_MS` | 30000 | 判离线后的降级复探间隔（复活通道） |
+| `APP_REST_QUICK_HTTP_TIMEOUT_MS` | 1200 | 快速探测轮里 `/device` 的短超时（慢 httpd 不堵住发现循环） |
+| `APP_HTTP_SLOW_GRACE_MS` | 8000 | `/device` 超时（TCP 可达、HTTP 慢）后的宽限：期间 TCP 判活失败不判离线，避免慢设备反复掉线 |
+| `APP_DEV_OFFLINE_MISS` | 2 | 连续几次 REST/TCP 判活失败判离线 |
+| `APP_OFFLINE_PROBE_MS` | 2000 | 判离线后的降级复探间隔（复活通道） |
+| `APP_DEV_OFFLINE_TTL_MS` | 3000 | 判离线后移出设备表的超时（3 s，原先 4 s） |
 | `APP_SHELL_TASK_STACK` | 24576 | 串口任务栈（`tinfl_decompressor` 占 11 KB，必须给足） |
 
 OTA 相关的超时不在这个文件：发送单次读写超时在 `fw_ota.h` 的 `FW_OTA_HTTP_TIMEOUT_MS`，
@@ -661,7 +712,7 @@ fw_batch: 批次结束：成功 1，已最新 0，失败 0，取消 0（共 1）
    池里写 100~150（51 个地址）也不会让你同时挂 51 台。
    已在 `sdkconfig.defaults` 调到 16，需要更多就继续调大。
 
-## v1.0.2 已知边界
+## v1.4 已知边界
 
 这几个都是**有意的取舍**，不是待修 bug：
 

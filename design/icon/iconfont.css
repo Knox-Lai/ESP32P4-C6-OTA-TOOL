@@ -1,6 +1,6 @@
 @font-face {
   font-family: "iconfont"; /* Project id  */
-  src: url('iconfont.ttf?t=1796867735103') format('truetype');
+  src: url('iconfont.ttf?t=1797556784843') format('truetype');
 }
 
 .iconfont {
@@ -17,6 +17,10 @@
 
 .icon-duoyuyan:before {
   content: "\e654";
+}
+
+.icon-buywebhostingstep1dns:before {
+  content: "\e697";
 }
 
 .icon-yunduantongbu:before {
@@ -95,8 +99,24 @@
   content: "\e69e";
 }
 
+.icon-shuangmoshiqiehuan:before {
+  content: "\e612";
+}
+
 .icon-setting:before {
   content: "\e6f0";
+}
+
+.icon-banbenqiehuan:before {
+  content: "\e668";
+}
+
+.icon-DHCP:before {
+  content: "\e694";
+}
+
+.icon-faxianshebei:before {
+  content: "\e60b";
 }
 
 .icon-a-wifixinhaoqiangdu1:before {

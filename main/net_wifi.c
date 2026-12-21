@@ -41,6 +41,8 @@
 #include "esp_wifi_default.h"   /* esp_netif_create_default_wifi_sta */
 #include "nvs.h"
 
+#include "lwip/sockets.h"   /* struct ifreq：net_wifi_fill_ifreq */
+
 #include "net_wifi.h"
 
 static const char *TAG = "wifi";
@@ -193,6 +195,93 @@ static volatile bool s_scanning = false;
  * 屏幕上一个都不显示"。所以一轮扫描只认第一个 SCAN_DONE，重复的直接丢掉。
  * 每次真正发起扫描（net_wifi_scan_start）都要清回 false。 */
 static volatile bool s_scan_done_seen = false;
+
+/* 最近一次 WiFi DHCP 下发的 DNS（全局表被以太网相关操作清空后用来恢复）。
+ * 只在 GOT_IP 事件和 net_wifi_dns_restore 里读写，都是单任务上下文。 */
+static esp_netif_dns_info_t s_dns_main;
+static esp_netif_dns_info_t s_dns_bk;
+static bool s_dns_main_ok = false;
+static bool s_dns_bk_ok   = false;
+
+static bool wifi_dns_valid(const esp_netif_dns_info_t *d)
+{
+    return d != NULL && d->ip.type == ESP_IPADDR_TYPE_V4 &&
+           d->ip.u_addr.ip4.addr != 0;
+}
+
+static void wifi_dns_capture(void)
+{
+    if (s_netif == NULL) {
+        return;
+    }
+    esp_netif_dns_info_t d;
+    memset(&d, 0, sizeof(d));
+    if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &d) == ESP_OK &&
+        wifi_dns_valid(&d)) {
+        s_dns_main = d;
+        s_dns_main_ok = true;
+    }
+    memset(&d, 0, sizeof(d));
+    if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_BACKUP, &d) == ESP_OK &&
+        wifi_dns_valid(&d)) {
+        s_dns_bk = d;
+        s_dns_bk_ok = true;
+    }
+}
+
+void net_wifi_dns_restore(void)
+{
+    if (s_netif == NULL || !s_dns_main_ok) {
+        return;
+    }
+
+    esp_netif_dns_info_t cur;
+    memset(&cur, 0, sizeof(cur));
+    const bool cur_ok =
+        esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &cur) == ESP_OK &&
+        wifi_dns_valid(&cur);
+
+    if (!cur_ok) {
+        char a[16] = "0.0.0.0";
+        esp_ip4addr_ntoa(&s_dns_main.ip.u_addr.ip4, a, sizeof(a));
+        if (esp_netif_set_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &s_dns_main) == ESP_OK) {
+            ESP_LOGI(TAG, "全局 DNS 被清空，已用 WiFi DHCP 的 DNS 恢复：MAIN=%s", a);
+        }
+    }
+
+    if (s_dns_bk_ok) {
+        memset(&cur, 0, sizeof(cur));
+        const bool bk_ok =
+            esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_BACKUP, &cur) == ESP_OK &&
+            wifi_dns_valid(&cur);
+        if (!bk_ok) {
+            (void)esp_netif_set_dns_info(s_netif, ESP_NETIF_DNS_BACKUP, &s_dns_bk);
+        }
+    }
+}
+
+void net_wifi_dns_log(const char *why)
+{
+    if (s_netif == NULL) {
+        ESP_LOGW(TAG, "DNS 状态（%s）：STA netif 尚未创建", why ? why : "");
+        return;
+    }
+    esp_netif_dns_info_t d;
+    char a[16] = "0.0.0.0";
+    char b[16] = "0.0.0.0";
+    memset(&d, 0, sizeof(d));
+    if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &d) == ESP_OK &&
+        wifi_dns_valid(&d)) {
+        esp_ip4addr_ntoa(&d.ip.u_addr.ip4, a, sizeof(a));
+    }
+    memset(&d, 0, sizeof(d));
+    if (esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_BACKUP, &d) == ESP_OK &&
+        wifi_dns_valid(&d)) {
+        esp_ip4addr_ntoa(&d.ip.u_addr.ip4, b, sizeof(b));
+    }
+    ESP_LOGW(TAG, "DNS 状态（%s）：MAIN=%s BACKUP=%s 缓存=%s",
+             why ? why : "", a, b, s_dns_main_ok ? "有" : "无");
+}
 /* 驱动还没起来时收到的扫描请求（典型场景：用户刚把开关拨开就想看列表）。
  * esp_wifi_scan_start() 在 s_driver_up=false 时一定失败，直接返回错误的话
  * 界面上什么都不会发生 —— 所以先挂起，等 STA_START 之后由 wifi 任务补扫。 */
@@ -765,6 +854,7 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
      * KEY_SSID/KEY_PASS 当"开机自动连的目标"（见 cfg_save 的注释）。 */
     s_target_ok  = true;
     set_state(NET_WIFI_CONNECTED);
+    wifi_dns_capture();     /* 记住路由器下发的 DNS，供以太网清表后恢复 */
     ESP_LOGI(TAG, "已连接 \"%s\"，IP %s", s_ssid, s_ip);
 }
 
@@ -1483,6 +1573,29 @@ const char *net_wifi_ssid(void)
 const char *net_wifi_ip(void)
 {
     return s_ip;
+}
+
+bool net_wifi_get_ip_info(esp_netif_ip_info_t *out)
+{
+    if (out == NULL || s_netif == NULL || s_state != NET_WIFI_CONNECTED) {
+        return false;
+    }
+    esp_netif_ip_info_t info;
+    if (esp_netif_get_ip_info(s_netif, &info) != ESP_OK || info.ip.addr == 0) {
+        return false;
+    }
+    *out = info;
+    return true;
+}
+
+bool net_wifi_fill_ifreq(struct ifreq *ifr)
+{
+    if (ifr == NULL || s_netif == NULL) {
+        return false;
+    }
+    memset(ifr, 0, sizeof(*ifr));
+    return esp_netif_get_netif_impl_name(s_netif, ifr->ifr_name) == ESP_OK &&
+           ifr->ifr_name[0] != '\0';
 }
 
 const char *net_wifi_pass(void)

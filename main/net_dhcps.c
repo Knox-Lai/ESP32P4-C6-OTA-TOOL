@@ -1,15 +1,11 @@
 /**
  * @file  net_dhcps.c
- * @brief DHCP Server：地址池、租约、启动自检
+ * @brief IP Scan 模式用的以太网 DHCP Server（直接对 lwIP netif 调 dhcpserver）
  *
- * 关于"ESP-IDF 的 DHCP Server 只能跑在 SoftAP 上"是个常见误解：
- * esp_netif 层的 DHCP Server 与 WiFi 无关，只取决于三件事：
- *   1) netif 创建时 flags 含 ESP_NETIF_DHCP_SERVER（否则 dhcps 句柄为 NULL）；
- *   2) CONFIG_LWIP_DHCPS=y；
- *   3) 启动时 lwIP netif 已 up。
- * 详见 PLAN.md §6.1。
+ * 与 esp_netif 的 dhcps 封装互不干扰：esp_netif 不知道这个服务器，
+ * 停止 DHCP Client（esp_netif_dhcpc_stop）→ 设静态 IP → 这里 dhcps_start。
+ * 所有 lwIP 调用都经 esp_netif_tcpip_exec 在 TCP/IP 线程里执行。
  */
-#include <inttypes.h>
 #include <string.h>
 
 #include "net_dhcps.h"
@@ -17,135 +13,140 @@
 
 #include "esp_check.h"
 #include "esp_log.h"
-#include "esp_event.h"
 #include "esp_netif.h"
-#include "sdkconfig.h"
+#include "esp_netif_net_stack.h"
+#include "lwip/netif.h"
 
 #include "dhcpserver/dhcpserver.h"
 
 static const char *TAG = "net_dhcps";
 
-static volatile uint32_t s_lease_count = 0;
-static bool s_handler_registered = false;
+static dhcps_t *s_dhcps = NULL;
+static esp_netif_t *s_netif = NULL;
+static net_dhcps_lease_cb_t s_lease_cb = NULL;
+static volatile bool s_running = false;
 
-#ifndef CONFIG_LWIP_DHCPS_LEASE_UNIT
-#define CONFIG_LWIP_DHCPS_LEASE_UNIT 60
-#endif
-
-const char *net_dhcps_status_str(esp_netif_dhcp_status_t st)
+static void on_new_lease(void *arg, u8_t client_ip[4], u8_t client_mac[6])
 {
-    switch (st) {
-    case ESP_NETIF_DHCP_INIT:    return "INIT";
-    case ESP_NETIF_DHCP_STARTED: return "STARTED";
-    case ESP_NETIF_DHCP_STOPPED: return "STOPPED";
-    default:                     return "UNKNOWN";
+    (void)arg;
+    uint32_t ip_net = 0;
+    memcpy(&ip_net, client_ip, sizeof(ip_net));
+
+    ESP_LOGI(TAG, "新租约 -> %u.%u.%u.%u  %02x:%02x:%02x:%02x:%02x:%02x",
+             (unsigned)(ip_net & 0xFF), (unsigned)((ip_net >> 8) & 0xFF),
+             (unsigned)((ip_net >> 16) & 0xFF), (unsigned)((ip_net >> 24) & 0xFF),
+             client_mac[0], client_mac[1], client_mac[2],
+             client_mac[3], client_mac[4], client_mac[5]);
+
+    net_dhcps_lease_cb_t cb = s_lease_cb;
+    if (cb != NULL) {
+        cb(ip_net, client_mac);
     }
 }
 
-uint32_t net_dhcps_lease_count(void)
+typedef struct {
+    esp_netif_t *netif;
+    uint32_t     ip_host;
+} start_ctx_t;
+
+static esp_err_t start_in_tcpip(void *arg)
 {
-    return s_lease_count;
-}
-
-/* 有新客户端拿到地址时触发，这是服务端最硬的证据 */
-static void on_client_lease(void *arg, esp_event_base_t base, int32_t event_id, void *event_data)
-{
-    ip_event_assigned_ip_to_client_t *e = (ip_event_assigned_ip_to_client_t *)event_data;
-
-    s_lease_count++;
-    ESP_LOGI(TAG, "新租约 #%" PRIu32 " -> %d.%d.%d.%d  client %02x:%02x:%02x:%02x:%02x:%02x  host='%s'",
-             s_lease_count,
-             esp_ip4_addr1(&e->ip), esp_ip4_addr2(&e->ip),
-             esp_ip4_addr3(&e->ip), esp_ip4_addr4(&e->ip),
-             e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5],
-             e->hostname);
-}
-
-esp_err_t net_dhcps_configure(esp_netif_t *netif)
-{
-    ESP_RETURN_ON_FALSE(netif, ESP_ERR_INVALID_ARG, TAG, "netif 为空");
-
-    esp_netif_dhcp_status_t st = ESP_NETIF_DHCP_INIT;
-    ESP_RETURN_ON_ERROR(esp_netif_dhcps_get_status(netif, &st), TAG, "读状态失败");
-    ESP_RETURN_ON_FALSE(st != ESP_NETIF_DHCP_STARTED, ESP_ERR_INVALID_STATE, TAG,
-                        "DHCP Server 已启动，地址池必须在启动前配置");
-
-    /* ---- 地址池 ---- */
-    dhcps_lease_t lease = {
-        .enable   = true,
-        .start_ip = { .addr = ESP_IP4TOADDR(APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_START) },
-        .end_ip   = { .addr = ESP_IP4TOADDR(APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_END) },
-    };
-    esp_err_t err = esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET,
-                                           ESP_NETIF_REQUESTED_IP_ADDRESS,
-                                           &lease, sizeof(lease));
-    if (err != ESP_OK) {
-        /* 池配置非法时 lwIP 会自动退回"由服务器 IP 推导"的默认池，不致命 */
-        ESP_LOGW(TAG, "地址池配置被拒(%s)，将使用自动推导池（服务器 IP/24 -> .2~.101）",
-                 esp_err_to_name(err));
+    start_ctx_t *c = (start_ctx_t *)arg;
+    struct netif *lw = (struct netif *)esp_netif_get_netif_impl(c->netif);
+    if (lw == NULL) {
+        ESP_LOGE(TAG, "拿不到 lwIP netif");
+        return ESP_ERR_INVALID_STATE;
     }
-
-    /* ---- 租约时长 ---- */
-    uint32_t lease_ticks = APP_LEASE_SECONDS / CONFIG_LWIP_DHCPS_LEASE_UNIT;
-    if (lease_ticks == 0) {
-        lease_ticks = 1;
-    }
-    err = esp_netif_dhcps_option(netif, ESP_NETIF_OP_SET, ESP_NETIF_IP_ADDRESS_LEASE_TIME,
-                                 &lease_ticks, sizeof(lease_ticks));
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "租约时长设置失败: %s", esp_err_to_name(err));
-    }
-
-    /* ---- 新租约事件 ---- */
-    if (!s_handler_registered) {
-        ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT,
-                                                       IP_EVENT_ASSIGNED_IP_TO_CLIENT,
-                                                       on_client_lease, NULL),
-                            TAG, "注册租约事件失败");
-        s_handler_registered = true;
-    }
-
-    ESP_LOGI(TAG, "地址池 %d.%d.%d.%d ~ %d.%d.%d.%d，租约 %u s（单位 %d s × %" PRIu32 "）",
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_START,
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_END,
-             (unsigned)APP_LEASE_SECONDS, CONFIG_LWIP_DHCPS_LEASE_UNIT,
-             lease_ticks);
-    return ESP_OK;
-}
-
-esp_err_t net_dhcps_ensure_started(esp_netif_t *netif)
-{
-    ESP_RETURN_ON_FALSE(netif, ESP_ERR_INVALID_ARG, TAG, "netif 为空");
-
-    esp_netif_dhcp_status_t st = ESP_NETIF_DHCP_INIT;
-    ESP_RETURN_ON_ERROR(esp_netif_dhcps_get_status(netif, &st), TAG, "读状态失败");
-    if (st == ESP_NETIF_DHCP_STARTED) {
+    if (s_running) {
         return ESP_OK;
     }
 
-    esp_err_t err = esp_netif_dhcps_start(netif);
-    if (err != ESP_OK && err != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
-        ESP_LOGE(TAG, "dhcps_start 失败: %s", esp_err_to_name(err));
-        return err;
+    if (s_dhcps == NULL) {
+        s_dhcps = dhcps_new();
+        if (s_dhcps == NULL) {
+            ESP_LOGE(TAG, "dhcps_new 失败（内存不足？）");
+            return ESP_ERR_NO_MEM;
+        }
     }
 
-    /* 回读状态：start 返回 OK 不代表真的起来了 */
-    ESP_RETURN_ON_ERROR(esp_netif_dhcps_get_status(netif, &st), TAG, "读状态失败");
-    if (st != ESP_NETIF_DHCP_STARTED) {
-        ESP_LOGW(TAG, "已调用 start，但状态为 %s —— netif 还没 up，稍后重试",
-                 net_dhcps_status_str(st));
-        return ESP_ERR_INVALID_STATE;
+    /* 子网掩码 /24；地址池不显式指定，交给 dhcps_poll_set 按服务器地址推导：
+     * 192.168.1.100 -> 池 .101~.200（最多 100 个租约，且永远不含服务器自己）。 */
+    ip4_addr_t mask;
+    IP4_ADDR(&mask, 255, 255, 255, 0);
+    (void)dhcps_set_option_info(s_dhcps, ESP_NETIF_SUBNET_MASK, &mask, sizeof(mask));
+
+    dhcps_time_t lease = APP_DHCP_LEASE_SECONDS / DHCPS_LEASE_UNIT;
+    if (lease == 0) {
+        lease = 1;
+    }
+    (void)dhcps_set_option_info(s_dhcps, ESP_NETIF_IP_ADDRESS_LEASE_TIME,
+                                &lease, sizeof(lease));
+    (void)dhcps_set_new_lease_cb(s_dhcps, on_new_lease, NULL);
+
+    ip4_addr_t sip;
+    sip.addr = htonl(c->ip_host);
+    err_t err = dhcps_start(s_dhcps, lw, sip);
+    if (err != ERR_OK) {
+        ESP_LOGE(TAG, "dhcps_start 失败: %d", (int)err);
+        dhcps_delete(s_dhcps);
+        s_dhcps = NULL;
+        return ESP_FAIL;
     }
 
-    ESP_LOGI(TAG, "DHCP Server 已启动（状态 = STARTED）");
+    s_netif = c->netif;
+    s_running = true;
     return ESP_OK;
 }
 
-esp_netif_dhcp_status_t net_dhcps_status(esp_netif_t *netif)
+esp_err_t net_dhcps_start(esp_netif_t *netif, uint32_t server_ip_host,
+                          net_dhcps_lease_cb_t cb)
 {
-    esp_netif_dhcp_status_t st = ESP_NETIF_DHCP_INIT;
-    if (netif == NULL || esp_netif_dhcps_get_status(netif, &st) != ESP_OK) {
-        return ESP_NETIF_DHCP_INIT;
+    ESP_RETURN_ON_FALSE(netif != NULL, ESP_ERR_INVALID_ARG, TAG, "netif 为空");
+    ESP_RETURN_ON_FALSE(server_ip_host != 0, ESP_ERR_INVALID_ARG, TAG, "服务器 IP 无效");
+
+    s_lease_cb = cb;
+    start_ctx_t ctx = { .netif = netif, .ip_host = server_ip_host };
+    esp_err_t err = esp_netif_tcpip_exec(start_in_tcpip, &ctx);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "DHCP Server 已启动：%u.%u.%u.%u/24，租约 %d s",
+                 (unsigned)(server_ip_host >> 24), (unsigned)((server_ip_host >> 16) & 0xFF),
+                 (unsigned)((server_ip_host >> 8) & 0xFF), (unsigned)(server_ip_host & 0xFF),
+                 APP_DHCP_LEASE_SECONDS);
     }
-    return st;
+    return err;
+}
+
+static esp_err_t stop_in_tcpip(void *arg)
+{
+    (void)arg;
+    if (s_dhcps != NULL) {
+        struct netif *lw = (s_netif != NULL)
+                               ? (struct netif *)esp_netif_get_netif_impl(s_netif)
+                               : NULL;
+        if (s_running && lw != NULL) {
+            (void)dhcps_stop(s_dhcps, lw);
+        }
+        dhcps_delete(s_dhcps);
+        s_dhcps = NULL;
+    }
+    s_running = false;
+    s_netif = NULL;
+    return ESP_OK;
+}
+
+esp_err_t net_dhcps_stop(void)
+{
+    if (!s_running && s_dhcps == NULL) {
+        return ESP_OK;
+    }
+    esp_err_t err = esp_netif_tcpip_exec(stop_in_tcpip, NULL);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "DHCP Server 已停止");
+    }
+    return err;
+}
+
+bool net_dhcps_running(void)
+{
+    return s_running;
 }

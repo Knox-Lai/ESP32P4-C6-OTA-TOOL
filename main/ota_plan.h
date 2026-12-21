@@ -40,13 +40,16 @@
 #include "fw_manifest.h"
 #include "fw_ota.h"
 #include "fw_store.h"
+#include "prod_cfg.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* ColorScaping controller 五颗（顺序即 §5.3 表） */
-#define OTA_PLAN_MOD_MAX  5
+/* 单台设备计划里的任务数组上限 = 单产品最多模块数（Ventrix 10 条；ColorScaping
+ * 计划里只放 5 颗 controller 芯片，dcm(RGBWW) 是外接灯具不进自动计划）。
+ * 产品模块表与顺序统一来自 prod_cfg.c，不再写死 ColorScaping 五颗。 */
+#define OTA_PLAN_MOD_MAX  PROD_MOD_MAX
 
 /** 任务状态（§5.7 表；名字与文档一致，便于现场按文档对日志） */
 typedef enum {
@@ -65,6 +68,8 @@ typedef enum {
     OTA_T_UNKNOWN,              /* 发完但结果不明确（超时、回读读不到） */
     OTA_T_PAUSED,               /* 前序模块失败，该设备后续任务不再下发（§5.8） */
     OTA_T_CANCELLED,            /* 用户取消 */
+    OTA_T_BLOCKED_NOT_ADAPTED,  /* 该产品/模块的 OTA 通道未确认（§9）：只提示，不自动下发 */
+    OTA_T_SKIPPED_NO_PACKAGE,   /* 特殊版本：SD 卡对应目录没有这颗的包，跳过（不算受阻/失败） */
 } ota_task_st_t;
 
 typedef struct {
@@ -104,7 +109,7 @@ typedef struct {
     char     dev_name[33];
     char     model[24];
 
-    int      n;                     /* 计划里的模块数（固定 5，便于串口按序打印） */
+    int      n;                     /* 计划里的模块数（按产品配置，<= OTA_PLAN_MOD_MAX） */
     int      cur;                   /* 正在执行的下标，-1 = 没有 */
 
     int      ok;                    /* SUCCESS */
@@ -155,6 +160,7 @@ typedef struct {
     fw_module_t      module;
     uint32_t         address;
     const char      *path;      /* .bin 的 VFS 绝对路径 */
+    const char      *ota_hdr;   /* 产品配置给的 Basic OTA Module 头覆盖；NULL=按模块枚举 */
     int              idx;       /* 行号，原样回给 prog */
     ota_plan_prog_cb_t prog;    /* 可为 NULL */
     void            *ud;

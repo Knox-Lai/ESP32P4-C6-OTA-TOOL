@@ -107,6 +107,20 @@ esp_err_t fw_batch_init(void);
 esp_err_t fw_batch_start(const fw_item_t *fw, fw_module_t mod, const uint32_t *ips, int n,
                          const char *expect_ver);
 
+/**
+ * @brief 特殊版本单模块推送：不校验版本、不等待回读
+ *
+ * 与 fw_batch_start 的区别：
+ *   - 不设期望版本（文件名里有没有版本号都不做回读确认）；
+ *   - 每台发送前先发 `/scmDebug action 6 payload "ota_ver_verify_en 0"`
+ *     关闭目标模块的固件校验（SCM/DMX/ELV/PANEL，地址见 FW_ADDR_*）；
+ *     IOTM 没有调试地址，跳过这一步；
+ *   - 关闭校验失败（连不上 / 非 200 / result 非 0）→ 该台直接判失败
+ *     （err = FW_OTA_ERR_PREP），不发固件。
+ */
+esp_err_t fw_batch_start_special(const fw_item_t *fw, fw_module_t mod,
+                                 const uint32_t *ips, int n);
+
 /** @brief 中止整批（正在发的那台会尽量停在中途，不等它发完） */
 void fw_batch_cancel(void);
 

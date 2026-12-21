@@ -12,9 +12,9 @@ T=tools/test_fw_base
 mkdir -p build
 
 gcc -I"$T" -Imain -O1 -o build/_t_md5.exe  "$T/t.c"  main/fw_md5.c
-gcc -I"$T" -Imain -O1 -o build/_t_mani.exe "$T/t2.c" main/fw_manifest.c
+gcc -I"$T" -Imain -O1 -o build/_t_mani.exe "$T/t2.c" main/fw_manifest.c main/prod_cfg.c
 gcc -I"$T" -Imain -O1 -o build/_t_pick.exe "$T/t3.c" main/fw_store_pick.c
-gcc -I"$T" -Imain -O1 -o build/_t_real.exe "$T/t4.c" main/fw_manifest.c
+gcc -I"$T" -Imain -O1 -o build/_t_real.exe "$T/t4.c" main/fw_manifest.c main/prod_cfg.c
 
 ./build/_t_md5.exe
 echo

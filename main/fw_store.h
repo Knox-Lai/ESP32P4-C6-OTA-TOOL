@@ -43,6 +43,7 @@ extern "C" {
 #define FW_STORE_INT_MOUNT  "/storage"
 #define FW_STORE_INT_DIR    "/storage/fw"
 #define FW_STORE_FW_ROOT    "/sdcard/firmware"  /* 清单 + 每产品一个子目录（文档 §2.3） */
+#define FW_STORE_SPECIAL_DIR "/sdcard/special"  /* 特殊版本固件根目录（仅 TF 卡；只扫这里） */
 #define FW_STORE_SD_DIR     "/sdcard/fw"        /* 旧目录，仍兼容 */
 #define FW_STORE_MANI_NAME  "manifest.json"
 /* 三个产品 × 六模块 = 18，再留旧版本/手拖副本的余量 */
@@ -50,7 +51,7 @@ extern "C" {
 #define FW_STORE_PATH_LEN   96
 #define FW_STORE_NAME_LEN   56
 #define FW_STORE_PROD_LEN   16          /* "colorscaping" / "wachome" / "ventrix" */
-#define FW_STORE_MOD_LEN    16          /* "iotm" / "scm" / "dcm" —— 来自 <product>/<module>/ */
+#define FW_STORE_MOD_LEN    24          /* "iotm" / "scm" / "dcm" / "sls_gateway_linux"（17 字符） */
 
 typedef enum {
     FW_SRC_SD = 0,      /* TF 卡 */
@@ -76,6 +77,18 @@ esp_err_t fw_store_init(void);
 
 /** @brief 请求下一次后台周期重新扫描（导入/删除/SD 插拔后调用） */
 void fw_store_request_scan(void);
+
+/**
+ * @brief 切换固件扫描源：false = 正常版本（/sdcard/firmware 等），
+ *        true = 特殊版本（只扫 /sdcard/special，不扫卡根 / 内部仓库 / 其他目录）。
+ *
+ * 切换时清空当前缓存、代次 +1 并置 dirty，后台任务下一拍（≤2 s）重扫。
+ * 清缓存是必须的：否则特殊页在重扫完成前会看到正常版本的固件列表。
+ */
+void fw_store_set_special(bool on);
+
+/** @brief 当前是否处于特殊版本扫描源 */
+bool fw_store_is_special(void);
 
 /** @brief 立即扫描一次并刷新缓存（会做目录 IO，别在 LVGL 任务里调） */
 int fw_store_scan(void);

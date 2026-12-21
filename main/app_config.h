@@ -14,46 +14,26 @@
 #define APP_PHY_RST_GPIO        51
 #define APP_PHY_ADDR            1
 
-/* ---------------- OTA 工具自身网络 ---------------- */
-/* 网段：192.168.31.0/24
+/* ---------------- OTA 工具自身网络（以太网 = DHCP Client） ----------------
+ * 依据 docs/mdns_device_discovery_development_plan.md：
+ *   现场由路由器（或其它 DHCP Server）分配地址，OTA 工具与目标设备都作为
+ *   DHCP Client 接入同一交换机。工具**不再**在以太网上运行 DHCP Server；
+ *   以太网负责 mDNS 发现 / REST 读取 / OTA 上传，WiFi STA 只负责互联网
+ *   出口（拉 manifest、下固件）。回退方式 IP Scan 按本机以太网 DHCP 拿到
+ *   的 IP / Netmask 推导候选网段，不再写死 192.168.31.x。
  *
- * 换网段只改这里的 A/B/C 和下面地址池的起止主机号 —— netif 静态 IP、
- * DHCP 地址池、DISCOVER 广播地址（.255）全部由这几个宏派生，别处没有硬编码。
- *
- * 三个约束：
- *   1. **不能是 192.168.4.x** —— WiFi 热点（net_wifi.c 的 s_ap_ip）占着
- *      192.168.4.1/24，以太网再选同一段，两个 netif 会撞车。
- *   2. **不能是家用路由的默认段**（192.168.1.x / 192.168.0.x / 192.168.31.x 之外
- *      的常见段）。板子的 WiFi 是 STA 模式，会连现场路由器并拿到同段地址；
- *      一旦与这里的 A/B/C 重合，板子上就有两个同网段 netif，目的地在范围内时
- *      lwIP 走哪个接口不确定 —— 探测包很可能从 WiFi 出去，设备（在 eth 侧）
- *      永远收不到，表现为"DHCP 租约正常、mDNS 有实例名、HTTP 却一直 SYN 超时"。
- *      TPLink 家用路由默认网关就是 192.168.1.1，与工具静态地址撞同一个 IP，
- *      比撞段更狠（两个 MAC 抢一个地址）。
- *   3. PC 侧如果要访问工具，必须走直连网线或板子自己的 WiFi AP；只连现场
- *      路由器是到不了这个网段的。
- *
- * 历史留档：10.77.0.0/24 → 192.168.4.0/24（池 100~150）→ 192.168.1.0/24
- *          → 192.168.31.0/24（2026-12-10，现场 WiFi 为 TPLink_E6C0=192.168.1.x，
- *            板子 STA 又拿到 192.168.1.116，双接口同段 + 网关撞车）。
+ * if_key 必须是 "ETH_DEF"：espressif/mdns 的预定义 ETH 接口按这个 key
+ * 绑定 netif（CONFIG_MDNS_PREDEF_NETIF_ETH），换成别的名字 mDNS 不会
+ * 在这个接口上收发组播，表现就是"设备在线但永远查不到 _easylink"。
  */
-#define APP_NET_A               192
-#define APP_NET_B               168
-#define APP_NET_C               31
+#define APP_NETIF_KEY           "ETH_DEF"
 
-/* 工具自身地址（PC 的"默认网关"与"DHCP 服务器"都应显示这个） */
-#define APP_TOOL_HOST           1
-
-/* DHCP 地址池：PC/设备从这里分配。数量上限受 DHCPS_MAX_LEASE(100) 限制
- * 当前 200~230 共 31 个地址，与工具地址 .1 隔开，便于一眼看出"这是分配来的" */
-#define APP_POOL_START          200
-#define APP_POOL_END            230
-
-/* 租约时长（秒）。实际写入的是 秒 / CONFIG_LWIP_DHCPS_LEASE_UNIT */
-#define APP_LEASE_SECONDS       3600
-
-/* netif 接口名，避免与默认 ETH_DEF 冲突 */
-#define APP_NETIF_KEY           "ETH_OTA"
+/* IP Scan 模式（本机没被 DHCP 分配到 IP 时可用）：
+ * 工具在以太网上自配静态地址（来自 设置 → 设备发现 → IP Scan 地址，默认
+ * 192.168.1.100/24）并启动 DHCP Server 给直连设备分配地址，再扫该 /24。
+ * 池由 lwIP 按服务器地址自动推导（同 /24 另一半，最多 100 个租约）。 */
+#define APP_IPSCAN_LEASE_SECONDS  3600
+#define APP_DHCP_LEASE_SECONDS    APP_IPSCAN_LEASE_SECONDS
 
 /* 状态自检周期（毫秒）。只在状态变化时才打印一行，稳态完全静默，
  * 否则 5 s 一条会把串口命令行输入冲得没法看。 */
@@ -73,12 +53,20 @@
 #define APP_DISCOVER_BROADCAST_MS   5000
 
 /* 未识别设备的探测节奏：先快后慢。
- * 快档 1 s × 3 次（约 3 s）—— 覆盖“设备刚拿到租约、UDP 服务已就绪”这一最常见情况；
- * 慢档之后 10 s 一次 —— 真实设备可能 DHCP 之后还要几秒才起应用层，
- * 而普通 PC 永远不会应答，绝不能因为 3 s 没回音就认定它掉线。 */
+ * 快档 1 s × 15 次（约 15 s）—— 覆盖“设备刚拿到租约、httpd/UDP 服务稍后才就绪”
+ * 这一最常见情况。真机（colorscaping）从 DHCP 拿地址到 /device 开始回 200
+ * 实测要 10 s 以上（2026-12-17 日志：租约 08:20:37，识别 08:20:50），原来只给
+ * 3 次快探，第 4 次就掉进 10 s 慢档，刚好把就绪那一刻错过。慢档之后 10 s 一次 ——
+ * 绝不能因为 15 s 没回音就认定它掉线。
+ * 两条通道共用：legacy 的 UDP poll_pass（开发期）与 REST 的未识别直探
+ * （dev_table_note_identify_miss → probe_unknown）。 */
 #define APP_IDENTIFY_RETRY_MS       1000
-#define APP_IDENTIFY_FAST_TRIES     3
+#define APP_IDENTIFY_FAST_TRIES     15
 #define APP_IDENTIFY_SLOW_MS        10000
+
+/* 未识别槽的"刚进表"宽限期：快探窗口内即使连续失败也不判离线，
+ * 避免设备还在启动时被标灰、20 s 后被移出表。略大于快探总时长。 */
+#define APP_IDENTIFY_GRACE_MS       18000u
 
 /* 已识别设备的心跳间隔（连续 3 次无应答判离线，约 15 s） */
 #define APP_POLL_INTERVAL_MS        5000
@@ -87,11 +75,10 @@
 #define APP_POLL_TASK_TICK_MS       500
 
 /* 连续多少次无应答判离线。
- * 心跳周期 8 s，取 2 就是 16 s 才变灰 —— 现场拔线后要盯着屏幕等，
- * 现在要求"快点显示离线"，改成 1 次：一轮 8 s 就变灰。
- * 敢取 1 是因为 REST 通道先做 200 ms 的 TCP 判活（局域网 SYN-ACK <1 ms），
- * 单次丢包被打成"离线"的概率很低；万一误判，20 s 内还有一次复探能翻回来。 */
-#define APP_DEV_OFFLINE_MISS        1
+ * 单次 TCP 判活受 IP Scan 扫描后 ARP 表抖动、设备 httpd 忙/会话回收影响，
+ * 取 1 次会在设备刚被识别后立刻判离线；取 2 次即可压掉偶发失败，同时配合
+ * 2 s 判活节拍约 4 s 判灰，比原来 3 次×3 s 快一截。 */
+#define APP_DEV_OFFLINE_MISS        2
 
 /* ---------------- 发现通道选择 ----------------
  * 两条通道并存，靠下面两个宏切换（可以同时为 1，互不干扰：一个走 UDP 4010，
@@ -107,23 +94,74 @@
 #define APP_DISC_LEGACY             0
 #define APP_DISC_REST               1
 
-/* mDNS 重扫周期。真设备不会频繁上下线，30 s 足够；
- * 太短会让 mdns_query_ptr 反复占用组播，太长则插上设备后要等很久才出现。 */
+/* mDNS 扫描周期（Auto Scan 开启时的周期重扫）。
+ * 真设备不会频繁上下线，30 s 足够；每次查询在 3 s 窗口内持续收集应答，
+ * 按 MAC 去重，不会因为收到第一条就提前结束。 */
 #define APP_REST_SCAN_MS            30000
 
+/* 单轮 mDNS 查询窗口（文档建议 3–5 s）：_easylink._tcp 多播应答可能延迟，
+ * 窗口内收集全部 PTR/SRV/TXT/A 结果。 */
+#define APP_DISC_MDNS_TIMEOUT_MS    3000
+
+/* 快速 mDNS 探测（仅用于加速"设备拔插/重新上线"的识别）：
+ * 设备接入网络后会响应 mDNS 查询，但完整扫描要等满 3 s 窗口收齐所有应答。
+ * Auto Scan 打开时约每 450 ms 做一次短窗口查询（只更新设备表，不碰
+ * UI 的扫描状态/统计）。LAN 内 ESP 设备的 mDNS 应答通常几十毫秒内到齐，
+ * 250 ms 够用；但 Linux 网关（WAC Home）上的 Avahi 对 PTR 这类共享记录有
+ * 20~120 ms 随机延迟，启动忙时还会更久，250 ms 窗口会反复错过它，表现就是
+ * "WAC Home 上线很慢，要等 30 s 一轮的完整扫描才出现"。放宽到 500 ms：
+ * 插上设备到识别仍约 1 s，同时覆盖共享记录延迟与慢应答方。 */
+#define APP_DISC_MDNS_FAST_MS          200
+#define APP_DISC_MDNS_FAST_TIMEOUT_MS  500
+
+/* IP Scan 回退：按本机 Ethernet DHCP 的 IP / Netmask 推导网段，最多按 /24
+ * 扫描（即使拿到 /16 也不扩大范围），批量并发 TCP 探测、带超时。
+ * 并发和超时都放缓一档：IP Scan 会一次敲整个 /24，过密会冲刷本机 ARP 表、
+ * 让紧接着的设备判活探测出现瞬时失败（设备反复上下线的诱因之一）。 */
+#define APP_DISC_IPSCAN_BATCH       6      /* 同时非阻塞 connect 的候选数 */
+#define APP_DISC_IPSCAN_CONN_MS     300    /* 单批 TCP 连接超时 */
+#define APP_DISC_IPSCAN_MAX_HOSTS   254    /* 单轮最多扫描主机数上限 */
+
 /* 已识别设备的 /device 刷新周期（兼作心跳）。
- * 15 s → 8 s：拔线后要"连续 MISS 次都失败"才判离线，周期越长反应越慢。
  * 每轮对在线设备发一次 /device，8 台 ≈ 1 req/s，局域网和设备的 HTTP 都吃得下。
- * 判死用的是 200 ms 的 TCP 判活，不走 HTTP 超时（见 dev_rest.c poll_identified）。 */
+ * 判死用的是 200 ms 的 TCP 判活，不走 HTTP 超时（见 dev_rest.c poll_identified）。
+ * 拔线检测另有一条更快的轻量通道 APP_REST_ALIVE_MS，只做 TCP 判活，不读 /device。 */
 #define APP_REST_POLL_MS            8000
 
-/* 兜底直探周期：mDNS 收不到组播时（WiFi/C6 路径、交换机 IGMP snooping），
- * 对表内"有 IP 但未识别"的槽直接 POST /device。只试 80 端口，图快。 */
-#define APP_REST_PROBE_MS           60000
+/* 轻量在线判活周期：只对已识别设备做 TCP 80 判活，不读 /device。
+ * 2 s 一拍 + APP_DEV_OFFLINE_MISS=2 → 约 4 s 判灰；判活成功会清零 miss，
+ * 偶发一次失败不会再被累加放大。已离线设备按 APP_OFFLINE_PROBE_MS 复探。 */
+#define APP_REST_ALIVE_MS           2000
+
+/* 兜底直探（mDNS 收不到组播时，如 WiFi/C6 路径、交换机 IGMP snooping）：
+ * 对表内"有 IP 但未识别"的槽直接 POST /device，只试 80 端口。
+ *
+ * 原来这里是 60 s 的全局周期（APP_REST_PROBE_MS），租约事件触发的那一次
+ * 又排在 2 s 的 mDNS 超时之后，正好落在设备 httpd 还没起来的窗口里打空，
+ * 之后要干等 60 s —— 现场表现就是"插上后先显示 UNKNOWN，很久才识别"。
+ * 现在改成**逐槽排期**：租约入表立刻探，失败后按 APP_IDENTIFY_RETRY_MS /
+ * APP_IDENTIFY_FAST_TRIES / APP_IDENTIFY_SLOW_MS 快慢档重探，
+ * 判离线后按 APP_OFFLINE_PROBE_MS 复探（见 dev_table_note_identify_miss）。 */
 
 /* 单次 HTTP 事务超时。设备就在直连网段，正常 <50 ms；
  * 3 s 只为兜住"ARP 到了但 HTTP 没起"的情况，不能让 UI 等太久。 */
 #define APP_REST_HTTP_TIMEOUT_MS    3000
+
+/* mDNS 快速探测里对新设备/未补全设备的 /device 短超时。
+ * 快速轮每 ~700 ms 跑一次，一次 POST 若卡满 3 s 会把整条发现循环（拔线判活、
+ * 淘汰、下一轮快探）一起堵住；刚启动的 Linux 网关（WAC Home）httpd 晚就绪时
+ * 恰好容易卡在这里。1.2 s 内没回就先按 mDNS 兜底入表（立刻显示在线），
+ * 完整身份由 8 s 心跳或下一轮快速轮补全。 */
+#define APP_REST_QUICK_HTTP_TIMEOUT_MS  1200
+
+/* /device 超时后的"HTTP 忙"宽限（ms）。
+ * 设备 TCP 80 能连上、只是 /device 响应超过 3 s 时（Ventrix 偶发如此），
+ * 说明设备本身在线，只是 httpd 被上一次请求占住；紧跟着的 2 s 轻量 TCP
+ * 判活会连吃两次失败，被 APP_DEV_OFFLINE_MISS=2 判成离线 → 3 s 后移出表
+ * → 下一轮 mDNS 又加回来，界面反复掉线。这里从超时那一刻给一段宽限：
+ * 宽限期内 TCP 判活失败只记 miss 不转离线，等设备缓过来或被 mDNS/心跳
+ * 正常刷新；宽限到期后仍连续失败才判离线（真拔线只多等这一小段）。 */
+#define APP_HTTP_SLOW_GRACE_MS         8000
 
 /* /device 响应缓冲上限。实测完整 JSON 约 1.2~1.8 KB，
  * 给 4 KB 留足（含 RGBPreset 数组和 nwkState 的全部字段）。 */
@@ -131,27 +169,24 @@
 
 /* 判离线后的复探间隔：留一条"复活"通道，设备重新上电/恢复后能自己回到 ONLINE。
  *
- * 8 s = 与在线心跳同频。原因：离线后只给 20 s 的移除窗口（见下一个宏），
- * 若还按 30 s 才探一次，那一刻设备早就被删了，"恢复"永远走不到。
- * 代价是已关机设备每 8 s 被 TCP 判活敲一次（200 ms 超时），16 槽最多 3.2 s
- * 一轮，且 20 s 后条目就没了，稳态开销可以忽略。 */
-#define APP_OFFLINE_PROBE_MS        8000
+ * 与 APP_REST_ALIVE_MS / APP_DEV_OFFLINE_TTL_MS 配合：判离线后 2 s 复探一次，
+ * 3 s TTL 内还有 1 次机会，短暂 HTTP 繁忙/ARP 抖动恢复后可直接救回来。 */
+#define APP_OFFLINE_PROBE_MS        2000
 
 /* 判离线后多久从设备表里删掉。
  *
  * 为什么要删：表只有 16 槽，而"关机了但路由器还在"的设备会一直占着槽、一直
  * 出现在设备页上 —— 用户看到的是一台早就拔了电的设备，还占掉了新设备的名额。
- * 删掉不影响复活：设备再上电时 DHCP 租约 / mDNS / ANNOUNCE / 兜底直探都会
- * 让它重新进表（身份还在设备自己身上，工具这边不需要记着）。
+ * 删掉不影响复活：设备再上电时 DHCP 租约 / mDNS / 兜底直探都会让它重新进表。
  *
- * 20 s 是现场要求的"拔了就让它消失"，对已识别和未识别一视同仁。
- * 时钟从**判离线那一刻**起算（dev_entry_t.offline_since_ms），不是最后一次
- * 应答：8 s 判灰 + 20 s = 拔线后约 28 s 从列表消失，灰色能看清但不拖沓。
+ * 留 3 s 补救窗口（判灰后 APP_OFFLINE_PROBE_MS 2 s 复探一次，可救回一次），
+ * 既不会再像 600 ms 那样把短暂抖动放大成上下线，也不会让拔掉的设备在列表里
+ * 挂太久：离线约 4 s 判灰、再过 3 s 移出。时钟从**判离线那一刻**起算
+ * （dev_entry_t.offline_since_ms），不是最后一次应答。
  *
- * 代价：设备自己重启（不在本工具发起的 OTA 里）超过 20 s 就会先消失，
- * 等它重新 mDNS/DHCP 上线（最多再 30 s）才回来 —— 设备页会闪一下。
- * 本工具发起的升级不受影响：ota_busy 期间跳过了心跳，不会判离线。 */
-#define APP_DEV_OFFLINE_TTL_MS      20000u
+ * 代价：设备断线后约 7 s 从列表消失；本工具发起的升级不受影响：
+ * ota_busy 期间跳过了心跳，不会判离线。 */
+#define APP_DEV_OFFLINE_TTL_MS      3000u
 
 /* ---------------- 固件升级 ---------------- */
 /* 走 IoT_Interface 文档的 Basic OTA：POST http://<ip>/ota，

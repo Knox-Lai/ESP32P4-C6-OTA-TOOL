@@ -25,6 +25,7 @@
 
 #include "fw_catalog.h"     /* fw_catalog_manifest_path() / fw_catalog_ensure() */
 #include "fw_md5.h"
+#include "prod_cfg.h"       /* 清单过滤白名单 + 产品 key 归一（wachome ↔ gen3fan） */
 #include "fw_sync.h"        /* fw_sync_net_check()：没网时给出同样的原因 */
 
 /* 只借 esp_crt_bundle_attach 一个符号，理由同 fw_sync.c（避免把 mbedtls 头链拉进来） */
@@ -173,20 +174,11 @@ static bool is_dir(const char *path)
     return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
 }
 
-/* 清单里 panel 模块的 key 是 ctrl_panel，而卡上现场用的是 panel 目录 —— 认别名，
- * 免得下载时在 colorscaping/ 下新建一个 ctrl_panel/，变成两套目录各放一半。 */
-static const char *dir_alias(const char *key)
-{
-    if (strcasecmp(key, "ctrl_panel") == 0) {
-        return "panel";
-    }
-    if (strcasecmp(key, "panel") == 0) {
-        return "ctrl_panel";
-    }
-    return NULL;
-}
-
-/* 选目标目录：已有同义目录就用它，都没有才按清单 key 新建 */
+/* 选目标目录：已有同一模块的目录就复用，都没有才按清单 key 新建。
+ * 别名/大小写不同的目录也算同一模块（fw_store_module_eq 负责归一）：
+ *   panel ↔ ctrl_panel
+ *   WAC Home: sls_gateway_linux ↔ LINUX、sls_gateway_host ↔ host
+ * 否则现场卡上已有 LINUX/ 还会再建一个 sls_gateway_linux/，变成两套目录。 */
 static bool pick_dir(char *out, size_t cap, const char *product, const char *key)
 {
     char parent[FW_STORE_PATH_LEN];
@@ -202,12 +194,26 @@ static bool pick_dir(char *out, size_t cap, const char *product, const char *key
         return true;
     }
 
-    const char *alias = dir_alias(key);
-    if (alias != NULL) {
-        char alt[FW_STORE_PATH_LEN];
-        if (snprintf(alt, sizeof(alt), "%s/%s", parent, alias) < (int)sizeof(alt) &&
-            is_dir(alt)) {
-            snprintf(out, cap, "%s", alt);
+    DIR *d = opendir(parent);
+    if (d != NULL) {
+        bool found = false;
+        struct dirent *de;
+        while (!found && (de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') {
+                continue;
+            }
+            if (!fw_store_module_eq(de->d_name, key)) {
+                continue;
+            }
+            char alt[FW_STORE_PATH_LEN];
+            if (snprintf(alt, sizeof(alt), "%s/%s", parent, de->d_name) <
+                    (int)sizeof(alt) && is_dir(alt)) {
+                snprintf(out, cap, "%s", alt);
+                found = true;
+            }
+        }
+        closedir(d);
+        if (found) {
             return true;
         }
     }
@@ -471,13 +477,19 @@ static void dl_task(void *arg)
         return;
     }
 
-    /* 清单路径来自目录模块：没建过就先建一次（顺带把清单解析做掉） */
+    /* 清单路径来自目录模块：没建过就先建一次（顺带把清单解析做掉）。
+     * 先重扫固件库，保证下面"卡上是否已有同版本"的判断基于最新文件。 */
+    (void)fw_store_scan();
     (void)fw_catalog_ensure();
     const char *mf = fw_catalog_manifest_path();
     int n = 0;
     esp_err_t err = ESP_ERR_NOT_FOUND;
     if (mf != NULL && mf[0] != '\0') {
-        err = fw_manifest_load(mf, items, FW_MF_MAX, &n);
+        /* 按支持产品白名单解析：清单里还有未适配产品，别让它们挤占输出表；
+         * 解析时产品 key 已归一到工具 key（gen3fan → wachome）。 */
+        int npkeys = 0;
+        const char *const *pkeys = prod_manifest_keys(&npkeys);
+        err = fw_manifest_load_filter(mf, items, FW_MF_MAX, &n, pkeys, npkeys);
     }
 
     if (err != ESP_OK) {
@@ -493,19 +505,30 @@ static void dl_task(void *arg)
         return;
     }
 
-    /* 先把要处理的条目挑出来（产品 + 模块过滤）。
+    /* 先把要处理的条目挑出来（产品 + 模块过滤 + 卡上已是最新的跳过）。
      * 模块比较必须走 fw_store_module_eq()：清单里 panel 的 key 是 `ctrl_panel`，
-     * 命令和界面传的是 `panel`，严格 strcasecmp 会一条都筛不出来。 */
+     * 命令和界面传的是 `panel`，严格 strcasecmp 会一条都筛不出来。
+     * 版本已经一致的不算进总数、也不再进入下载循环：界面此前已经做过对比，
+     * 点"下载最新"只应下真正缺的/版本有变的那几份，而不是全部走一遍再逐个跳过。 */
     int todo = 0;
+    int uptodate = 0;
     for (int i = 0; i < n; i++) {
+        const prod_info_t *pi = prod_by_key(items[i].product);
+        if (pi == NULL ||
+            prod_find_mod_key(pi, items[i].module) == NULL) {
+            continue;               /* 只下载各产品模块表里支持的固件 */
+        }
         if (s_job.product[0] != '\0' &&
             strcasecmp(items[i].product, s_job.product) != 0) {
             continue;
         }
         if (s_job.module[0] != '\0' &&
-            !fw_store_module_eq(items[i].module, s_job.module) &&
-            !fw_store_module_eq(items[i].type, s_job.module)) {
+            !fw_store_module_eq(items[i].module, s_job.module)) {
             continue;
+        }
+        if (fw_catalog_has_ver(items[i].product, items[i].module, items[i].version)) {
+            uptodate++;
+            continue;               /* 卡上已有同版本：不列入本次下载 */
         }
         todo++;
     }
@@ -514,24 +537,31 @@ static void dl_task(void *arg)
     s_st.n = todo;
     st_unlock();
 
-    ESP_LOGI(TAG, "开始下载：产品=%s 模块=%s 共 %d 条（清单 %s）",
+    ESP_LOGI(TAG, "开始下载：产品=%s 模块=%s 需下载 %d 条（已最新 %d 条跳过，清单 %s）",
              s_job.product[0] ? s_job.product : "(全部)",
              s_job.module[0] ? s_job.module : "(全部)",
-             todo, mf);
+             todo, uptodate, mf);
 
     int idx = 0;
     for (int i = 0; i < n; i++) {
         if (s_abort) {
             break;
         }
+        const prod_info_t *pi = prod_by_key(items[i].product);
+        if (pi == NULL ||
+            prod_find_mod_key(pi, items[i].module) == NULL) {
+            continue;
+        }
         if (s_job.product[0] != '\0' &&
             strcasecmp(items[i].product, s_job.product) != 0) {
             continue;
         }
         if (s_job.module[0] != '\0' &&
-            !fw_store_module_eq(items[i].module, s_job.module) &&
-            !fw_store_module_eq(items[i].type, s_job.module)) {
+            !fw_store_module_eq(items[i].module, s_job.module)) {
             continue;
+        }
+        if (fw_catalog_has_ver(items[i].product, items[i].module, items[i].version)) {
+            continue;               /* 与上面统计一致：已是最新的不下 */
         }
 
         char dir[FW_STORE_PATH_LEN];
@@ -626,7 +656,8 @@ esp_err_t fw_dl_start(const char *product, const char *module)
 
     memset(&s_job, 0, sizeof(s_job));
     if (product != NULL && product[0] != '\0') {
-        snprintf(s_job.product, sizeof(s_job.product), "%s", product);
+        /* 认工具 key 也认清单 key（gen3fan → wachome），解析结果里是工具 key */
+        snprintf(s_job.product, sizeof(s_job.product), "%s", prod_canon_key(product));
     }
     if (module != NULL && module[0] != '\0') {
         snprintf(s_job.module, sizeof(s_job.module), "%s", module);

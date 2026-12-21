@@ -131,6 +131,10 @@ static void url_host(const char *url, char *out, size_t cap)
 /* 先把域名解出来再发请求：否则 DNS 失败和 TLS 失败都会报成同一个含糊错误 */
 static bool dns_resolve(const char *host, char *detail, size_t cap)
 {
+    /* 兜底：以太网链路 up / IP Scan 切换可能把 lwIP 全局 DNS 清空，
+     * 解析前先尝试用 WiFi DHCP 记下的 DNS 恢复一次。 */
+    net_wifi_dns_restore();
+
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
@@ -140,6 +144,7 @@ static bool dns_resolve(const char *host, char *detail, size_t cap)
     const int rc = getaddrinfo(host, "443", &hints, &r);
     if (rc != 0 || r == NULL) {
         /* lwIP 的 netdb.h 没导 gai_strerror，直接给 EAI 码，配合 hint 足够判断方向 */
+        net_wifi_dns_log(host);
         snprintf(detail, cap, "%s 解析不了（EAI %d）", host, rc);
         return false;
     }

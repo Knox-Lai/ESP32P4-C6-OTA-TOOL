@@ -9,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -18,29 +19,16 @@
 
 #include "bsp_sdcard.h"
 #include "fw_md5.h"
+#include "prod_cfg.h"       /* 支持产品清单白名单（文档 §2.1 三款产品） */
 
 static const char *TAG = "fw_catalog";
 
-/* 只合并这三款产品的条目（文档 §2.1）。线上清单里还有 gen2fan / fan_g4 / sls 等
- * 8 个产品，本工具既没有它们的设备发现方式也没有升级协议，塞进表格只会误导。
- * 以后适配新产品，改这一行即可。 */
-static const char *const k_products[] = {
-    "colorscaping",
-    "wachome",
-    "ventrix",
-};
-
+/* 只合并受支持的产品（prod_cfg.c 那一张表）：线上清单里还有 gen2fan / fan_g4 /
+ * sls 等未适配产品，本工具既没有它们的设备发现方式也没有升级协议，
+ * 塞进表格只会误导。以后适配新产品，只改 prod_cfg.c。 */
 static bool product_supported(const char *p)
 {
-    if (p == NULL || p[0] == '\0') {
-        return false;
-    }
-    for (size_t i = 0; i < sizeof(k_products) / sizeof(k_products[0]); i++) {
-        if (strcasecmp(p, k_products[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return prod_is_supported(p);
 }
 
 /* 清单放在哪：文档 §2.3 是 firmware/manifest.json；卡根是早期手工摆法；
@@ -139,9 +127,13 @@ esp_err_t fw_catalog_refresh(void)
         return ESP_ERR_INVALID_STATE;
     }
 
-    /* 1) 固件库：文件侧的 path/size/src + 清单暂存区（临时堆缓冲，刷新完就还） */
+    /* 1) 固件库：文件侧的 path/size/src + 清单暂存区（临时堆缓冲，刷新完就还）
+     * 清单暂存按 FW_MF_MAX 而不是 FW_CAT_MAX：按产品白名单解析时每个产品的模块
+     * 还没按 prod_cfg 裁剪（colorscaping 6 + ventrix 10 + sls 10 = 26 条），
+     * 用 FW_CAT_MAX=24 会把排在清单最后的 sls_gateway_host / sls_gateway_linux
+     * 截掉，WAC Home 两行就永远没有线上版本/卡上版本。 */
     fw_item_t *items = malloc(sizeof(fw_item_t) * FW_STORE_MAX);
-    fw_mf_item_t *mf = malloc(sizeof(fw_mf_item_t) * FW_CAT_MAX);
+    fw_mf_item_t *mf = malloc(sizeof(fw_mf_item_t) * FW_MF_MAX);
     bool *used = calloc(FW_STORE_MAX, sizeof(bool));
     if (items == NULL || mf == NULL || used == NULL) {
         free(items);
@@ -154,17 +146,19 @@ esp_err_t fw_catalog_refresh(void)
     const int nf = fw_store_snapshot(items, FW_STORE_MAX);
 
     /* 2) 清单：版本/MD5 侧。读不到不是错误 —— 照样把手上的文件列出来。
-     *    按白名单解析，只留受支持的产品（清单里 36 条 → 这里 ≤16 条）。 */
+     *    按白名单解析（三产品全部模块 26 条），合并时再按模块表裁到 ≤10 条。 */
     int nm = 0;
     s_mani_ok = false;
     s_mani_path[0] = '\0';
 
+    int npkeys = 0;
+    const char *const *pkeys = prod_manifest_keys(&npkeys);
+
     for (size_t i = 0; i < sizeof(k_mani_paths) / sizeof(k_mani_paths[0]); i++) {
         copy_str(s_mani_path, sizeof(s_mani_path), k_mani_paths[i]);
         int n = 0;
-        if (fw_manifest_load_filter(k_mani_paths[i], mf, FW_CAT_MAX, &n,
-                                    k_products,
-                                    (int)(sizeof(k_products) / sizeof(k_products[0]))) == ESP_OK) {
+        if (fw_manifest_load_filter(k_mani_paths[i], mf, FW_MF_MAX, &n,
+                                    pkeys, npkeys) == ESP_OK) {
             nm = n;
             s_mani_ok = true;
             break;
@@ -180,8 +174,13 @@ esp_err_t fw_catalog_refresh(void)
     int n = 0;
     for (int i = 0; i < nm && n < FW_CAT_MAX; i++) {
         const fw_mf_item_t *m = &mf[i];
-        if (!product_supported(m->product)) {
-            continue;               /* 解析时已过滤，这里是双保险 */
+        const prod_info_t *pi = prod_by_key(m->product);
+        if (!product_supported(m->product) || pi == NULL ||
+            prod_find_mod_key(pi, m->module) == NULL) {
+            /* 解析时已按产品白名单过滤；这里再按产品模块表裁掉不需要的模块
+             * （清单 sls 的 10 个模块只留网关 host/linux，ventrix 只留
+             * dmx/iotm/scm），否则待下载数会把其余模块也算进去。 */
+            continue;
         }
         fw_cat_entry_t *e = &s_entries[n];
 
@@ -323,13 +322,14 @@ int fw_catalog_snapshot(fw_cat_entry_t *out, int max, const char *product)
         return 0;
     }
 
+    const char *want = (product != NULL) ? prod_canon_key(product) : NULL;
     if (s_mtx != NULL) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
     }
     int n = 0;
     for (int i = 0; i < s_n && n < max; i++) {
-        if (product != NULL && product[0] != '\0' &&
-            strcasecmp(s_entries[i].product, product) != 0) {
+        if (want != NULL && want[0] != '\0' &&
+            strcasecmp(s_entries[i].product, want) != 0) {
             continue;
         }
         out[n++] = s_entries[i];
@@ -360,18 +360,31 @@ int fw_catalog_pending(void)
 int fw_catalog_pending_product(const char *product)
 {
     int k = 0;
+    const char *want = (product != NULL) ? prod_canon_key(product) : NULL;
     if (s_mtx != NULL) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
     }
     for (int i = 0; i < s_n; i++) {
-        if (!s_entries[i].in_manifest || s_entries[i].has_file) {
+        const fw_cat_entry_t *e = &s_entries[i];
+        if (!e->in_manifest) {
             continue;
         }
-        if (product != NULL && product[0] != '\0' &&
-            strcasecmp(s_entries[i].product, product) != 0) {
+        if (want != NULL && want[0] != '\0' &&
+            strcasecmp(e->product, want) != 0) {
             continue;
         }
-        k++;
+        /* 不能只看 has_file：refresh() 第 2 轮会把"同模块目录里文件名对不上"
+         * 的旧版本文件认领给清单条目。实际文件版本要和清单版本一致才算不缺，
+         * 否则界面会显示"已是最新固件"而卡上还是旧包。 */
+        bool ok = e->has_file;
+        if (ok && e->version[0] != '\0') {
+            char lv[FW_MF_VER_LEN] = "";
+            ok = fw_ver_from_name(e->name, lv, sizeof(lv)) &&
+                 strcmp(lv, e->version) == 0;
+        }
+        if (!ok) {
+            k++;
+        }
     }
     if (s_mtx != NULL) {
         xSemaphoreGive(s_mtx);
@@ -395,6 +408,7 @@ bool fw_catalog_latest_ver(const char *product, const char *module,
 
     bool found = false;
     char best[FW_MF_VER_LEN] = "";
+    const char *want = (product != NULL) ? prod_canon_key(product) : NULL;
 
     if (s_mtx != NULL) {
         xSemaphoreTake(s_mtx, portMAX_DELAY);
@@ -403,8 +417,8 @@ bool fw_catalog_latest_ver(const char *product, const char *module,
         if (!s_entries[i].in_manifest || s_entries[i].version[0] == '\0') {
             continue;
         }
-        if (product != NULL && product[0] != '\0' &&
-            strcasecmp(s_entries[i].product, product) != 0) {
+        if (want != NULL && want[0] != '\0' &&
+            strcasecmp(s_entries[i].product, want) != 0) {
             continue;
         }
         if (!fw_store_module_eq(s_entries[i].module, module)) {
@@ -422,6 +436,163 @@ bool fw_catalog_latest_ver(const char *product, const char *module,
     if (found) {
         copy_str(out, cap, best);
     }
+    return found;
+}
+
+bool fw_catalog_has_ver(const char *product, const char *module,
+                        const char *version)
+{
+    if (module == NULL || module[0] == '\0' ||
+        version == NULL || version[0] == '\0') {
+        return false;
+    }
+
+    const char *want = (product != NULL) ? prod_canon_key(product) : NULL;
+    bool ok = false;
+
+    if (s_mtx != NULL) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+    }
+    for (int i = 0; i < s_n && !ok; i++) {
+        const fw_cat_entry_t *e = &s_entries[i];
+        if (!e->has_file) {
+            continue;
+        }
+        if (want != NULL && want[0] != '\0' && e->product[0] != '\0' &&
+            strcasecmp(e->product, want) != 0) {
+            continue;
+        }
+        if (!fw_store_module_eq(e->module, module)) {
+            continue;
+        }
+        char lv[FW_MF_VER_LEN] = "";
+        if (fw_ver_from_name(e->name, lv, sizeof(lv)) &&
+            strcmp(lv, version) == 0) {
+            ok = true;
+        }
+    }
+    if (s_mtx != NULL) {
+        xSemaphoreGive(s_mtx);
+    }
+    return ok;
+}
+
+bool fw_catalog_card_ver(const char *product, const char *module,
+                         char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (module == NULL || module[0] == '\0') {
+        return false;
+    }
+
+    bool found = false;
+    char best[FW_MF_VER_LEN] = "";
+    const char *want = (product != NULL) ? prod_canon_key(product) : NULL;
+
+    if (s_mtx != NULL) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+    }
+    for (int i = 0; i < s_n; i++) {
+        const fw_cat_entry_t *e = &s_entries[i];
+        if (!e->has_file) {
+            continue;
+        }
+        /* 散落副本（产品为空）也算候选；属于别的产品的跳过 */
+        if (want != NULL && want[0] != '\0' && e->product[0] != '\0' &&
+            strcasecmp(e->product, want) != 0) {
+            continue;
+        }
+        if (!fw_store_module_eq(e->module, module)) {
+            continue;
+        }
+
+        char lv[FW_MF_VER_LEN] = "";
+        if (!fw_ver_from_name(e->name, lv, sizeof(lv))) {
+            /* 文件名带不出版本的副本无法与线上版本比较，跳过（下载侧同样
+             * 认不出它，会按缺失重新下一份标准命名的包） */
+            continue;
+        }
+        if (!found || fw_ver_cmp(lv, best) > 0) {
+            copy_str(best, sizeof(best), lv);
+            found = true;
+        }
+    }
+    if (s_mtx != NULL) {
+        xSemaphoreGive(s_mtx);
+    }
+
+    if (found) {
+        copy_str(out, cap, best);
+    }
+    return found;
+}
+
+/* 特殊版本用：清单缓存里这个（清单产品 key, 模块, 版本）条目的期望 MD5。
+ *
+ * 设备 REST 只报运行版本串（/device 的 iotmVer/scmVer、/fixture 与 /dmx 的 fwVer），
+ * 不报运行镜像的 MD5；特殊版本要判断"卡上这颗包和设备正在跑的那份是否同一份"，
+ * 只能拿卡上清单缓存（manifest.json）里该版本的 md5 当参照。
+ * 只读本地缓存（不联网、不扫描固件目录）；找不到就返回 false，调用方照常下发，
+ * 绝不能把"查不到"当成"相同"而误跳过。 */
+bool fw_catalog_manifest_md5(const char *manifest_product, const char *module,
+                             const char *version, char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    if (manifest_product == NULL || manifest_product[0] == '\0' ||
+        module == NULL || module[0] == '\0' ||
+        version == NULL || version[0] == '\0') {
+        return false;
+    }
+
+    fw_mf_item_t *v = heap_caps_malloc(sizeof(fw_mf_item_t) * FW_MF_MAX,
+                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (v == NULL) {
+        v = malloc(sizeof(fw_mf_item_t) * FW_MF_MAX);
+    }
+    if (v == NULL) {
+        return false;
+    }
+
+    int pn = 0;
+    const char *const *prods = prod_manifest_keys(&pn);
+    bool found = false;
+    for (size_t i = 0; i < sizeof(k_mani_paths) / sizeof(k_mani_paths[0]) && !found; i++) {
+        /* 不存在的路径自己先静默跳过：fw_manifest_load 对打不开会打 W 级日志，
+         * 特殊版本每颗模块都要查一次，卡上没放清单时不能因此刷屏 */
+        struct stat st;
+        if (stat(k_mani_paths[i], &st) != 0 || !S_ISREG(st.st_mode)) {
+            continue;
+        }
+        int n = 0;
+        if (fw_manifest_load_filter(k_mani_paths[i], v, FW_MF_MAX, &n, prods, pn) != ESP_OK) {
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            if (strcasecmp(v[k].product, manifest_product) != 0) {
+                continue;
+            }
+            if (!fw_store_module_eq(v[k].module, module)) {
+                continue;
+            }
+            if (fw_ver_cmp(v[k].version, version) != 0) {
+                continue;
+            }
+            if (v[k].md5[0] == '\0') {
+                continue;
+            }
+            copy_str(out, cap, v[k].md5);
+            found = true;
+            break;
+        }
+    }
+
+    free(v);
     return found;
 }
 
@@ -528,6 +699,104 @@ void fw_catalog_log(void)
                  (unsigned)((e->size + 1023u) / 1024u),
                  e->has_file ? "有文件" : "缺文件", e->name);
     }
+}
+
+esp_err_t fw_catalog_prune_old(const char *product, fw_prune_res_t *res)
+{
+    if (res != NULL) {
+        memset(res, 0, sizeof(*res));
+    }
+    if (product == NULL || product[0] == '\0') {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* 产品 key 归一：传清单 key（gen3fan）或工具 key（wachome）都指向同一目录 */
+    product = prod_canon_key(product);
+
+    /* 目录条目 24 × ~250 B ≈ 6 KB：用堆而不是栈（调用任务栈只有 8 KB） */
+    fw_cat_entry_t *v = malloc(sizeof(*v) * FW_CAT_MAX);
+    if (v == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    int n = 0;
+    if (s_mtx != NULL) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+    }
+    for (int i = 0; i < s_n && n < FW_CAT_MAX; i++) {
+        if (strcasecmp(s_entries[i].product, product) == 0) {
+            v[n++] = s_entries[i];
+        }
+    }
+    if (s_mtx != NULL) {
+        xSemaphoreGive(s_mtx);
+    }
+
+    char prefix[FW_STORE_PATH_LEN];
+    const int plen = snprintf(prefix, sizeof(prefix), "%s/%s/", FW_STORE_FW_ROOT, product);
+    if (plen < 0 || plen >= (int)sizeof(prefix)) {
+        free(v);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    int removed = 0;
+    int failed  = 0;
+    uint32_t bytes = 0;
+
+    for (int i = 0; i < n; i++) {
+        const fw_cat_entry_t *e = &v[i];
+        if (e->in_manifest || !e->has_file || e->src != FW_SRC_SD) {
+            continue;
+        }
+        /* 只清下载目录（带模块子目录）里的文件；平铺/卡根副本不归这里管 */
+        if (e->module[0] == '\0' || e->path[0] == '\0' ||
+            strncasecmp(e->path, prefix, (size_t)plen) != 0) {
+            continue;
+        }
+
+        /* 同模块的清单条目必须本地已经有文件（新版本落卡）才允许删旧的 */
+        const fw_cat_entry_t *m = NULL;
+        for (int k = 0; k < n; k++) {
+            if (!v[k].in_manifest || !v[k].has_file) {
+                continue;
+            }
+            if (fw_store_module_eq(e->module, v[k].module)) {
+                m = &v[k];
+                break;
+            }
+        }
+        if (m == NULL || strcasecmp(m->path, e->path) == 0) {
+            continue;
+        }
+
+        /* 文件名版本和清单最新版本一致：是重命名副本，不是旧版本，保留 */
+        char ev[FW_MF_VER_LEN];
+        if (m->version[0] != '\0' && fw_ver_from_name(e->name, ev, sizeof(ev)) &&
+            strcmp(ev, m->version) == 0) {
+            continue;
+        }
+
+        if (unlink(e->path) == 0) {
+            removed++;
+            bytes += e->size;
+            ESP_LOGI(TAG, "清理旧固件 %s（模块 %s 最新 %s）", e->path,
+                     m->module, m->version[0] ? m->version : "-");
+        } else {
+            failed++;
+            ESP_LOGW(TAG, "旧固件删不掉：%s", e->path);
+        }
+    }
+
+    free(v);
+
+    if (res != NULL) {
+        res->removed = removed;
+        res->failed  = failed;
+        res->bytes   = bytes;
+    }
+    if (removed > 0) {
+        fw_store_request_scan();
+    }
+    return ESP_OK;
 }
 
 esp_err_t fw_catalog_init(void)

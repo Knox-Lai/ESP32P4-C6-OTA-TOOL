@@ -112,31 +112,70 @@ static bool name_is_module(const char *name, const char *module);
 
 static bool prefix_is(const char *name, const char *pre)
 {
-    return strncasecmp(name, pre, strlen(pre)) == 0;
+    /* 文件名与模块 key 的分隔符不统一：清单 key 是 sls_gateway_host，
+     * 文件名是 SLS-GATEWAY-HOST-01-02-0029.bin；比较时把 '-' 和 '_'
+     * 视为同一个分隔符，避免带上下划线的新模块永远匹配不上。 */
+    for (size_t i = 0; pre[i] != '\0'; i++) {
+        char a = name[i];
+        if (a == '\0') {
+            return false;
+        }
+        char b = pre[i];
+        if (a == '-') {
+            a = '_';
+        }
+        if (b == '-') {
+            b = '_';
+        }
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* 模块名归一。清单里 panel 模块的 key 叫 `ctrl_panel`，卡上目录和界面选的是
  * `panel`，两者是同一个东西 —— 不归一就会出现"清单里有、一条都没筛出来"
  * （fwget panel → 共 0 条）和"明明有同版本还重复下载"两个问题。
- * 其他名字原样返回，比较时大小写不敏感。 */
+ * 其他名字原样返回，比较时大小写不敏感。
+ *
+ * 注意：**不再把 dcm2 / dcm2_cct 归成 dcm**。ColorScaping 只有一个 dcm(RGBWW)，
+ * 但 Ventrix 的 dcm(03.72)、dcm2(05.02)、dcm2_cct(05.42) 是三份不同镜像，
+ * 以前按前缀家族合并会让 fw_catalog_latest_ver("ventrix","dcm") 拿到 05.42，
+ * 也会让 dcm2 的文件被误认领给 dcm。同一颗芯片的关系只在"文件名前缀"那层
+ * 做模糊判断（name_is_module），模块身份比较必须精确。 */
 static const char *module_norm(const char *m)
 {
-    return (strcasecmp(m, "ctrl_panel") == 0) ? "panel" : m;
+    if (m == NULL) {
+        return NULL;
+    }
+    if (strcasecmp(m, "ctrl_panel") == 0) {
+        return "panel";
+    }
+    /* WAC Home（SLS）网关固件：清单 key 是 sls_gateway_linux / sls_gateway_host，
+     * 但卡上现场目录按界面标签命名成 LINUX / host（见 prod_cfg 的 label）。
+     * 两边归一到清单 key，否则目录里的文件永远认领不到清单条目，线上/卡上都不显示。 */
+    if (strcasecmp(m, "linux") == 0 || strcasecmp(m, "sls_gateway_linux") == 0) {
+        return "sls_gateway_linux";
+    }
+    if (strcasecmp(m, "host") == 0 || strcasecmp(m, "sls_gateway_host") == 0) {
+        return "sls_gateway_host";
+    }
+    return m;
 }
 
-/* 目录名 / 清单 key 算不算这个模块。DCM 则是一个家族（dcm / dcm2 / dcm2_cct）。 */
+/* 目录名 / 清单 key / 模块参数是不是同一个模块（归一后精确相等） */
 static bool dir_is_module(const char *dir, const char *module)
 {
     const char *d = module_norm(dir);
     const char *m = module_norm(module);
-
-    if (strcasecmp(d, m) == 0) {
-        return true;
-    }
-    if (strcasecmp(m, "dcm") == 0) {
-        return (strncasecmp(d, "dcm", 3) == 0);
-    }
-    return false;
+    return strcasecmp(d, m) == 0;
 }
 
 bool fw_store_module_eq(const char *name, const char *module)
@@ -150,7 +189,9 @@ bool fw_store_module_eq(const char *name, const char *module)
 /* 文件名前缀算不算这个模块。同一个模块在不同产品/不同命名习惯下前缀不止一个：
  *   DCM  -> DCM / RGBWW（colorscaping） / CCT（双色温变体）
  *   PANEL-> PANEL / CTRL_PANEL
- */
+ *   Ventrix 的 sensor / sensor2 / motor / motor2 都是 SENSOR-* / MOTOR-* 前缀，
+ *   dcm2 / dcm2_cct 的镜像文件名也以 DCM- 开头，前缀分辨不出来 —— 这条只用于
+ *   没摆在模块目录里的散落副本，摆在 <product>/<module>/ 下的以目录名为准。 */
 bool fw_store_name_is_module(const char *name, const char *module)
 {
     return name_is_module(name, module);
@@ -164,10 +205,20 @@ static bool name_is_module(const char *name, const char *module)
         return true;
     }
     if (strcasecmp(m, "dcm") == 0) {
-        return prefix_is(name, "DCM") || prefix_is(name, "RGBWW") || prefix_is(name, "CCT");
+        return prefix_is(name, "RGBWW") || prefix_is(name, "CCT");
     }
     if (strcasecmp(m, "panel") == 0) {
         return prefix_is(name, "CTRL_PANEL");
+    }
+    /* Ventrix 的 sensor/sensor2 都是 SENSOR-*，motor/motor2 都是 MOTOR-* */
+    if (strcasecmp(m, "sensor") == 0 || strcasecmp(m, "sensor2") == 0) {
+        return prefix_is(name, "SENSOR");
+    }
+    if (strcasecmp(m, "motor") == 0 || strcasecmp(m, "motor2") == 0) {
+        return prefix_is(name, "MOTOR");
+    }
+    if (strcasecmp(m, "dcm2") == 0 || strcasecmp(m, "dcm2_cct") == 0) {
+        return prefix_is(name, "DCM");
     }
     return false;
 }

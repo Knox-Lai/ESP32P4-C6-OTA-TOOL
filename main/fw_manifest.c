@@ -12,6 +12,8 @@
 
 #include "esp_log.h"
 
+#include "prod_cfg.h"   /* 清单外层 key → 工具产品 key（gen3fan → wachome 等） */
+
 static const char *TAG = "fw_manifest";
 
 /* 真实清单（unifiedfirmwares.json）约 9 KB，且会随产品增加而变大。
@@ -300,6 +302,20 @@ esp_err_t fw_manifest_parse_filter(const char *json, fw_mf_item_t *out, int max,
             break;
         }
 
+        /* 平坦结构产品（gen2fan / gen3fan / uvcfan）：产品对象下面直接是
+         * version/link/md5（还夹着 remotes 数组、nd_remote 对象），没有模块层。
+         * 先读顶层标量；只有配置为 single_fw 且受支持的产品才合成条目，
+         * 当前三款支持产品都是模块结构，这类产品解析时直接忽略。 */
+        char pver[FW_MF_VER_LEN] = "";
+        char plink[FW_MF_LINK_LEN] = "";
+        char pmd5[FW_MF_MD5_LEN] = "";
+        const bool has_pver  = field_str(p, prod_end, "version", pver, sizeof(pver)) &&
+                               pver[0] != '\0';
+        const bool has_plink = field_str(p, prod_end, "link", plink, sizeof(plink)) &&
+                               plink[0] != '\0';
+        (void)field_str(p, prod_end, "md5", pmd5, sizeof(pmd5));
+        const int n_before = *n;
+
         const char *q = p + 1;
         while (q < prod_end) {
             q = skip_ws(q);
@@ -325,7 +341,7 @@ esp_err_t fw_manifest_parse_filter(const char *json, fw_mf_item_t *out, int max,
             }
             q = skip_ws(q + 1);
             if (*q != '{') {
-                /* 单固件设备（gen2fan / gen3fan / uvcfan）的产品对象里直接是
+                /* 平坦结构设备（gen2fan / gen3fan / uvcfan）的产品对象里直接是
                  * version/link/md5，还有 remotes 数组和 nd_remote 对象。
                  * 这些产品不走模块 OTA，跳过值即可 —— 但绝不能 break，
                  * 否则同一文件里排在它后面的产品会被整段丢掉。 */
@@ -357,7 +373,7 @@ esp_err_t fw_manifest_parse_filter(const char *json, fw_mf_item_t *out, int max,
                 fw_mf_item_t *it = &out[*n];
                 memset(it, 0, sizeof(*it));
 
-                copy_field(it->product, sizeof(it->product), product);
+                copy_field(it->product, sizeof(it->product), prod_canon_key(product));
                 /* module 存 JSON 内层 key：ventrix 的 dcm/dcm2 都叫 type=dcm，
                  * 只有 key 能区分是两个不同镜像。 */
                 copy_field(it->module, sizeof(it->module), key);
@@ -371,6 +387,26 @@ esp_err_t fw_manifest_parse_filter(const char *json, fw_mf_item_t *out, int max,
             }
 
             q = mod_end;
+        }
+
+        /* 单固件设备：没有模块对象，合成 iotm 条目（版本/MD5 来自产品顶层字段）。
+         * 数组/嵌套对象（remotes / nd_remote）在 field_str 里已被整体跳过。
+         * 只对产品配置里 single_fw=true 且受支持的产品合成；当前支持的
+         * 三款产品均为模块结构，flat 产品（gen2fan / gen3fan / uvcfan）跳过。 */
+        const prod_info_t *sp = prod_by_manifest_key(product);
+        if (*n == n_before && has_pver && has_plink && sp != NULL && sp->single_fw &&
+            *n < max && want_product(product, products, nprod)) {
+            fw_mf_item_t *it = &out[*n];
+            memset(it, 0, sizeof(*it));
+            copy_field(it->product, sizeof(it->product), prod_canon_key(product));
+            copy_field(it->module, sizeof(it->module), "iotm");
+            copy_field(it->type, sizeof(it->type), "iotm");
+            it->sub_type = FW_MF_SUB_NONE;
+            copy_field(it->desc, sizeof(it->desc), "IOTM");
+            copy_field(it->version, sizeof(it->version), pver);
+            copy_field(it->link, sizeof(it->link), plink);
+            lower_copy(it->md5, pmd5, sizeof(it->md5));
+            (*n)++;
         }
 
         p = prod_end;
@@ -487,8 +523,9 @@ const fw_mf_item_t *fw_manifest_find(const fw_mf_item_t *v, int n,
     if (v == NULL || product == NULL) {
         return NULL;
     }
+    const char *want = prod_canon_key(product);
     for (int i = 0; i < n; i++) {
-        if (strcasecmp(v[i].product, product) != 0) {
+        if (strcasecmp(v[i].product, want) != 0) {
             continue;
         }
         if (module == NULL || strcasecmp(v[i].module, module) == 0) {
@@ -577,18 +614,44 @@ bool fw_ver_from_name(const char *name, char *out, size_t cap)
     }
     out[0] = '\0';
 
+    /* 只取文件扩展名之前的文件名段：Linux 侧固件扩展名 `.jffs2` 自带数字 2，
+     * 不剥掉会被当成第 4 段版本号，把 SLS-GATEWAY-LINUX-02-01-0001.jffs2
+     * 错解析成 01.01.0002（界面显示卡上版本错误、又以为缺件反复下载）。
+     * 仅当最后一个 '.' 后面是短扩展名（含字母、无分隔符）时才当作扩展名，
+     * 避免误伤 `IOTM-01.04.0196` 这种用 '.' 分隔版本段的名字。 */
+    size_t len = strlen(name);
+    const char *dot = strrchr(name, '.');
+    if (dot != NULL && dot[1] != '\0') {
+        const char *q = dot + 1;
+        bool has_alpha = false;
+        bool ext_ok = true;
+        for (; *q != '\0'; q++) {
+            const char c = *q;
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                has_alpha = true;
+            } else if (c < '0' || c > '9') {
+                ext_ok = false;
+                break;
+            }
+        }
+        if (ext_ok && has_alpha && (size_t)(q - (dot + 1)) <= 8) {
+            len = (size_t)(dot - name);
+        }
+    }
+    const char *end = name + len;
+
     unsigned g[4] = {0};
     int n = 0;
     const char *p = name;
 
-    while (*p != '\0' && n < 4) {
+    while (p < end && n < 4) {
         if (*p < '0' || *p > '9') {
             p++;
             continue;
         }
         unsigned x = 0;
         int digits = 0;
-        while (*p >= '0' && *p <= '9') {
+        while (p < end && *p >= '0' && *p <= '9') {
             if (digits < 5) {
                 x = x * 10u + (unsigned)(*p - '0');
             }

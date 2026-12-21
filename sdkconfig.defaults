@@ -58,6 +58,9 @@ CONFIG_LWIP_DHCPS_REPORT_CLIENT_HOSTNAME=y
 CONFIG_LWIP_DHCPS_MAX_HOSTNAME_LEN=32
 # 租约表大小：默认 8，与地址池数量无关（池再大也只能同时挂 8 台）。按 16 留余量。
 CONFIG_LWIP_DHCPS_MAX_STATION_NUM=16
+# 批量升级最多 4 路并发 POST（ota_sched 的发送 worker 池），再叠加调度任务的
+# 回读探测、DHCP/mDNS 等；默认 10 个 socket 峰值偏紧，提到 16。
+CONFIG_LWIP_MAX_SOCKETS=16
 
 # 日志
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y

@@ -209,7 +209,7 @@ static const char HTML_1[] =
 static const char HTML_2[] =
     "</b></p>"
     /* 工程名单独一段，由 index_get() 运行时注入。文件名规范是
-     * “<工程名>_v<主>.<次>.<修订>.bin”，把工程名硬写进脚本的话，以后改
+     * “<工程名>_v<主>.<次>[.<修订>].bin”，把工程名硬写进脚本的话，以后改
      * project() 就得记得同步这里，漏一次就是“所有文件都被拒”。
      * hidden 只是不显示，textContent 照样读得到。 */
     "<span id=\"pn\" hidden>";
@@ -241,7 +241,7 @@ static const char HTML_3[] =
     "oldB:'设备正在运行 {v}，选中的固件是 {old}。继续会把版本降级。',"
     "cancel:'取消',cont:'仍要上传',"
     "badt:'文件名不符',badn:'文件名不符合规范',ok:'知道了',"
-    "badB:'文件名需为 {name}_v<主>.<次>.<修订>.bin，例如 {name}_v1.0.2.bin。"
+    "badB:'文件名需为 {name}_v<主>.<次>[.<修订>].bin，例如 {name}_v1.4.bin。"
     "请重命名后再选择。',"
     "up:'正在上传 ',done:'校验通过，设备正在重启…约 10 秒后可重新连接路由器',"
     "fail:'失败：',net:'网络中断，请重新连接热点后重试',"
@@ -259,8 +259,8 @@ static const char HTML_3[] =
     "Continuing will downgrade it.',"
     "cancel:'Cancel',cont:'Upload anyway',"
     "badt:'Wrong file name',badn:'file name does not match the rule',ok:'OK',"
-    "badB:'The file must be named {name}_v<major>.<minor>.<patch>.bin, "
-    "for example {name}_v1.0.2.bin. Rename it and choose again.',"
+    "badB:'The file must be named {name}_v<major>.<minor>[.<patch>].bin, "
+    "for example {name}_v1.4.bin. Rename it and choose again.',"
     "up:'Uploading ',"
     "done:'Verified, rebooting… reconnect in about 10 seconds',fail:'Failed: ',"
     "net:'Connection lost. Reconnect to the hotspot and retry.',"
@@ -279,14 +279,15 @@ static const char HTML_3[] =
     "function fmt(n){if(n>=1048576){return (n/1048576).toFixed(2)+' MB';}"
     "if(n>=1024){return Math.round(n/1024)+' KB';}return n+' B';}"
     /* 版本号比大小：v1.0.10 > v1.0.9，按字符串比会反。归一成
-     * 主*1000000 + 次*1000 + 修订 的整数；解析不出（自定义版本串）
+     * 主*1000000 + 次*1000 + 修订 的整数；版本号支持两级（v1.4）和
+     * 三级（v1.0.2），缺省修订按 0 算；解析不出（自定义版本串）
      * 返回 -1，调用方当成"无法判断"，不做任何提示。 */
-    "function vnum(s){var m=/(\\d+)\\.(\\d+)\\.(\\d+)/.exec(s||'');"
+    "function vnum(s){var m=/(\\d+)\\.(\\d+)(?:\\.(\\d+))?/.exec(s||'');"
     "return m?parseInt(m[1],10)*1000000+parseInt(m[2],10)*1000"
-    "+parseInt(m[3],10):-1;}"
+    "+(m[3]?parseInt(m[3],10):0):-1;}"
     "var PN=$('pn').textContent.trim(),CURV=$('cur').textContent.trim(),"
     "CUR=vnum(CURV),warn=0,selVer='',bad=0;"
-    /* 文件名规范：<工程名>_v<主>.<次>.<修订>.bin（大小写不敏感）。
+    /* 文件名规范：<工程名>_v<主>.<次>[.<修订>].bin（大小写不敏感）。
      * 工程名来自注入的 #pn，不写死；万一没注入，就直接放行 ——
      * 拦错人的代价比漏拦大，格式本身服务端还会做镜像校验。 */
     "function nameOk(n){"
@@ -295,7 +296,7 @@ static const char HTML_3[] =
     "if(n.length<=b.length+e.length){return false;}"
     "if(n.substr(0,b.length).toLowerCase()!==b.toLowerCase()){return false;}"
     "if(n.substr(n.length-e.length).toLowerCase()!==e.toLowerCase()){return false;}"
-    "return /^\\d+\\.\\d+\\.\\d+$/.test(n.substring(b.length,n.length-e.length));}"
+    "return /^\\d+\\.\\d+(?:\\.\\d+)?$/.test(n.substring(b.length,n.length-e.length));}"
     /* 只负责把当前选择画到框里，不碰文件 —— 换语言时也调它，
      * 这样不会因为重新解析而把确认弹窗再弹一遍。
      * 上传中（f.disabled）不改 go.disabled / msg，否则会把按钮重新
@@ -401,7 +402,7 @@ static esp_err_t index_get(httpd_req_t *req)
      * 手机上看只会觉得版本号乱码。 */
     httpd_resp_sendstr_chunk(req, APP_VERSION);
     httpd_resp_sendstr_chunk(req, HTML_2);
-    /* 工程名：网页拿它拼文件名规范（<工程名>_v<主>.<次>.<修订>.bin）。
+    /* 工程名：网页拿它拼文件名规范（<工程名>_v<主>.<次>[.<修订>].bin）。
      * 走 esp_app_desc 而不是写死字面量，改 project() 之后自动跟上。 */
     httpd_resp_sendstr_chunk(req, esp_app_get_description()->project_name);
     httpd_resp_sendstr_chunk(req, HTML_3);

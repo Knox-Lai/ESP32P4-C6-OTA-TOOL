@@ -93,7 +93,7 @@ static void print_help(void)
            "                  对第 n 台推固件库第 k 项，module=iotm|scm|dcm\r\n"
            "  plan <n> [产品]  自动判版：打印设备/本地/清单三方版本与结论（不下发）\r\n"
            "  plan run <n> [产品]\r\n"
-           "                  只升第 n 台：按 PANEL→ELV→DMX→SCM→IOTM 推送并回读确认\r\n"
+           "                  只升第 n 台：按产品配置的模块顺序（ColorScaping：PANEL→ELV→DMX→SCM→IOTM）推送并回读确认\r\n"
            "  plan all        所有在线且已识别的设备批量升级（同一时刻只发一路）\r\n"
            "  plan            看本轮各台进度；plan stop 取消\r\n"
            "  fw ls           列出固件库（TF + 内部仓库，列之前先探一次 TF 卡）\r\n"
@@ -106,7 +106,7 @@ static void print_help(void)
            "                  算第 n 条 MD5 并与清单比对（几 MB 会顿几百毫秒）\r\n"
            "  fwsync          联网拉最新清单覆盖卡上缓存（HTTPS，几秒）\r\n"
            "  fwcat links [产品]  列出本地缺的固件及其完整下载地址（可直接拿去浏览器下）\r\n"
-           "  fwget [产品] [模块] 按清单下载缺失的固件到卡上（默认 colorscaping）\r\n"
+           "  fwget [产品] [模块] 按清单下载缺失的固件到卡上（产品：colorscaping/wachome/ventrix，默认 colorscaping）\r\n"
            "  fwget status   看下载进度；fwget stop 取消\r\n"
            "  dns [域名]      看 WiFi 拿到的 DNS，并试解析一个域名（排查下载失败）\r\n"
            "  model test <s>  看型号匹配结果，例：model test \"ventrix cpu\"\r\n"
@@ -361,7 +361,7 @@ static void plan_usage(void)
 {
     printf("\r\n[计划] 还没有计划\r\n"
            "  plan <n> [产品]       只判版：打印三方版本与每颗的结论（不下发）\r\n"
-           "  plan run <n> [产品]   只升第 n 台：PANEL→ELV→DMX→SCM→IOTM\r\n"
+           "  plan run <n> [产品]   只升第 n 台：按产品配置的模块顺序推送\r\n"
            "  plan all              所有在线且已识别的设备批量升级\r\n"
            "  plan                  看本轮各台进度；plan stop 取消\r\n"
            "  产品可省略：按设备型号推（colorscaping / ventrix）\r\n\r\n");
@@ -510,7 +510,7 @@ static void cmd_plan(int argc, char **argv)
             printf("\r\n启动失败：%s\r\n\r\n", esp_err_to_name(err));
             return;
         }
-        printf("\r\n已开始：先判五颗，再按 PANEL→ELV→DMX→SCM→IOTM 执行\r\n"
+        printf("\r\n已开始：先判版，再按产品配置的模块顺序执行（ColorScaping：PANEL→ELV→DMX→SCM→IOTM）\r\n"
                "进度看 plan，取消用 plan stop\r\n\r\n");
         return;
     }

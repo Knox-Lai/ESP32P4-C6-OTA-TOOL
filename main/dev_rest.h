@@ -36,8 +36,46 @@ esp_err_t dev_rest_init(void);
  */
 esp_err_t dev_rest_start(void);
 
-/** @brief 请求立刻重扫一次（UI 的"刷新"按钮用，当前没接，留给后续） */
+/** @brief 请求立刻重扫一次（设置页"立即扫描"用；会清掉 IP Scan 判空缓存） */
 void dev_rest_scan_now(void);
+
+/**
+ * @brief 发现方式切换（mDNS ↔ IP Scan）或地址变更后调用：
+ *        清掉旧模式遗留的扫描状态与 IP Scan 判空缓存，立刻按当前模式重扫，
+ *        并给一段"新网段宽限期"（期间的探测失败不进 60 s 判空缓存），
+ *        避免切换时设备还没拿到地址/还没应答就被缓存挡住，必须重启才能搜到。
+ * @note  任意任务可调（内部只置标志，不阻塞）。
+ */
+void dev_rest_on_mode_change(void);
+
+/**
+ * @brief 收到新的 DHCP 租约：租约已由 dev_discovery_handle_lease 写入设备表，
+ *        probe_unknown 下一拍就会直接读 /device；这里只续一下宽限期并唤醒，
+ *        不触发整 /24 重扫（避免切换/租约时连续两轮 12 s 阻塞扫描）。
+ * @note  可能在 lwIP 线程上下文调用，只做无锁标志写。
+ */
+void dev_rest_lease_kick(void);
+
+/**
+ * @brief 最近一次发现扫描的状态快照（UI 轮询用，无锁原子读）。
+ * @note  scanning   本轮扫描是否正在跑（mDNS 查询窗口或 IP Scan 期间为 true）
+ *        scanned    本次上电后是否至少完成过一轮扫描
+ *        answered   mDNS 模式下本轮是否收到过 _easylink._tcp 应答
+ *        no_ip      扫描时以太网还没拿到 DHCP 地址
+ *        last_found 上一轮识别/发现的设备台数
+ *        last_mode  disc_mode_t（0 = mDNS，1 = IP Scan）
+ */
+typedef struct {
+    bool     scanning;
+    bool     scanned;
+    bool     answered;
+    bool     no_ip;
+    int      last_found;
+    uint8_t  last_mode;
+    uint32_t last_scan_ms;
+} dev_rest_status_t;
+
+void dev_rest_get_status(dev_rest_status_t *out);
 
 /**
  * @brief 读 IOTM / SCM 版本：发一次 `POST /device`，取 iotmVer / scmVer 原串并落表。
@@ -117,6 +155,18 @@ esp_err_t dev_rest_probe_dmx(uint32_t ip_net, int action, int dump);
  */
 esp_err_t dev_rest_probe_scm(uint32_t ip_net, int action, uint32_t addr,
                              const char *payload, int dump);
+
+/**
+ * @brief 关闭指定模块的固件版本校验（特殊版本刷写前置动作）
+ *
+ * 发 `POST /scmDebug {"action":6,"addr":A,"payload":"ota_ver_verify_en 0"}`，
+ * 要求 HTTP 200 且响应 result 为 "0" 才算成功；任何一步失败返回非 ESP_OK。
+ * addr 由调用方按模块给（SCM/DMX/ELV/PANEL 见 fw_ota.h 的 FW_ADDR_*）。
+ *
+ * @note 使用 dev_rest 的共享响应缓冲，firmware batch 任务在发送前串行调用；
+ *       心跳在 OTA 期间本来就被挂起，不会与之并发。
+ */
+esp_err_t dev_rest_disable_ota_verify(uint32_t ip_net, uint32_t addr);
 
 #ifdef __cplusplus
 }

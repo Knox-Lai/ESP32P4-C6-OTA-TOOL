@@ -50,8 +50,23 @@ typedef struct {
     bool     online;                    /* miss 计数派生，连续 2 次无应答判离线 */
     bool     identified;                /* id 字段是否有效 */
     bool     probe_notified;            /* 已提示过“有 DHCP 但不应答发现协议”，只提示一次 */
+    /**
+     * apply_device() 已经成功走完过一次完整 /device 解析。
+     * mDNS 兜底识别（apply_mdns_only）时保持 false，快速轮还要再补一次 /device。
+     * 不用 rest_ver 是否非空来判断：有的型号（如 WAC Home）不一定报 restVer，
+     * 按 restVer 判会让快速轮每拍都给它重发一次 /device，白白占住发现循环。
+     */
+    bool     rest_full;
     uint8_t  mac[6];                    /* 全 0 表示未知（静态 IP 设备） */
     uint32_t ip;                        /* 网络字节序，可直接用于 sockaddr_in */
+    /**
+     * 设备显示名（UI「型号 | 设备名」里的设备名）。写入优先级（高 → 低）：
+     *   1) /device 的 deviceName（缺失时退而取 name）
+     *   2) mDNS 实例名（如 WAC_WH_566BDB / STRUT_FA1CDC / WAC_CS_7E2FD0）
+     *   3) DHCP 租约带的主机名
+     *   4) 型号前缀 + STA MAC 后 3 字节（WAC_CS_ / WAC_WH_ / STRUT_）
+     * 见 dev_rest.c apply_device()；租约事件不会覆盖已有的高优先级名字。
+     */
     char     hostname[33];              /* REST 用 /device 的 deviceName；私有协议用 DHCP 主机名 */
     /**
      * 外接模块类型，取自 /device 的 accessoryType（文档：0=none，1=0-10V ADC，2=DMX）。
@@ -59,6 +74,12 @@ typedef struct {
      * 单独放这里而不是塞进 dev_identity_t：后者是 44 字节定长线上格式，不能加字段。
      */
     uint8_t  acc_type;
+    /**
+     * mDNS SRV 记录里广告的服务端口（设备文档为 443）。
+     * 只作为发现结果保留并打日志；真机实测 REST/OTA 实际在 HTTP 80 上提供，
+     * 通信层仍按已实测规则连 80（见 dev_rest.c 的端口说明）。
+     */
+    uint16_t service_port;
     /**
      * SCM 子模块固件版本，取自 /device 的 scmVer（如 "03.43"）。
      * 一台设备可能同时有 IOTM（主控）和 SCM（子板）两颗固件，主控版本在
@@ -76,6 +97,12 @@ typedef struct {
      */
     char     iotm_ver[16];
     char     scm_ver_raw[16];
+    /**
+     * WAC SLS（systemType=WAC_SLS，归在 WAC Home 产品下）的 HOST 版本，
+     * 取自 /device 的 hostVer（原串，如 "01.02.0029"）。该型号只报 iotmVer
+     * 和 hostVer，设备详情页软件版本两格就显示这两项。
+     */
+    char     host_ver[16];
 
     /* 下面四项都是 /device 直接给出的原值，界面按文档字段名原样显示。
      * 全部为"没报"时保持 0/空串，UI 画 "-"。 */
@@ -115,6 +142,18 @@ typedef struct {
     uint32_t last_seen_ms;              /* 最后一次收到应答的时刻 */
     uint32_t next_poll_ms;
     uint8_t  miss;                      /* 连续未应答次数，收到应答清零 */
+    /**
+     * mDNS 兜底在线后的探测宽限期截止时刻（0 = 无宽限）。
+     * 设备刚上电时 mDNS 往往比 httpd 先起来：apply_mdns_only 先把设备标成在线，
+     * 紧接着 probe_alive 的 TCP 80 单次失败会立刻把它判离线；TTL 移出表后
+     * 下一次 mDNS 又加回来，界面反复"掉线几次"。
+     * 宽限期内 miss 照记但不转离线；/device 一旦读通（apply_identity）清 0，
+     * 之后拔线仍按 1 次失败快速判离线。
+     * 除启动宽限外，/device 超时（TCP 可达、HTTP 慢）也会把截止时刻推到
+     * APP_HTTP_SLOW_GRACE_MS 之后（dev_table_note_http_slow），避免一次慢响应
+     * 让紧随其后的 TCP 判活失败级联成离线。
+     */
+    uint32_t grace_until_ms;
     /**
      * 判离线的时刻，0 = 在线（或还没判过）。
      * 淘汰按这个时间算，不按 last_seen_ms：last_seen 是"最后一次成功应答"，
@@ -161,6 +200,26 @@ dev_entry_t *dev_table_claim_ip(uint32_t ip_net, const char *why);
 void dev_table_apply_identity(dev_entry_t *e, const dev_identity_t *id, uint32_t now_ms);
 
 /**
+ * @brief mDNS 探测到设备（快速探测轮 / 兜底识别都会调）。
+ * @param grant_grace true = 新建/刚识别的兜底项，给一次启动宽限期；
+ *                    false = 已存在的项，只在离线时复活并给宽限，在线时当作
+ *                            一次存活应答（清 miss + 刷新 last_seen）
+ * @note  mDNS 应答本身证明设备网络在线，但没有 /device 的完整信息。离线状态
+ *        （或已被移出表后重新入表）要先置回 online，避免界面一直灰着等 2 s 复探；
+ *        宽限期内即使 httpd 还没起，probe_alive 的 TCP 失败也不会把它判离线。
+ *        在线时收到真实 mDNS 应答也清 miss：设备 httpd 偶发忙（/device 超时）
+ *        时，TCP 80 判活可能连吃失败，不能因此把仍在应答 mDNS 的设备判离线。
+ */
+void dev_table_mdns_present(dev_entry_t *e, uint32_t now_ms, bool grant_grace);
+
+/**
+ * @brief 设备 TCP 可达但 /device 超时/读失败：给一段"HTTP 忙"宽限。
+ * @note  宽限内 TCP 判活失败只记 miss 不转离线（见 APP_HTTP_SLOW_GRACE_MS）。
+ *        已过期或更晚的宽限才覆盖，不会缩短已有的启动宽限。内部持锁。
+ */
+void dev_table_note_http_slow(dev_entry_t *e, uint32_t now_ms);
+
+/**
  * @brief /device 里除身份之外还需要的字段，全部是"原值"，NULL 表示设备没报。
  * @note  字段多了之后逐个传参容易错位，统一走结构体；调用方用 designated
  *        initializer 只填关心的几项即可（其余自动为 0/NULL）。
@@ -171,10 +230,12 @@ typedef struct {
     const uint8_t *scm_ver;     /* scmVer 4 段 */
     const char    *iotm_ver;    /* iotmVer 原串，UI 显示用 */
     const char    *scm_ver_raw; /* scmVer 原串，UI 显示用 */
+    const char    *host_ver;    /* hostVer 原串，WAC SLS 的 HOST 版本 */
     const uint8_t *ap_mac;      /* apMac 6 字节 */
     const uint8_t *ble_mac;     /* bleMac 6 字节 */
     const char    *date_code;   /* dateCode "yyyy-mm-dd" */
     const char    *rest_ver;    /* restVer "x.xx" */
+    int            service_port;/* mDNS SRV 端口，<=0 表示本次没带 */
 } dev_rest_extra_t;
 
 /**
@@ -202,6 +263,9 @@ void dev_table_apply_mod_ver(dev_entry_t *e, const dev_mod_ver_t *v);
 /** @brief 标记"这台已经问过 /batchOTA"，避免每轮重复请求 */
 void dev_table_mark_mod_ver_asked(dev_entry_t *e);
 
+/** @brief 标记该槽已成功读取过一次完整 /device（apply_device 末尾调用） */
+void dev_table_mark_rest_full(dev_entry_t *e);
+
 /** 模组版本最多试几轮。读到空不一次就放弃：设备刚重启时 httpd 先起、
  *  controller 跟模组握手晚几秒，那一刻 /fixture 会回 200 但没有 fwVer。 */
 #define DEV_MOD_VER_MAX_TRIES  3
@@ -227,6 +291,27 @@ void dev_table_invalidate_mod_ver(dev_entry_t *e);
 void dev_table_note_miss(dev_entry_t *e, uint32_t now_ms);
 
 /**
+ * @brief 记一次"该槽有应答"：清零连续 miss 并刷新 last_seen。
+ * @note  TCP 判活成功时必须调用。之前只有 /device HTTP 成功才清 miss，
+ *        导致"失败一次、成功一次、再失败两次"这种非连续失败也会累加到阈值，
+ *        把正常设备误判离线（IP Scan 后尤其明显）。
+ */
+void dev_table_note_alive(dev_entry_t *e, uint32_t now_ms);
+
+/**
+ * @brief 未识别条目一次 REST 直探失败：记 miss（可能转离线）+ 排下一次重探。
+ *
+ * 与 dev_table_note_miss 的区别：后者只管记 miss / 判离线，不碰 next_poll_ms
+ * （已识别设备的心跳由 poll_identified 按 APP_REST_POLL_MS 统一驱动）。
+ * 未识别槽由 probe_unknown 每拍巡检、按槽自己的 next_poll_ms 到点才发，
+ * 所以失败后必须在这里排期：
+ *   - 仍在线：快档 APP_IDENTIFY_RETRY_MS × APP_IDENTIFY_FAST_TRIES 次，之后
+ *     APP_IDENTIFY_SLOW_MS 慢档（覆盖"租约先到、httpd 晚几秒才起"的窗口）；
+ *   - 判离线：APP_OFFLINE_PROBE_MS（与 note_miss 的复活复探节奏一致）。
+ */
+void dev_table_note_identify_miss(dev_entry_t *e, uint32_t now_ms);
+
+/**
  * @brief 轮询一轮：对到期的槽调用 cb。
  * @param cb  返回下次轮询间隔（ms）；返回 0 表示本次不探测
  * @note  内部持锁，cb 里不要做阻塞操作（只做一次 sendto 是安全的）。
@@ -238,7 +323,7 @@ void dev_table_poll_pass(uint32_t now_ms, dev_poll_cb_t cb);
 void dev_table_refresh_online(uint32_t now_ms);
 
 /**
- * @brief 淘汰离线超过 APP_DEV_OFFLINE_TTL_MS（20 s）的条目。
+ * @brief 淘汰离线超过 APP_DEV_OFFLINE_TTL_MS（3 s）的条目。
  * @return 本次删掉的个数；0 = 表没动（不会递增 s_gen，UI 不白重建）
  *
  * @note  REST 真机路径下 APP_DISC_LEGACY=0，poll_pass 不编译，要靠 REST 的
@@ -247,7 +332,11 @@ void dev_table_refresh_online(uint32_t now_ms);
  */
 int dev_table_expire(uint32_t now_ms);
 
-/** @brief 拷贝一份快照，供打印/UI 使用（避免持锁渲染） */
+/**
+ * @brief 拷贝一份快照，供打印/UI 使用（避免持锁渲染）。
+ * @note  顺序已排好：先按产品分组（ColorScaping → WAC Home → Ventrix →
+ *        未知/未识别），组内按 IPv4 地址升序（a.b.c.d）。
+ */
 int dev_table_snapshot(dev_entry_t *out, int max);
 
 /* ---------- 身份字段的线上序列化（固定 44 字节，大端） ---------- */

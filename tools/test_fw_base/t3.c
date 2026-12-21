@@ -112,7 +112,11 @@ int main(void)
         ck("scm 文件 -> SCM 命中", fw_store_module_score(&b, "SCM") == 2);
         ck("scm 文件 -> IOTM 不命中", fw_store_module_score(&b, "IOTM") == 0);
 
-        ck("dcm2 目录也算 DCM", fw_store_module_score(&c, "DCM") == 2);
+        /* Ventrix 的 dcm2 不是 colorscaping 的 dcm：同芯片家族但镜像不同，
+         * 模块身份必须精确（目录 dcm2 按目录名 score=2 归 dcm2；按文件名前缀只能退化成 1）。 */
+        ck("dcm2 目录自己的模块归 dcm2", fw_store_module_score(&c, "dcm2") == 2);
+        ck("dcm2 目录不按目录归 dcm（镜像不同，只按文件前缀退化 1）",
+           fw_store_module_score(&c, "dcm") == 1);
         ck("dcm2 目录不算 SCM", fw_store_module_score(&c, "SCM") == 0);
 
         ck("没目录时按 RGBWW 前缀认 DCM", fw_store_module_score(&d, "DCM") == 1);
@@ -160,8 +164,10 @@ int main(void)
         ck("清单 key ctrl_panel == panel", fw_store_module_eq("ctrl_panel", "panel"));
         ck("panel == 清单 key ctrl_panel", fw_store_module_eq("panel", "ctrl_panel"));
         ck("大小写不敏感 CTRL_PANEL == panel", fw_store_module_eq("CTRL_PANEL", "panel"));
-        ck("dcm2 目录 == dcm", fw_store_module_eq("dcm2", "dcm"));
-        ck("dcm2_cct 目录 == dcm", fw_store_module_eq("dcm2_cct", "dcm"));
+        ck("dcm2 != dcm", !fw_store_module_eq("dcm2", "dcm"));
+        ck("dcm2_cct != dcm", !fw_store_module_eq("dcm2_cct", "dcm"));
+        ck("dcm2 == dcm2", fw_store_module_eq("dcm2", "dcm2"));
+        ck("dcm2_cct == dcm2_cct", fw_store_module_eq("dcm2_cct", "dcm2_cct"));
         ck("iotm != panel", !fw_store_module_eq("iotm", "panel"));
         ck("elv != panel", !fw_store_module_eq("elv", "panel"));
         ck("dmx != dcm", !fw_store_module_eq("dmx", "dcm"));

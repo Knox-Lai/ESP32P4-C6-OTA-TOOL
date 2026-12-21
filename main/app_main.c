@@ -1,15 +1,15 @@
 /**
  * @file  app_main.c
- * @brief ESP32-P4 Ethernet OTA 工具 —— 第一阶段：DHCP Server 跑通
+ * @brief ESP32-P4 Ethernet OTA 工具入口（以太网 DHCP Client + mDNS/IP Scan 发现）
  *
- * 启动顺序（顺序错了 DHCP Server 起不来）：
- *   esp_netif_init → 事件循环 → net_eth_init（建 netif/driver/glue）
- *   → net_dhcps_configure（地址池必须在 start 之前配）
- *   → dev_discovery_init（租约事件必须在 dhcps 启动前注册，否则漏掉第一批租约）
- *   → net_eth_start（触发 netif up，自动拉起 DHCP Server）
- *   → 回读状态确认 STARTED → dev_discovery_start
- *   → fw_batch_init / fw_store_init / ota_shell_init（阶段 5）
- *   → bsp_display_init / ui_app_start（阶段 8，失败不致命）
+ * 启动顺序：
+ *   nvs_flash_init → disc_cfg_init（读发现配置）
+ *   → esp_netif_init → 事件循环 → net_eth_init（DHCP Client netif，if_key=ETH_DEF）
+ *   → dev_discovery_init（建设备表）
+ *   → net_eth_start（链路 up 后 glue 自动拉起 DHCP Client）
+ *   → dev_discovery_start → dev_rest_init / dev_rest_start（mDNS + IP Scan + /device）
+ *   → fw_dl_init / fw_batch_init / ota_sched_init / ota_shell_init
+ *   → bsp_display_init / ui_app_start（失败不致命）
  */
 #include <inttypes.h>
 #include <string.h>
@@ -28,8 +28,9 @@
 
 #include "app_config.h"
 #include "net_eth.h"
-#include "net_dhcps.h"
+#include "net_iface.h"
 #include "net_wifi.h"
+#include "disc_cfg.h"
 #include "dev_discovery.h"
 #include "dev_rest.h"
 #include "dev_table.h"
@@ -61,11 +62,77 @@ static const char *TAG = "app";
  */
 static volatile bool s_need_broadcast = false;
 
+/* IP Scan 模式自建 DHCP Server 分配新租约：入表 + 立刻探测身份
+ * （dev_discovery_handle_lease 内部会唤醒探测，不再整网段重扫） */
+static void on_eth_lease(uint32_t ip_net, const uint8_t mac[6])
+{
+    dev_discovery_handle_lease(ip_net, mac, "");
+}
+
+/* 开机恢复 IP Scan 模式时的判定（IP Scan 任何时候都可用，不再因为拿到 DHCP 就切回 mDNS）：
+ *   - 保存的模式是 IP Scan 时，先让 DHCP Client 等链路、等 DHCP 地址；
+ *   - 拿到地址（现场有路由器）→ 保持 IP Scan，按本机 DHCP 网段扫描；
+ *   - 链路起来后 6 s 仍没地址（直连设备/无 DHCP Server）→ 静态地址 + DHCP Server。 */
+static void disc_boot_task(void *arg)
+{
+    (void)arg;
+    if (disc_cfg_mode() != DISC_MODE_IP_SCAN) {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    uint32_t link_up_ms = 0;
+    bool got_ip = false;
+    while (disc_cfg_mode() == DISC_MODE_IP_SCAN) {
+        if (net_eth_has_dhcp_ip()) {
+            got_ip = true;
+            break;
+        }
+        const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000ULL);
+        if (net_eth_link_up()) {
+            if (link_up_ms == 0) {
+                link_up_ms = now;
+            } else if (now - link_up_ms >= 6000u) {
+                break;
+            }
+        } else {
+            link_up_ms = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    if (disc_cfg_mode() != DISC_MODE_IP_SCAN) {
+        vTaskDelete(NULL);
+        return;
+    }
+
+    if (got_ip) {
+        ESP_LOGI(TAG, "开机：IP Scan 使用 DHCP 网段扫描（保持 DHCP Client）");
+        dev_rest_scan_now();
+    } else {
+        uint32_t ip_h = 0;
+        if (disc_cfg_ipv4_parse(disc_cfg_ipscan_addr(), &ip_h) ||
+            disc_cfg_ipv4_parse(DISC_IPSCAN_ADDR_DEFAULT, &ip_h)) {
+            if (net_eth_ipscan_enter(ip_h) == ESP_OK) {
+                ESP_LOGI(TAG, "开机：未获得 DHCP 地址，进入 IP Scan（静态地址 + DHCP Server）");
+                dev_rest_scan_now();
+            }
+        }
+    }
+    vTaskDelete(NULL);
+}
+
 static void on_link_change(bool up)
 {
     if (up) {
         s_need_broadcast = true;
     } else {
+        /* 以太网拔掉但 WiFi STA 还有 IP（工具只连路由器 WiFi）时，
+         * 设备可能正是通过 WiFi 发现的，不能因为网线断开就清表；
+         * 设备是否离线交给 TCP 心跳探测判断。 */
+        if (net_iface_discovery_ready()) {
+            ESP_LOGW(TAG, "以太网链路断开，设备发现改走 WiFi，保留设备表");
+            return;
+        }
         int n = dev_table_count();
         if (n > 0) {
             ESP_LOGW(TAG, "链路断开，清空设备表（%d 台）", n);
@@ -75,23 +142,21 @@ static void on_link_change(bool up)
 }
 
 /* 周期自检：只在"状态变了"或"出异常"时打印。
- * 稳态（链路一直 UP、租约数不变）完全不输出 —— 5 s 一条会把串口命令行冲掉。
- * 想恢复逐拍观察时，把日志级别开到 DEBUG，未变化的那条走 ESP_LOGD。 */
+ * 稳态（链路一直 UP、IP 不变、设备数不变）完全不输出 —— 5 s 一条会把
+ * 串口命令行冲掉。想恢复逐拍观察时，把日志级别开到 DEBUG。 */
 static void monitor_task(void *arg)
 {
-    esp_netif_t *netif = (esp_netif_t *)arg;
+    (void)arg;
     esp_netif_ip_info_t ip = {0};
 
     bool     have_last   = false;
     bool     last_up     = false;
+    bool     last_ip_ok  = false;
     uint8_t  last_speed  = 0xFF;
     uint8_t  last_duplex = 0xFF;
     uint32_t last_ip     = 0;
-    int      last_dhcps  = -1;
-    uint32_t last_lease  = UINT32_MAX;
     int      last_dev    = -1;
     bool     heap_warned = false;
-    uint32_t last_retry  = 0;
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(APP_MONITOR_PERIOD_MS));
@@ -103,22 +168,19 @@ static void monitor_task(void *arg)
             dev_discovery_broadcast_now();
         }
 
-        uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
-
         bool up = net_eth_link_up();
-        esp_netif_dhcp_status_t st = net_dhcps_status(netif);
 
         eth_speed_t  sp = ETH_SPEED_10M;
         eth_duplex_t dp = ETH_DUPLEX_HALF;
         bool detail = up && (net_eth_get_link(&sp, &dp) == ESP_OK);
 
-        if (esp_netif_get_ip_info(netif, &ip) != ESP_OK) {
+        const bool ip_ok = net_eth_get_ip_info(&ip);
+        if (!ip_ok) {
             memset(&ip, 0, sizeof(ip));
         }
 
-        uint32_t lease = net_dhcps_lease_count();
-        int      dev   = dev_table_count();
-        uint32_t heap  = (uint32_t)esp_get_free_heap_size();
+        int      dev  = dev_table_count();
+        uint32_t heap = (uint32_t)esp_get_free_heap_size();
 
         /* 链路 down 时 sp/dp 无意义，用 0xFF 占位，避免"上次残留值"造成假变化 */
         uint8_t cur_speed  = detail ? (uint8_t)sp : 0xFF;
@@ -133,35 +195,33 @@ static void monitor_task(void *arg)
 
         bool changed = !have_last
                     || up != last_up
+                    || ip_ok != last_ip_ok
                     || cur_speed != last_speed
                     || cur_duplex != last_duplex
                     || ip.ip.addr != last_ip
-                    || (int)st != last_dhcps
-                    || lease != last_lease
                     || dev != last_dev;
 
         if (changed) {
-            /* 链路断 / DHCP Server 掉了属于异常，用 WARN 让它在满屏里跳出来 */
-            bool normal = up && (st == ESP_NETIF_DHCP_STARTED);
+            /* 链路断 / 未拿到 DHCP 地址属于异常，用 WARN 让它在满屏里跳出来 */
+            bool normal = up && ip_ok;
             ESP_LOG_LEVEL_LOCAL(normal ? ESP_LOG_INFO : ESP_LOG_WARN, TAG,
-                          "link=%s %s/%s | ip=" IPSTR " | dhcps=%s | lease=%" PRIu32
-                          " | dev=%d | heap=%" PRIu32,
+                          "link=%s %s/%s | ip=" IPSTR "/" IPSTR " gw=" IPSTR
+                          " (%s) | dev=%d | heap=%" PRIu32,
                           up ? "UP" : "DOWN", speed, duplex,
-                          IP2STR(&ip.ip),
-                          net_dhcps_status_str(st),
-                          lease, dev, heap);
+                          IP2STR(&ip.ip), IP2STR(&ip.netmask), IP2STR(&ip.gw),
+                          ip_ok ? (net_eth_ipscan_active() ? "IP Scan static+DHCPS" : "DHCP ok")
+                                : "waiting DHCP", dev, heap);
 
             have_last   = true;
             last_up     = up;
+            last_ip_ok  = ip_ok;
             last_speed  = cur_speed;
             last_duplex = cur_duplex;
             last_ip     = ip.ip.addr;
-            last_dhcps  = (int)st;
-            last_lease  = lease;
             last_dev    = dev;
         } else {
-            ESP_LOGD(TAG, "状态未变：link=%s dhcps=%s lease=%" PRIu32 " dev=%d heap=%" PRIu32,
-                     up ? "UP" : "DOWN", net_dhcps_status_str(st), lease, dev, heap);
+            ESP_LOGD(TAG, "状态未变：link=%s ip_ok=%d dev=%d heap=%" PRIu32,
+                     up ? "UP" : "DOWN", ip_ok ? 1 : 0, dev, heap);
         }
 
         /* 堆只在"跌破阈值"和"恢复"各报一次，不参与上面的状态变化比较 */
@@ -175,13 +235,6 @@ static void monitor_task(void *arg)
 
         /* 设备表：内部按签名比较，只有增删/上下线/版本变化才打明细 */
         dev_discovery_log_table();
-
-        /* 自愈：链路已通但服务器没起来，最多 30 s 重试一次，避免每拍刷一条 WARN */
-        if (up && st != ESP_NETIF_DHCP_STARTED && (now - last_retry) >= 30000u) {
-            last_retry = now;
-            ESP_LOGW(TAG, "DHCP Server 未运行，尝试重启");
-            net_dhcps_ensure_started(netif);
-        }
     }
 }
 
@@ -196,13 +249,11 @@ void app_main(void)
      * 详见 bsp_display_backlight_early_off() 的注释。 */
     (void)bsp_display_backlight_early_off();
 
-    ESP_LOGI(TAG, "===== ESP32-P4 Ethernet OTA 工具 / DHCP Server POC =====");
+    ESP_LOGI(TAG, "===== ESP32-P4 Ethernet OTA 工具 =====");
     ESP_LOGI(TAG, "PHY=IP101 addr=%d MDC=GPIO%d MDIO=GPIO%d nRST=GPIO%d",
              APP_PHY_ADDR, APP_ETH_MDC_GPIO, APP_ETH_MDIO_GPIO, APP_PHY_RST_GPIO);
-    ESP_LOGI(TAG, "工具地址 %d.%d.%d.%d/24，地址池 %d.%d.%d.%d ~ %d.%d.%d.%d",
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_TOOL_HOST,
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_START,
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_END);
+    ESP_LOGI(TAG, "以太网 = DHCP Client（接口 %s），设备发现默认 mDNS 查 _easylink._tcp；IP Scan 任何时候都可选（有 DHCP 地址时扫本机网段，无地址时静态地址 + DHCP Server）",
+             APP_NETIF_KEY);
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -216,6 +267,10 @@ void app_main(void)
         nvs_err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(nvs_err);
+
+    /* 0.1) 设备发现配置：Discovery Mode（mDNS / IP Scan）与 Auto Scan。
+     *      必须在 dev_rest_start 之前读出来。 */
+    disc_cfg_init();
 
     /* 0) 系统时钟：无 RTC / 无网络，用编译时间做初值，串口 time set 校正。
      *    必须在 UI 之前，状态栏一建出来就要有值。 */
@@ -239,29 +294,27 @@ void app_main(void)
      *      不能拖慢第一帧。必须在 esp_netif_init 之后。 */
     net_wifi_init();
 
-    /* 1) 建 netif（带 ESP_NETIF_DHCP_SERVER 标志）与驱动 */
+    /* 1) 建 netif（DHCP Client，if_key = ETH_DEF）与驱动 */
     ESP_ERROR_CHECK(net_eth_init());
 
-    /* 2) 配地址池 —— 必须在启动之前 */
-    ESP_ERROR_CHECK(net_dhcps_configure(net_eth_netif()));
-
-    /* 3) 发现模块：建表 + 建 UDP 套接字 + 注册租约事件。
-     *    必须在 net_eth_start 之前，否则第一批租约事件会漏掉。 */
+    /* 2) 发现模块：建表（legacy 通道关闭时不再挂租约事件，设备由 mDNS / IP Scan 入表） */
     ESP_ERROR_CHECK(dev_discovery_init());
 
-    /* 3.5) 链路变化 → 清空/重建设备表（拔网线后列表不再显示"幽灵设备"）。
+    /* IP Scan 自建 DHCP Server 的租约回调（lwIP 线程上下文 → 入表 + 踢扫描） */
+    net_eth_set_lease_cb(on_eth_lease);
+
+    /* 2.5) 链路变化 → 清空/重建设备表（拔网线后列表不再显示"幽灵设备"）。
      *      必须在 net_eth_start 之前注册，否则第一个 CONNECTED 事件收不到。 */
     net_eth_set_link_cb(on_link_change);
 
-    /* 4) 启动 EMAC，netif 随之 up，DHCP Server 被自动拉起 */
+    /* 3) 启动 EMAC；链路 UP 后 glue 自动拉起 DHCP Client 获取 IP */
     ESP_ERROR_CHECK(net_eth_start());
 
-    /* 5) 自检：PHY 型号、DHCP Server 状态 */
+    /* 4) 自检：PHY 型号 */
     uint32_t phy_id = 0;
     net_eth_read_phy_id(&phy_id);
-    net_dhcps_ensure_started(net_eth_netif());
 
-    /* 6) 启动收包与轮询任务，并广播一次 DISCOVER（APP_DISC_LEGACY=0 时为空实现） */
+    /* 5) 启动 legacy 发现入口（APP_DISC_LEGACY=0 时为空实现） */
     ESP_ERROR_CHECK(dev_discovery_start());
 
 #if APP_DISC_REST
@@ -290,7 +343,12 @@ void app_main(void)
         ESP_LOGW(TAG, "显示初始化失败（屏/触摸），继续用串口命令");
     }
 
-    xTaskCreate(monitor_task, "eth_monitor", 4096, net_eth_netif(),
+    /* 若保存的发现方式是 IP Scan，等 DHCP 结果后再决定进入静态 + DHCP Server 还是切回 mDNS */
+    if (disc_cfg_mode() == DISC_MODE_IP_SCAN) {
+        xTaskCreate(disc_boot_task, "disc_boot", 4096, NULL, tskIDLE_PRIORITY + 2, NULL);
+    }
+
+    xTaskCreate(monitor_task, "eth_monitor", 4096, NULL,
                 tskIDLE_PRIORITY + 3, NULL);
 
     /* 9) 确认这次启动的固件是好的（CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE）。
@@ -314,8 +372,6 @@ void app_main(void)
         }
     }
 
-    ESP_LOGI(TAG, "等待 PC 接入：插网线 → PC 网卡设为自动获取 IP");
-    ESP_LOGI(TAG, "PC 侧验证：ipconfig /all 里 \"DHCP 服务器\" 应为 %d.%d.%d.%d",
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_TOOL_HOST);
-    ESP_LOGI(TAG, "升级入口（串口输入）：dev 看设备 → ota 0 [KB] 发起升级 → status 看进度");
+    ESP_LOGI(TAG, "等待以太网 DHCP 地址：插网线 → 路由器 DHCP 分配 IP 后自动 mDNS 发现设备");
+    ESP_LOGI(TAG, "设置 → 设备发现 可切换 mDNS / IP Scan；串口输入 help 查看命令");
 }

@@ -24,23 +24,14 @@
 #include "dev_table.h"
 #include "fw_catalog.h"
 #include "fw_md5.h"
+#include "sp_record.h"      /* 特殊版本：已刷写包记录，避免重复下发 */
 
 static const char *TAG = "ota_plan";
 
-/* ColorScaping controller 固定五模块，顺序即文档 §5.3 表（从外到内）。
- * 其他产品没有确认过顺序与地址，不套用这张表（产品配置与调度引擎分离，§6）。 */
-typedef struct {
-    fw_module_t module;
-    const char *key;        /* 清单/本地目录的模块名；ctrl_panel 与 panel 内部归一 */
-} plan_mod_t;
-
-static const plan_mod_t k_cs_order[OTA_PLAN_MOD_MAX] = {
-    { FW_MOD_PANEL, "panel" },
-    { FW_MOD_ELV,   "elv"   },
-    { FW_MOD_DMX,   "dmx"   },
-    { FW_MOD_SCM,   "scm"   },
-    { FW_MOD_IOTM,  "iotm"  },
-};
+/* 产品模块表 / 升级顺序 / 地址 / 运行版本来源 / Basic OTA 头统一来自 prod_cfg.c
+ * （ColorScaping / WAC Home / Ventrix）。这里只负责按产品配置逐颗判版；
+ * 未确认通道的模块（prod_mod_t.ota_hdr == NULL 或产品 ota_ready == false）
+ * 在计划里固定标 OTA_T_BLOCKED_NOT_ADAPTED，永远不会进 PENDING（文档 §9）。 */
 
 /* ---------------- 小工具 ---------------- */
 
@@ -73,6 +64,8 @@ const char *ota_plan_task_str(ota_task_st_t st)
     case OTA_T_UNKNOWN:             return "结果未知";
     case OTA_T_PAUSED:              return "已暂停";
     case OTA_T_CANCELLED:           return "已取消";
+    case OTA_T_BLOCKED_NOT_ADAPTED: return "待适配";
+    case OTA_T_SKIPPED_NO_PACKAGE:  return "卡上无包，跳过";
     default:                        return "?";
     }
 }
@@ -122,7 +115,8 @@ static bool ver_bytes_set(const uint8_t v[4])
  * DMX / ELV / PANEL：用 dev_rest 读到的 fwVer 原串。
  * 来源与详情页同一套，不重新发 /batchOTA（§4.7 / §5.9）。
  */
-static bool running_ver(const dev_entry_t *e, fw_module_t m, char *out, size_t cap)
+static bool running_ver(const dev_entry_t *e, fw_module_t m, int ver_src,
+                        char *out, size_t cap)
 {
     if (out == NULL || cap == 0) {
         return false;
@@ -132,8 +126,11 @@ static bool running_ver(const dev_entry_t *e, fw_module_t m, char *out, size_t c
         return false;
     }
 
-    switch (m) {
-    case FW_MOD_IOTM:
+    /* 运行版本来源由产品配置逐模块指定（PROD_VS_*）：Ventrix 的 DCM2/CCT/
+     * SENSOR/MOTOR 等还没确认从哪条只读链路回读，ver_src=NONE 一律返回
+     * false → 计划标 VERSION_UNKNOWN/待适配，不会瞎判。 */
+    switch (ver_src) {
+    case PROD_VS_IOTM:
         if (e->iotm_ver[0] != '\0') {
             copy_str(out, cap, e->iotm_ver);
             return true;
@@ -143,7 +140,7 @@ static bool running_ver(const dev_entry_t *e, fw_module_t m, char *out, size_t c
             return true;
         }
         return false;
-    case FW_MOD_SCM:
+    case PROD_VS_SCM:
         if (e->scm_ver_raw[0] != '\0') {
             copy_str(out, cap, e->scm_ver_raw);
             return true;
@@ -153,47 +150,48 @@ static bool running_ver(const dev_entry_t *e, fw_module_t m, char *out, size_t c
             return true;
         }
         return false;
-    case FW_MOD_DMX:
+    case PROD_VS_DMX:
         if (e->mod_dmx[0] != '\0') {
             copy_str(out, cap, e->mod_dmx);
             return true;
         }
         return false;
-    case FW_MOD_ELV:
+    case PROD_VS_ELV:
         if (e->mod_elv[0] != '\0') {
             copy_str(out, cap, e->mod_elv);
             return true;
         }
         return false;
-    case FW_MOD_PANEL:
+    case PROD_VS_PANEL:
         if (e->mod_panel[0] != '\0') {
             copy_str(out, cap, e->mod_panel);
             return true;
         }
         return false;
+    case PROD_VS_HOST:
+        if (e->host_ver[0] != '\0') {
+            copy_str(out, cap, e->host_ver);
+            return true;
+        }
+        return false;
     default:
+        (void)m;
         return false;
     }
 }
 
-/* 产品 key：调用方指定优先，否则按设备型号推。
- * WAC Home / Ventrix 的模块映射还没确认（Phase 5），这里只把型号翻成 key，
- * 模块表仍然只用 k_cs_order —— 未知产品在分析阶段会全部落 MANIFEST_NOT_FOUND，
- * 不会拿 ColorScaping 的地址去刷别的产品。 */
+/* 产品 key：调用方指定优先，否则按设备型号推（prod_cfg 的型号映射）。
+ * 指定值认工具 key 也认清单 key（colorscaping / wachome / gen3fan / ventrix）。 */
 static const char *product_of(const dev_entry_t *e, const char *want)
 {
     if (want != NULL && want[0] != '\0') {
-        return want;
+        return prod_canon_key(want);
     }
     if (e == NULL) {
         return "";
     }
-    switch (e->model_id) {
-    case FW_MODEL_CS_XFMR: return "colorscaping";
-    case FW_MODEL_VENTRIX: return "ventrix";
-    case FW_MODEL_WAC_GW:  return "wachome";      /* 待 Phase 5 确认 */
-    default:               return "";
-    }
+    const prod_info_t *p = prod_by_model(e->model_id);
+    return (p != NULL) ? p->key : "";
 }
 
 /* 两串版本是否相等：按 '.' 分段数值比较（§5.2：不能按字符串排序）。
@@ -302,6 +300,156 @@ static bool pick_local(const fw_cat_entry_t *cat, int n, const char *prod,
     return false;
 }
 
+/* ---------------- 特殊版本：按 TF 卡 /sdcard/special 上的包出计划 ----------------
+ *
+ * 与正常判版的不同：
+ *   1. 不看线上清单：卡上这个模块有包就升，没包就标 SKIPPED_NO_PACKAGE 跳过
+ *      （不计入 blocked/failed，界面不会因为它亮橙/红）；
+ *   2. 不比对版本：特殊包常与当前版本同号甚至更低，只要卡上有就下发；
+ *   3. 但包和设备当前运行固件 MD5 完全相同时跳过：设备接口只报运行版本串，
+ *      当前运行固件的 MD5 从卡上清单缓存里"该产品+模块+运行版本"的条目取
+ *      （fw_catalog_manifest_md5），和卡上包实算 MD5 比对；查不到就不做这个
+ *      判断、照常下发（不能把查不到当作相同）；
+ *   4. 发完仍做版本回读：IOTM 推完要等整机重启上线，再按包文件名解析出的
+ *      目标版本逐颗比对上报表版本（见 ota_sched.c 复核阶段），全部一致才
+ *      判定成功（发送前先发 /scmDebug 关闭目标模块的固件校验）。
+ *
+ * 挑包规则与界面旧特殊页一致：模块目录命中（2 分）> 文件名前缀命中（1 分），
+ * 同分按文件名里的版本取大，再同则取 mtime 新的。带产品目录的包只认本产品，
+ * 摊平放在 /sdcard/special/<module>/ 下的包（product 为空）按公共包处理。 */
+static const fw_item_t *special_pick(const fw_item_t *items, int n, const char *prod,
+                                     const char *key)
+{
+    int best = -1;
+    int best_score = 0;
+    char best_ver[16] = "";
+    uint32_t best_mtime = 0;
+
+    for (int i = 0; i < n; i++) {
+        const fw_item_t *it = &items[i];
+        if (it->product[0] != '\0' && strcasecmp(it->product, prod) != 0) {
+            continue;
+        }
+        const int sc = fw_store_module_score(it, key);
+        if (sc == 0) {
+            continue;
+        }
+        char ver[16] = "";
+        (void)fw_ver_from_name(it->name, ver, sizeof(ver));
+
+        bool take = false;
+        if (sc != best_score) {
+            take = (sc > best_score);
+        } else if (best < 0) {
+            take = true;
+        } else {
+            const int vc = (ver[0] != '\0' && best_ver[0] != '\0')
+                               ? fw_ver_cmp(ver, best_ver)
+                               : ((ver[0] != '\0') ? 1 : 0);
+            if (vc != 0) {
+                take = (vc > 0);
+            } else if (it->mtime != best_mtime) {
+                take = (it->mtime > best_mtime);
+            }
+        }
+        if (!take) {
+            continue;
+        }
+        best = i;
+        best_score = sc;
+        best_mtime = it->mtime;
+        copy_str(best_ver, sizeof(best_ver), ver);
+    }
+    return (best >= 0) ? &items[best] : NULL;
+}
+
+static void ota_plan_special_build(ota_plan_status_t *st, const dev_entry_t *e,
+                                   const prod_info_t *pi,
+                                   const prod_mod_t *const *order, int nmod)
+{
+    fw_item_t *items = heap_caps_malloc(sizeof(fw_item_t) * FW_STORE_MAX,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (items == NULL) {
+        items = malloc(sizeof(fw_item_t) * FW_STORE_MAX);
+    }
+    if (items == NULL) {
+        ESP_LOGE(TAG, "特殊版本：固件列表快照申请失败");
+    }
+    const int n = (items != NULL) ? fw_store_snapshot(items, FW_STORE_MAX) : 0;
+    const bool adapted = pi->ota_ready;
+
+    for (int i = 0; i < nmod; i++) {
+        const prod_mod_t *m = order[i];
+        ota_task_t *t = &st->task[i];
+        t->module  = m->mod;
+        t->address = (m->ota_addr != 0) ? m->ota_addr : fw_module_ota_addr(m->mod);
+
+        if (!adapted || m->ota_hdr == NULL || m->ota_hdr[0] == '\0') {
+            t->st = OTA_T_SKIPPED_NO_PACKAGE;
+            copy_str(t->note, sizeof(t->note), "特殊版本只支持已适配产品/模块，跳过");
+            continue;
+        }
+        const fw_item_t *it = (n > 0) ? special_pick(items, n, st->product, m->key) : NULL;
+        if (it == NULL) {
+            t->st = OTA_T_SKIPPED_NO_PACKAGE;
+            snprintf(t->note, sizeof(t->note), "卡上无 %s 的固件，跳过", m->key);
+            continue;
+        }
+
+        char fver[16] = "";
+        (void)fw_ver_from_name(it->name, fver, sizeof(fver));
+
+        /* 设备当前运行版本顺便记下来（只读表/缓存，不额外发请求）；能读到就
+         * 借清单缓存里该版本的 MD5 判断"卡上这颗包是不是就是设备正在跑的那份"，
+         * 是就直接跳过不刷。查不到参照（没清单/清单没这版本）照常下发。 */
+        char run_ver[16] = "";
+        if (running_ver(e, m->mod, m->ver_src, run_ver, sizeof(run_ver)) && run_ver[0] != '\0') {
+            copy_str(t->ver_run, sizeof(t->ver_run), run_ver);
+
+            /* 本工具此前已给这台设备刷过同内容包并复核成功（设备当前仍报
+             * 当时的版本）：直接判已完成，不再重复下发。包换了（MD5 变）或
+             * 设备被刷成别的版本（运行版本变）都会不命中，照常走后面的判断。 */
+            if (sp_record_is_done(e->mac, m->mod, it->path, it->size, run_ver)) {
+                copy_str(t->ver_local, sizeof(t->ver_local), fver);
+                copy_str(t->ver_target, sizeof(t->ver_target), fver);
+                t->st = OTA_T_SKIPPED_UP_TO_DATE;
+                copy_str(t->note, sizeof(t->note), "已升级过该包，跳过");
+                ESP_LOGI(TAG, "特殊版本：%s 的包此前已刷写过（设备版本仍为 %s），跳过",
+                         fw_module_str(m->mod), run_ver);
+                continue;
+            }
+
+            char run_md5[FW_MF_MD5_LEN] = "";
+            uint8_t digest[FW_MD5_LEN];
+            char hex[FW_MD5_HEX_LEN];
+            if (fw_catalog_manifest_md5(pi->manifest_key, m->key, run_ver,
+                                        run_md5, sizeof(run_md5)) &&
+                fw_md5_file(it->path, digest)) {
+                fw_md5_hex(digest, hex);
+                if (strcasecmp(hex, run_md5) == 0) {
+                    copy_str(t->ver_local, sizeof(t->ver_local), fver);
+                    t->st = OTA_T_SKIPPED_UP_TO_DATE;
+                    copy_str(t->note, sizeof(t->note), "与当前运行固件 MD5 相同，跳过");
+                    ESP_LOGI(TAG, "特殊版本：%s 的包与设备当前运行固件 MD5 相同（%.8s…），跳过",
+                             fw_module_str(m->mod), hex);
+                    continue;
+                }
+            }
+        }
+
+        copy_str(t->path, sizeof(t->path), it->path);
+        t->size = it->size;
+        copy_str(t->ver_local, sizeof(t->ver_local), fver);
+        copy_str(t->ver_target, sizeof(t->ver_target), fver);
+        t->st = OTA_T_PENDING;
+        snprintf(t->note, sizeof(t->note), "特殊版本：%.20s（%u KB）",
+                 it->name, (unsigned)((it->size + 1023u) / 1024u));
+        st->todo++;
+    }
+
+    free(items);
+}
+
 esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *product)
 {
     if (out == NULL || ip == 0) {
@@ -313,7 +461,7 @@ esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *produc
     st.st  = OTA_PLAN_ANALYZING;
     st.ip  = ip;
     st.cur = -1;
-    st.n   = OTA_PLAN_MOD_MAX;
+    st.n   = 0;
 
     dev_entry_t *e = dev_table_find_ip(ip);
     if (e == NULL || !e->used) {
@@ -344,35 +492,40 @@ esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *produc
         }
     }
 
-    /* 目录不一定建过：ensure 失败不致命（手拖文件也能凑出计划），
-     * 只是没有 target 时所有模块都会落 MANIFEST_NOT_FOUND。 */
-    (void)fw_catalog_ensure();
-    st.manifest_ok    = fw_catalog_manifest_ok();
-    st.manifest_mtime = fw_catalog_manifest_mtime();
+    /* 特殊版本不依赖清单（卡上 /sdcard/special 有包就升、没包就跳过），
+     * 只需要设备身份信息；正常版本才去建清单目录索引。 */
+    if (!fw_store_is_special()) {
+        /* 目录不一定建过：ensure 失败不致命（手拖文件也能凑出计划），
+         * 只是没有 target 时所有模块都会落 MANIFEST_NOT_FOUND。 */
+        (void)fw_catalog_ensure();
+        st.manifest_ok    = fw_catalog_manifest_ok();
+        st.manifest_mtime = fw_catalog_manifest_mtime();
+    }
 
-    /* 固件目录快照（只取本产品）：几 KB，放堆上；PSRAM 优先，退内部 RAM */
-    fw_cat_entry_t *cat = NULL;
-
-    /* 目前只有 ColorScaping 的模块映射/顺序/地址经真机确认（§5.3）。
-     * 其他产品（WAC Home / Ventrix）只把型号翻成 key，不能套用这五个地址，
-     * 否则会拿 ColorScaping 的 DCM 地址去刷别的产品 —— 比不升级危险得多。 */
-    const bool prod_ok = (strcasecmp(prod, "colorscaping") == 0);
-
-    if (prod[0] == '\0' || !prod_ok) {
-        for (int i = 0; i < OTA_PLAN_MOD_MAX; i++) {
-            ota_task_t *t = &st.task[i];
-            t->module = k_cs_order[i].module;
-            t->address = fw_module_ota_addr(t->module);
-            t->st = OTA_T_MANIFEST_NOT_FOUND;
-            copy_str(t->note, sizeof(t->note),
-                     prod[0] == '\0' ? "认不出产品型号，请指定产品参数"
-                                     : "该产品的模块映射未确认（Phase 5）");
-        }
+    /* 产品配置（prod_cfg.c）：认不出的产品不套用任何模块表/地址，
+     * 免得拿 ColorScaping 的 DCM 地址去刷别的产品 —— 比不升级危险得多。 */
+    const prod_info_t *pi = prod_by_key(prod);
+    if (pi == NULL) {
+        st.n = 0;
         ota_plan_recount(&st);
         *out = st;
         return ESP_OK;
     }
 
+    const prod_mod_t *order[OTA_PLAN_MOD_MAX];
+    const int nmod = prod_plan_order(pi, order, OTA_PLAN_MOD_MAX);
+    st.n = nmod;
+
+    /* 特殊版本：固件只来自 TF 卡 /sdcard/special，不按版本判目标，只看卡上有没有包 */
+    if (fw_store_is_special()) {
+        ota_plan_special_build(&st, e, pi, order, nmod);
+        ota_plan_recount(&st);
+        *out = st;
+        return ESP_OK;
+    }
+
+    /* 固件目录快照（全表）：几 KB，放堆上；PSRAM 优先，退内部 RAM */
+    fw_cat_entry_t *cat = NULL;
     cat = heap_caps_malloc(sizeof(fw_cat_entry_t) * FW_CAT_MAX,
                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (cat == NULL) {
@@ -383,20 +536,33 @@ esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *produc
      * 归属与是否可用由 pick_local 里的"产品目录匹配 + 版本 + MD5"三重条件决定。 */
     const int ncat = (cat != NULL) ? fw_catalog_snapshot(cat, FW_CAT_MAX, NULL) : 0;
 
-    for (int i = 0; i < OTA_PLAN_MOD_MAX; i++) {
+    for (int i = 0; i < nmod; i++) {
+        const prod_mod_t *m = order[i];
         ota_task_t *t = &st.task[i];
-        const char *key = k_cs_order[i].key;
-        t->module  = k_cs_order[i].module;
-        t->address = fw_module_ota_addr(t->module);
+        const char *key = m->key;
+        t->module  = m->mod;
+        t->address = (m->ota_addr != 0) ? m->ota_addr : fw_module_ota_addr(m->mod);
 
         /* ① 目标版本：清单里的最新版本（在线清单或卡上缓存，二者都算"已知最新"） */
         const bool tgt_ok = fw_catalog_latest_ver(prod, key,
                                                   t->ver_target, sizeof(t->ver_target));
-        /* ② 运行版本：读不到 → 不自动下发 */
+        /* ② 运行版本：按产品配置指定的只读链路读（未确认的模块 ver_src=NONE） */
         char rv[16];
-        const bool run_ok = running_ver(e, t->module, rv, sizeof(rv));
+        const bool run_ok = running_ver(e, m->mod, m->ver_src, rv, sizeof(rv));
         if (run_ok) {
             copy_str(t->ver_run, sizeof(t->ver_run), rv);
+        }
+
+        /* 该产品或该模块的 OTA 通道还没确认（文档 §9）：只展示版本，固定标
+         * "待适配" 并以 blocked 收尾，绝不进 PENDING（不会误发）。 */
+        if (!pi->ota_ready || m->ota_hdr == NULL || m->ota_hdr[0] == '\0') {
+            t->st = OTA_T_BLOCKED_NOT_ADAPTED;
+            copy_str(t->note, sizeof(t->note),
+                     !pi->ota_ready
+                         ? (tgt_ok ? "该产品 OTA 通道待确认，暂不自动升级"
+                                   : "该产品 OTA 通道待确认 / 清单无此模块")
+                         : "该模块 OTA 通道待适配，不自动下发");
+            continue;
         }
 
         if (!tgt_ok) {
@@ -456,14 +622,17 @@ void ota_plan_recount(ota_plan_status_t *st)
         return;
     }
     int ok = 0, up = 0, blocked = 0, failed = 0, unknown = 0;
-    for (int i = 0; i < OTA_PLAN_MOD_MAX; i++) {
+    const int nmod = (st->n > 0 && st->n <= OTA_PLAN_MOD_MAX) ? st->n : 0;
+    for (int i = 0; i < nmod; i++) {
         switch (st->task[i].st) {
         case OTA_T_SUCCESS:             ok++;      break;
-        case OTA_T_SKIPPED_UP_TO_DATE:  up++;      break;
+        case OTA_T_SKIPPED_UP_TO_DATE:
+        case OTA_T_SKIPPED_NO_PACKAGE:  up++;      break;
         case OTA_T_BLOCKED_NO_FIRMWARE:
         case OTA_T_BLOCKED_HIGHER_VER:
         case OTA_T_VERSION_UNKNOWN:
-        case OTA_T_MANIFEST_NOT_FOUND:  blocked++; break;
+        case OTA_T_MANIFEST_NOT_FOUND:
+        case OTA_T_BLOCKED_NOT_ADAPTED: blocked++; break;
         case OTA_T_FAILED:              failed++;  break;
         case OTA_T_UNKNOWN:
         case OTA_T_CANCELLED:           unknown++; break;
@@ -482,7 +651,8 @@ int ota_plan_next_pending(const ota_plan_status_t *st, int from)
     if (st == NULL) {
         return -1;
     }
-    for (int i = (from < 0) ? 0 : from; i < OTA_PLAN_MOD_MAX; i++) {
+    const int nmod = (st->n > 0 && st->n <= OTA_PLAN_MOD_MAX) ? st->n : 0;
+    for (int i = (from < 0) ? 0 : from; i < nmod; i++) {
         if (st->task[i].st == OTA_T_PENDING) {
             return i;
         }
@@ -503,9 +673,10 @@ void ota_plan_log(const ota_plan_status_t *st)
              (unsigned)((st->ip >> 16) & 0xFF), (unsigned)((st->ip >> 24) & 0xFF),
              st->product[0] ? st->product : "-",
              st->manifest_ok ? "可用" : "不可用");
-    for (int i = 0; i < OTA_PLAN_MOD_MAX; i++) {
+    const int nmod = (st->n > 0 && st->n <= OTA_PLAN_MOD_MAX) ? st->n : 0;
+    for (int i = 0; i < nmod; i++) {
         const ota_task_t *t = &st->task[i];
-        ESP_LOGI(TAG, "  %d) %-5s run=%-10s local=%-10s target=%-10s → %s（%s）",
+        ESP_LOGI(TAG, "  %d) %-7s run=%-10s local=%-10s target=%-10s → %s（%s）",
                  i + 1, fw_module_str(t->module),
                  t->ver_run[0] ? t->ver_run : "-",
                  t->ver_local[0] ? t->ver_local : "-",
@@ -550,6 +721,7 @@ void ota_plan_send(const ota_send_req_t *r, fw_ota_res_t *res)
         .module  = r->module,
         .address = r->address,
         .path    = r->path,
+        .ota_hdr = r->ota_hdr,
         .prog    = (r->prog != NULL) ? prog_tramp : NULL,
         .ud      = &ctx,
         .abort   = r->abort,
@@ -613,7 +785,9 @@ void ota_plan_apply(ota_plan_status_t *st, int idx, ota_post_t kind, const fw_ot
     case OTA_POST_FAILED:
     default:
         t->st = OTA_T_FAILED;
-        if (res->err == FW_OTA_ERR_DEVICE) {
+        if (res->err == FW_OTA_ERR_PREP) {
+            copy_str(t->note, sizeof(t->note), "特殊版本：关闭固件校验失败");
+        } else if (res->err == FW_OTA_ERR_DEVICE) {
             snprintf(t->note, sizeof(t->note), "设备拒绝：%s",
                      fw_ota_result_str(res->result));
         } else {
@@ -638,5 +812,14 @@ void ota_plan_refresh_mods(uint32_t ip)
 
 bool ota_plan_running_ver(uint32_t ip, fw_module_t m, char *out, size_t cap)
 {
-    return running_ver(dev_table_find_ip(ip), m, out, cap);
+    dev_entry_t *e = dev_table_find_ip(ip);
+    int vs = PROD_VS_NONE;
+    if (e != NULL) {
+        const prod_info_t *pi = prod_by_model(e->model_id);
+        const prod_mod_t *mc = (pi != NULL) ? prod_find_mod(pi, m) : NULL;
+        if (mc != NULL) {
+            vs = mc->ver_src;
+        }
+    }
+    return running_ver(e, m, vs, out, cap);
 }

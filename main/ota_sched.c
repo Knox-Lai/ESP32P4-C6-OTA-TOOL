@@ -1,19 +1,27 @@
 /**
  * @file  ota_sched.c
- * @brief 多设备升级调度：每台一个队列，全局一个 worker 轮着发
+ * @brief 多设备升级调度：调度任务 + 4 个纯发送 worker（设备级并发）
  *
- * §5.6 的流水线在这里落地成"协作式"：
- *   发一颗（阻塞几秒~几十秒）→ 顺手推进一台设备的复核 → 再发下一颗。
- * 所以同一时刻只有一路 POST（并发上限 1），但可以有多台同时处于
- * 等重启 / 等重连 / 回读中。这样既满足第一版的并发约束，又不用为复核
- * 单开任务 —— dev_rest 的响应缓冲只有一份，两个任务同时探设备会互相踩。
+ * 线程分工（方案 A）：
+ *   - sched_task（唯一）：判版、状态机推进、失败隔离、回读复核，以及
+ *     对 dev_rest 的探测调用 —— dev_rest 只有一份全局响应缓冲 s_resp，
+ *     所以探测绝不能并发，全部留在这一个任务里串行；
+ *   - tx_worker × SCHED_TX_WORKERS（常驻）：只负责阻塞的 ota_plan_send()
+ *     （内部就是 fw_ota_run：读盘 → HTTP POST → 等 result），不碰
+ *     dev_rest / dev_table / fw_catalog；
+ *   - 调度器把"某台设备当前 PENDING 的模块"作为任务投进队列，
+ *     同一台设备同一时刻最多在飞 1 颗（模块顺序仍严格按任务表），
+ *     最多 SCHED_TX_WORKERS 台设备同时在发。
  *
  * 判定口径与 Phase 4A 完全一致（真机验证过）：PANEL/ELV/DMX/SCM 写的是各自
  * 的目标芯片、主控不重启，只有 IOTM 写完才整机重启，所以一台设备发完
  * 一轮后统一回读一次，不逐颗等重启。
  *
- * 并发约定：s_dev[] 只有 worker 会写（写的一律进锁，界面快照才是一致的），
- * worker 自己读不加锁；界面/串口读一律加锁。
+ * 并发约定：
+ *   - s_dev[] 的状态字段只由 sched_task 写，写的一律进锁；
+ *   - tx worker 只写 on_prog 的 sent/total，以及完成时的结果槽 res_ready；
+ *     （同样都在锁内），不直接改状态机；
+ *   - 界面/串口读一律加锁。
  */
 #include "ota_sched.h"
 
@@ -22,6 +30,7 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -31,21 +40,42 @@
 #include "esp_timer.h"
 
 #include "app_config.h"   /* APP_DEV_MAX */
+#include "dev_model.h"    /* 型号白名单：非支持产品不进自动升级 */
+#include "dev_rest.h"     /* 特殊版本发送前 POST /scmDebug 关闭固件校验 */
 #include "dev_table.h"
 #include "fw_ota.h"
 #include "fw_store.h"
+#include "sp_record.h"    /* 特殊版本：复核通过后记录已刷写包，避免重复升级 */
 
 static const char *TAG = "ota_sched";
 
 /* esp_http_client 的调用链 + dev_rest 的 JSON 处理要几 KB 栈 */
 #define SCHED_TASK_STACK    12288
+/* 纯发送 worker：只跑 ota_plan_send/fw_ota_run，8 KB 与 fw_batch 一致 */
+#define SCHED_TX_WORKERS     4
+#define TX_TASK_STACK     8192
+/* 低于调度任务（idle+3）一档，给 LVGL(3) 让路：4 路发送时 UI 不至于发卡 */
+#define TX_TASK_PRIO      (tskIDLE_PRIORITY + 2)
 /* 发完到开始问的静默期：设备收到 200 后可能立刻重启，这一刻去问必然失败 */
 #define VERIFY_SETTLE_MS     3000
-/* 一台设备发完后的统一复核上限（重启 + 五颗读到，DCM 家族要等 controller 握手） */
-#define VERIFY_ALL_MS      120000
+/* 一台设备发完后的统一复核上限（重启 + 五颗读到，DCM 家族要等 controller 握手）。
+ * 20 s 内还没确认成功就按失败收尾，不再拖两分钟。 */
+#define VERIFY_ALL_MS       20000
+/* 特殊版本也走复核（等 IOTM 重启上线后重读版本才算成功）：
+ *   - IOTM 发完先等 10 s 再开始探（整机重启需要时间，期间 /device 不通）；
+ *   - 重启 + 重新握手约 40 s，给 75 s 总预算，避免 20 s 窗口把正常重启判成失败。 */
+#define VERIFY_REBOOT_SETTLE_MS 10000u
+#define VERIFY_ALL_MS_SPECIAL   75000u
+/* 复核期间 controller 三颗（ELV/DMX/PANEL）最多每 5 s 重读一次：
+ * 刚重启时 /device 先通、子板可能还没握手完，只读一次会停在旧版本。 */
+#define VERIFY_MOD_REFRESH_MS   5000u
 #define VERIFY_STEP_MS       1500
 #define VERIFY_OFFLINE_STEP_MS 3000
 #define IDLE_TICK_MS          150
+/* 自动模式：轮询设备表有没有"中途接入且已识别"的新设备（每 400 ms 一次）；
+ * 全部现有设备做完后再等 AUTO_LINGER_MS，捞住刚好在收尾瞬间识别出来的设备。 */
+#define AUTO_JOIN_POLL_MS     400
+#define AUTO_LINGER_MS        4000u
 
 typedef enum {
     DEV_FREE = 0,
@@ -69,11 +99,32 @@ typedef struct {
     uint32_t probe_at;              /* 下一次探测时刻 */
     uint32_t deadline;              /* 复核总上限 */
     bool     mods_done;             /* 本轮复核已刷过 controller 三颗 */
+    uint32_t mods_at;               /* 上次刷 controller 版本的时刻（周期重读） */
+    bool     verify_closed;         /* 特殊版本：本台已发过一次 /scmDebug 关闭固件校验 */
     bool     online_seen;
     bool     need[OTA_PLAN_MOD_MAX];
     bool     saw[OTA_PLAN_MOD_MAX];  /* 复核期间确实读到过这颗的版本 */
     char     target[OTA_PLAN_MOD_MAX][16];
+
+    /* 发送 worker 回传（均受 s_mtx 保护）：
+     * 一台设备同一时刻最多一颗在飞，所以单结果槽就够 */
+    bool          inflight;         /* 已投递、等 worker 回报 */
+    bool          res_ready;        /* worker 已写结果，等调度任务应用 */
+    int           res_idx;
+    ota_post_t    res_kind;
+    fw_ota_res_t  res;
 } sched_dev_t;
+
+/* 投递给发送 worker 的任务（值拷贝进队列，worker 不碰 s_dev 除 on_prog） */
+typedef struct {
+    int          di;
+    int          idx;
+    uint32_t     ip;
+    fw_module_t  module;
+    uint32_t     address;
+    const char  *ota_hdr;       /* 产品配置给的 Basic OTA Module 头（静态串，值传递安全） */
+    char         path[FW_STORE_PATH_LEN];
+} sched_job_t;
 
 static sched_dev_t        s_dev[OTA_SCHED_DEV_MAX];
 static ota_plan_status_t  s_prev;               /* 预览槽：界面进页面先摆计划 */
@@ -85,7 +136,10 @@ static char               s_prev_prod[FW_STORE_PROD_LEN];
 static int                s_prev_slot = -1;
 static ota_sched_status_t s_run;
 static bool               s_run_auto;           /* 本轮设备表由 worker 自己挑 */
+static bool               s_run_special;        /* 本轮是特殊版本（SD special 源） */
 static SemaphoreHandle_t  s_mtx   = NULL;
+static QueueHandle_t      s_job_q = NULL;       /* sched_task → tx worker */
+static int                s_inflight = 0;       /* 队列中 + 正在发的任务数（受 s_mtx 保护） */
 static volatile bool      s_busy  = false;
 static volatile bool      s_abort = false;
 
@@ -126,6 +180,20 @@ static const char *devname(const sched_dev_t *d)
     return d->p.dev_name[0] ? d->p.dev_name : "设备";
 }
 
+/* 当前计划里实际有几颗（产品配置决定：ColorScaping 5 / WAC Home 1 / Ventrix 10） */
+static int plan_n(const ota_plan_status_t *p)
+{
+    return (p->n > 0 && p->n <= OTA_PLAN_MOD_MAX) ? p->n : 0;
+}
+
+/* 产品配置里这颗模块的 Basic OTA Module 头（nullptr = 未适配） */
+static const char *plan_ota_hdr(const ota_plan_status_t *p, fw_module_t m)
+{
+    const prod_info_t *pi = prod_by_key(p->product);
+    const prod_mod_t *mc = (pi != NULL) ? prod_find_mod(pi, m) : NULL;
+    return (mc != NULL) ? mc->ota_hdr : NULL;
+}
+
 static void ip_str(char *out, size_t cap, uint32_t ip)
 {
     snprintf(out, cap, "%u.%u.%u.%u",
@@ -157,7 +225,7 @@ static void dev_reset(sched_dev_t *d, uint32_t ip, const uint8_t mac[6], const c
     d->p.st  = OTA_PLAN_ANALYZING;
     d->p.ip  = ip;
     d->p.cur = -1;
-    d->p.n   = OTA_PLAN_MOD_MAX;
+    d->p.n   = 0;      /* 判版后按产品配置填（<= OTA_PLAN_MOD_MAX） */
     if (mac != NULL) {
         memcpy(d->p.mac, mac, sizeof(d->p.mac));
     }
@@ -214,7 +282,8 @@ static void dev_done(int di, bool aborted)
 static void pause_rest(int di, const char *why)
 {
     st_lock();
-    for (int i = 0; i < OTA_PLAN_MOD_MAX; i++) {
+    const int n = plan_n(&s_dev[di].p);
+    for (int i = 0; i < n; i++) {
         if (s_dev[di].p.task[i].st == OTA_T_PENDING) {
             s_dev[di].p.task[i].st = OTA_T_PAUSED;
             copy_str(s_dev[di].p.task[i].note, sizeof(s_dev[di].p.task[i].note), why);
@@ -226,13 +295,27 @@ static void pause_rest(int di, const char *why)
 static void cancel_rest(int di)
 {
     st_lock();
-    for (int i = 0; i < OTA_PLAN_MOD_MAX; i++) {
+    const int n = plan_n(&s_dev[di].p);
+    for (int i = 0; i < n; i++) {
         if (s_dev[di].p.task[i].st == OTA_T_PENDING) {
             s_dev[di].p.task[i].st = OTA_T_CANCELLED;
             copy_str(s_dev[di].p.task[i].note, sizeof(s_dev[di].p.task[i].note), "用户取消");
         }
     }
     st_unlock();
+}
+
+/* 本台已成功下发的模块里有没有 IOTM：IOTM 写完会整机重启，复核前要多等一会 */
+static bool sent_iotm(const sched_dev_t *d)
+{
+    const int n = plan_n(&d->p);
+    for (int k = 0; k < n; k++) {
+        if (d->p.task[k].module == FW_MOD_IOTM &&
+            d->p.task[k].st == OTA_T_SUCCESS) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* 发送阶段结束：要么进复核等待，要么整台就此结束 */
@@ -244,88 +327,83 @@ static void finish_sending(int di)
         return;                         /* 还有待发的（不该发生，安全起见） */
     }
     if (d->sent_n == 0) {
-        dev_done(di, false);            /* 全是最新 / 全受阻，没什么可复核 */
+        dev_done(di, false);            /* 全是最新 / 全受阻 / 全跳过，没什么可复核 */
         return;
     }
+
+    /* 特殊版本同样进复核：不能拿 result=0 直接算成功 —— 最后一颗 IOTM 发完
+     * 设备要整机重启，若当场判成功，界面上会先绿、紧接着设备离线消失，
+     * 过一会又冒出来。这里等它真正重启上线并重新读到正确版本后才收尾。 */
+    const uint32_t settle = (s_run_special && sent_iotm(d)) ? VERIFY_REBOOT_SETTLE_MS
+                                                            : VERIFY_SETTLE_MS;
+    const uint32_t budget = s_run_special ? VERIFY_ALL_MS_SPECIAL : VERIFY_ALL_MS;
+    const uint32_t now    = now_ms();
 
     st_lock();
     d->st        = DEV_WAITING;
-    d->verify_at = now_ms() + VERIFY_SETTLE_MS;
-    d->deadline  = d->verify_at + VERIFY_ALL_MS;
+    d->verify_at = now + settle;
+    d->deadline  = d->verify_at + budget;
     d->probe_at  = d->verify_at;
+    d->mods_at   = 0;
     st_unlock();
 
-    ESP_LOGI(TAG, "%s 本台发完 %d 颗，%d s 后复核",
-             devname(d), d->sent_n, VERIFY_SETTLE_MS / 1000);
+    ESP_LOGI(TAG, "%s 本台发完 %d 颗，%u s 后复核（%s）",
+             devname(d), d->sent_n, (unsigned)(settle / 1000),
+             s_run_special ? "特殊版本：等设备重启上线并重读版本" : "正常版本");
 }
 
-/* 发一颗：阻塞几秒到几十秒。回来的结果决定这台要不要继续。 */
-static void post_one(int di)
+/* 应用一颗的结果：只由 sched_task 调用（发送完成后在锁内 ota_plan_apply）。
+ * 结果决定这台设备继续下一颗、暂停后续、还是进复核。 */
+static void apply_result(int di, int idx, ota_post_t kind, const fw_ota_res_t *res)
 {
     sched_dev_t *d = &s_dev[di];
-    const int idx = ota_plan_next_pending(&d->p, d->next_idx);
-    if (idx < 0) {
-        finish_sending(di);
-        return;
-    }
-
-    ota_task_t *t = &d->p.task[idx];
+    fw_module_t mod;
+    char note[64];
 
     st_lock();
-    t->st    = OTA_T_SENDING;
-    t->sent  = 0;
-    t->total = t->size;
-    d->p.cur = idx;
-    if (d->p.started_ms == 0) {
-        d->p.started_ms = now_ms();
-    }
-    d->p.st   = OTA_PLAN_RUNNING;
-    s_run.cur = di;
-    st_unlock();
-
-    d->next_idx = idx + 1;
-
-    ESP_LOGI(TAG, "[%s] %s 开始推送（%.32s）", devname(d), fw_module_str(t->module), t->path);
-
-    ota_send_req_t req = {
-        .ip      = d->p.ip,
-        .module  = t->module,
-        .address = t->address,
-        .path    = t->path,
-        .idx     = idx,
-        .prog    = on_prog,
-        .ud      = d,
-        .abort   = &s_abort,
-    };
-    fw_ota_res_t res;
-    ota_plan_send(&req, &res);
-    const ota_post_t kind = ota_plan_classify(&res);
-
-    st_lock();
-    s_run.cur = -1;
-    d->p.cur  = -1;
-    ota_plan_apply(&d->p, idx, kind, &res);
+    mod = d->p.task[idx].module;
+    ota_plan_apply(&d->p, idx, kind, res);
+    copy_str(note, sizeof(note), d->p.task[idx].note);
     st_unlock();
 
     switch (kind) {
     case OTA_POST_OK:
         d->sent_n++;
         ESP_LOGI(TAG, "[%s] %s 设备回 result=0（%.1f s）",
-                 devname(d), fw_module_str(t->module), res.ms / 1000.0);
+                 devname(d), fw_module_str(mod), res->ms / 1000.0);
         if (ota_plan_next_pending(&d->p, d->next_idx) < 0) {
             finish_sending(di);
         }
         break;
 
     case OTA_POST_SAME:
-        ESP_LOGI(TAG, "[%s] %s 设备回 -5，已是最新", devname(d), fw_module_str(t->module));
+        ESP_LOGI(TAG, "[%s] %s 设备回 -5，已是最新", devname(d), fw_module_str(mod));
+        /* 特殊版本：设备回 -5 说明镜像已相同、没写 flash 也不会重启；
+         * 顺手记下"这份包已在这台设备上生效"，下次进升级页直接跳过，
+         * 免得每次进来都重推一遍再收一次 -5。 */
+        if (s_run_special &&
+            (d->p.mac[0] | d->p.mac[1] | d->p.mac[2] |
+             d->p.mac[3] | d->p.mac[4] | d->p.mac[5]) != 0) {
+            char now[16];
+            char path[FW_STORE_PATH_LEN];
+            uint32_t size;
+            st_lock();
+            copy_str(path, sizeof(path), d->p.task[idx].path);
+            size = d->p.task[idx].size;
+            st_unlock();
+            if (ota_plan_running_ver(d->p.ip, mod, now, sizeof(now)) &&
+                path[0] != '\0' &&
+                sp_record_note(d->p.mac, mod, path, size, now) != ESP_OK) {
+                ESP_LOGW(TAG, "[%s] %s 已刷写记录保存失败", devname(d), fw_module_str(mod));
+            }
+        }
         if (ota_plan_next_pending(&d->p, d->next_idx) < 0) {
             finish_sending(di);
         }
         break;
 
     case OTA_POST_CANCELLED:
-        ESP_LOGW(TAG, "[%s] %s 发送被取消", devname(d), fw_module_str(t->module));
+        ESP_LOGW(TAG, "[%s] %s 发送被取消", devname(d), fw_module_str(mod));
         cancel_rest(di);
         dev_done(di, true);
         break;
@@ -333,12 +411,13 @@ static void post_one(int di)
     case OTA_POST_FAILED:
     default:
         ESP_LOGE(TAG, "[%s] %s 发送失败：%s",
-                 devname(d), fw_module_str(t->module), t->note);
+                 devname(d), fw_module_str(mod), note);
         pause_rest(di, "前序模块失败，已暂停");
-        /* 同一台已经发过的颗不再复核：设备这一路已经不稳，别为它再等两分钟。
+        /* 同一台已经发过的颗不再复核：设备这一路已经不稳，别为它再等二十秒。
          * 但也不能抹掉 result=0 的证据，只在结论里注明"没复核"。 */
         st_lock();
-        for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
+        const int n = plan_n(&d->p);
+        for (int k = 0; k < n; k++) {
             if (d->p.task[k].st == OTA_T_SUCCESS) {
                 copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
                          "result=0，同设备后续失败未复核");
@@ -350,6 +429,202 @@ static void post_one(int di)
     }
 }
 
+/* 发送 worker：常驻，阻塞等队列任务，只跑阻塞的 ota_plan_send。
+ * 不碰 dev_rest / dev_table / fw_catalog，也不改状态机；
+ * 完成的结果放进该设备的结果槽，由 sched_task 统一应用。 */
+static void tx_worker_task(void *arg)
+{
+    (void)arg;
+    sched_job_t job;
+
+    for (;;) {
+        if (xQueueReceive(s_job_q, &job, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+
+        fw_ota_res_t res;
+        memset(&res, 0, sizeof(res));
+        res.result = FW_OTA_RESULT_NONE;
+
+        if (s_abort) {
+            /* 已取消：排队中的任务不再发起网络请求，直接按取消回报 */
+            res.err = FW_OTA_ERR_ABORT;
+        } else {
+            sched_dev_t *d = &s_dev[job.di];
+            const ota_send_req_t req = {
+                .ip      = job.ip,
+                .module  = job.module,
+                .address = job.address,
+                .path    = job.path,
+                .ota_hdr = job.ota_hdr,
+                .idx     = job.idx,
+                .prog    = on_prog,
+                .ud      = d,
+                .abort   = &s_abort,
+            };
+            ota_plan_send(&req, &res);
+        }
+
+        const ota_post_t kind = ota_plan_classify(&res);
+
+        st_lock();
+        sched_dev_t *d = &s_dev[job.di];
+        d->res       = res;
+        d->res_idx   = job.idx;
+        d->res_kind  = kind;
+        d->res_ready = true;
+        s_inflight--;
+        st_unlock();
+    }
+}
+
+/* 特殊版本发送前要关闭固件校验的模块 → /scmDebug 的 addr（与 fw_batch.c 同一张表）：
+ * SCM 走调试地址 FW_ADDR_SCM_DBG，DMX/ELV/PANEL（Basic OTA 头都是 DCM）用各自
+ * 的 FW_ADDR_*；IOTM 没有 /scmDebug 地址，返回 false 直接跳过这一步。 */
+static bool special_verify_addr(fw_module_t m, uint32_t *out)
+{
+    switch (m) {
+    case FW_MOD_SCM:   *out = FW_ADDR_SCM_DBG; return true;
+    case FW_MOD_DMX:   *out = FW_ADDR_DMX;     return true;
+    case FW_MOD_ELV:   *out = FW_ADDR_ELV;     return true;
+    case FW_MOD_PANEL: *out = FW_ADDR_PANEL;   return true;
+    default:           return false;
+    }
+}
+
+/* 调度器派发：给还没在飞的 DEV_SENDING 设备投下一颗 PENDING，
+ * 最多同时在飞 SCHED_TX_WORKERS 路（同设备最多一路）。 */
+static void dispatch_jobs(void)
+{
+    for (int i = 0; i < s_run.ndev; i++) {
+        st_lock();
+        const int inflight = s_inflight;
+        st_unlock();
+        if (inflight >= SCHED_TX_WORKERS) {
+            return;
+        }
+
+        sched_dev_t *d = &s_dev[i];
+        if (d->st != DEV_SENDING || d->inflight) {
+            continue;
+        }
+        const int idx = ota_plan_next_pending(&d->p, d->next_idx);
+        if (idx < 0) {
+            finish_sending(i);          /* 这台没待发的了：进复核或收尾 */
+            continue;
+        }
+
+        sched_job_t job;
+        memset(&job, 0, sizeof(job));
+        job.di      = i;
+        job.idx     = idx;
+        job.ip      = d->p.ip;
+        job.module  = d->p.task[idx].module;
+        job.address = d->p.task[idx].address;
+        job.ota_hdr = plan_ota_hdr(&d->p, job.module);
+        copy_str(job.path, sizeof(job.path), d->p.task[idx].path);
+
+        /* 特殊版本：每台设备只在首次下发前 POST 一次 /scmDebug 关闭固件校验
+         * （payload "ota_ver_verify_en 0"，action 6）。关闭一次后该台所有 DCM
+         * 模块（SCM/DMX/ELV/PANEL）都能正常刷写；不能每颗模块都发 —— 重复关闭
+         * 会打断设备通信，导致后续升级失败。这一步必须在调度任务里串行做：
+         * 发送 worker 是并发的，而 dev_rest 只有一份共享响应缓冲。
+         * 关校验失败就不发固件，这颗按失败处理（后续模块被我方暂停）。 */
+        if (s_run_special && !d->verify_closed) {
+            uint32_t vaddr = 0;
+            if (special_verify_addr(job.module, &vaddr)) {
+                ESP_LOGI(TAG, "[%s] 特殊版本：先关闭 %s 固件校验（/scmDebug addr=%lu，本台只关一次）",
+                         devname(d), fw_module_str(job.module), (unsigned long)vaddr);
+                if (dev_rest_disable_ota_verify(job.ip, vaddr) != ESP_OK) {
+                    fw_ota_res_t fail;
+                    memset(&fail, 0, sizeof(fail));
+                    fail.err    = FW_OTA_ERR_PREP;
+                    fail.result = FW_OTA_RESULT_NONE;
+                    ESP_LOGE(TAG, "[%s] 特殊版本：关闭 %s 固件校验失败，本次不发送",
+                             devname(d), fw_module_str(job.module));
+                    apply_result(i, idx, OTA_POST_FAILED, &fail);
+                    continue;
+                }
+                d->verify_closed = true;
+            } else {
+                ESP_LOGI(TAG, "[%s] 特殊版本：%s 没有 /scmDebug 地址，跳过关闭固件校验",
+                         devname(d), fw_module_str(job.module));
+            }
+        }
+
+        st_lock();
+        ota_task_t *t = &d->p.task[idx];
+        t->st    = OTA_T_SENDING;
+        t->sent  = 0;
+        t->total = t->size;
+        d->p.cur = idx;
+        if (d->p.started_ms == 0) {
+            d->p.started_ms = now_ms();
+        }
+        d->p.st      = OTA_PLAN_RUNNING;
+        d->inflight  = true;
+        d->res_ready = false;
+        d->next_idx  = idx + 1;
+        s_run.cur    = i;
+        s_inflight++;
+        st_unlock();
+
+        if (xQueueSend(s_job_q, &job, 0) != pdTRUE) {
+            /* 队列满（理论上 s_inflight 已封顶不会发生）：回滚，下一拍再试 */
+            st_lock();
+            d->inflight = false;
+            d->p.task[idx].st = OTA_T_PENDING;
+            d->p.cur   = -1;
+            d->next_idx = idx;
+            s_inflight--;
+            s_run.cur = -1;
+            st_unlock();
+            ESP_LOGW(TAG, "发送队列已满，下一拍重试");
+            return;
+        }
+
+        ESP_LOGI(TAG, "[%s] %s 开始推送（%.32s）",
+                 devname(d), fw_module_str(job.module), job.path);
+    }
+}
+
+/* 收发送结果：worker 把结果写进设备槽后，这里在调度任务上下文里
+ * 逐个 ota_plan_apply 并推进状态机（单写者，不需要在锁里做日志/收尾）。 */
+static void handle_completions(void)
+{
+    for (int i = 0; i < s_run.ndev; i++) {
+        sched_dev_t *d = &s_dev[i];
+        bool ready;
+        int idx = 0;
+        ota_post_t kind = OTA_POST_FAILED;
+        fw_ota_res_t res;
+
+        st_lock();
+        ready = d->res_ready;
+        if (ready) {
+            idx  = d->res_idx;
+            kind = d->res_kind;
+            res  = d->res;
+            d->res_ready = false;
+            d->inflight  = false;
+            d->p.cur     = -1;
+            /* 并发下 cur 只作"还有一台在发"的提示：指向任一在飞设备 */
+            s_run.cur = -1;
+            for (int k = 0; k < s_run.ndev; k++) {
+                if (s_dev[k].inflight) {
+                    s_run.cur = k;
+                    break;
+                }
+            }
+        }
+        st_unlock();
+
+        if (ready) {
+            apply_result(i, idx, kind, &res);
+        }
+    }
+}
+
 /* ---------------- 复核（等重启 → 重连 → 回读版本） ---------------- */
 
 static void verify_finish(int di)
@@ -357,7 +632,8 @@ static void verify_finish(int di)
     sched_dev_t *d = &s_dev[di];
 
     st_lock();
-    for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
+    const int n = plan_n(&d->p);
+    for (int k = 0; k < n; k++) {
         if (!d->need[k]) {
             continue;
         }
@@ -365,21 +641,20 @@ static void verify_finish(int di)
         if (s_abort) {
             d->p.task[k].st = OTA_T_CANCELLED;
             copy_str(d->p.task[k].note, sizeof(d->p.task[k].note), "用户取消，未完成复核");
-        } else if (d->saw[k]) {
-            /* 复核到点仍不一致：确实读到过版本但一直没追平 */
-            d->p.task[k].st = OTA_T_FAILED;
-            snprintf(d->p.task[k].note, sizeof(d->p.task[k].note),
-                     "复核超时不一致：%.15s / %.15s",
-                     d->p.task[k].ver_run, d->target[k]);
-        } else if (d->online_seen) {
-            /* 上线了但读不到这颗的版本：result=0 已说明设备收下了，不冤枉成失败 */
-            d->p.task[k].st = OTA_T_SUCCESS;
-            copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
-                     "result=0，复核未读到版本");
         } else {
-            d->p.task[k].st = OTA_T_UNKNOWN;
-            copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
-                     "result=0，复核时没重新上线");
+            /* 复核到点仍没成功：一律判失败，按最后观测到的状态写清原因 */
+            d->p.task[k].st = OTA_T_FAILED;
+            if (d->saw[k]) {
+                snprintf(d->p.task[k].note, sizeof(d->p.task[k].note),
+                         "复核超时不一致：%.15s / %.15s",
+                         d->p.task[k].ver_run, d->target[k]);
+            } else if (d->online_seen) {
+                snprintf(d->p.task[k].note, sizeof(d->p.task[k].note),
+                         "复核超时：设备在线但没读到版本");
+            } else {
+                copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
+                         "复核超时：设备没重新上线");
+            }
         }
     }
     st_unlock();
@@ -413,17 +688,21 @@ static bool verify_pass(int di)
     }
 
     st_lock();
-    const bool refresh = !d->mods_done;
+    const bool refresh = !d->mods_done ||
+                         (uint32_t)(now_ms() - d->mods_at) >= VERIFY_MOD_REFRESH_MS;
     d->mods_done   = true;
+    d->mods_at     = now_ms();
     d->online_seen = true;
     st_unlock();
 
-    /* controller 三颗的版本一轮只刷一次：每颗要 3 条只读请求，别每行都刷 */
+    /* controller 三颗的版本：首次上线立刻读一次；未全部确认期间每 5 s 重读，
+     * 避免重启后子板还没握手完就读到旧值、之后再也不刷新。 */
     if (refresh) {
         ota_plan_refresh_mods(ip);
     }
 
-    for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
+    const int nmod = plan_n(&d->p);
+    for (int k = 0; k < nmod; k++) {
         if (!d->need[k]) {
             continue;
         }
@@ -433,7 +712,10 @@ static bool verify_pass(int di)
         }
 
         const fw_module_t mod  = d->p.task[k].module;
-        const bool        same = ota_plan_ver_eq(now, d->target[k]);
+        const bool        no_target = (d->target[k][0] == '\0');
+        /* 文件名推不出版本的特殊包（无目标版本可比）：只要设备重新上线并
+         * 读到当前版本就按成功收尾；有目标版本的按数值比对。 */
+        const bool        same = no_target ? true : ota_plan_ver_eq(now, d->target[k]);
 
         st_lock();
         d->saw[k] = true;
@@ -441,8 +723,13 @@ static bool verify_pass(int di)
         if (same) {
             d->need[k]      = false;
             d->p.task[k].st = OTA_T_SUCCESS;
-            copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
-                     "复核：版本与目标一致");
+            if (no_target) {
+                copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
+                         "复核：设备已上线（包名无版本号）");
+            } else {
+                copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
+                         "复核：版本与目标一致");
+            }
         } else {
             /* 读到旧版本不立刻判死：模块写完后设备可能还要整机重启
              * （IOTM 写完要重启，重启窗口内 /device 仍返回旧版本）。
@@ -455,6 +742,20 @@ static bool verify_pass(int di)
 
         if (same) {
             ESP_LOGI(TAG, "[%s] 复核 %s 一致：%s", devname(d), fw_module_str(mod), now);
+            /* 特殊版本：复核通过才算真正完成，把这份包与设备复核后的运行版本
+             * 记进 NVS —— 下次重新进入升级页时计划据此直接判"已升级过"，
+             * 不再重复下发同一颗包（文件读取 + NVS 写不持锁，避免卡住 UI）。 */
+            if (s_run_special &&
+                (d->p.mac[0] | d->p.mac[1] | d->p.mac[2] |
+                 d->p.mac[3] | d->p.mac[4] | d->p.mac[5]) != 0) {
+                const esp_err_t rerr = sp_record_note(d->p.mac, mod,
+                                                      d->p.task[k].path,
+                                                      d->p.task[k].size, now);
+                if (rerr != ESP_OK) {
+                    ESP_LOGW(TAG, "[%s] %s 已刷写记录保存失败（%s），下次进入可能重刷",
+                             devname(d), fw_module_str(mod), esp_err_to_name(rerr));
+                }
+            }
         } else {
             ESP_LOGW(TAG, "[%s] 复核 %s 暂不一致：设备报 %s，目标 %s（可能仍在重启，继续等待）",
                      devname(d), fw_module_str(mod), now, d->target[k]);
@@ -462,7 +763,7 @@ static bool verify_pass(int di)
     }
 
     bool left = false;
-    for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
+    for (int k = 0; k < nmod; k++) {
         if (d->need[k]) {
             left = true;
         }
@@ -501,8 +802,10 @@ static bool verify_step(void)
             d->st          = DEV_VERIFYING;
             d->probe_at    = t;
             d->mods_done   = false;
+            d->mods_at     = 0;
             d->online_seen = false;
-            for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
+            const int nmod = plan_n(&d->p);
+            for (int k = 0; k < nmod; k++) {
                 d->need[k] = (d->p.task[k].st == OTA_T_SUCCESS);
                 d->saw[k]  = false;
                 copy_str(d->target[k], sizeof(d->target[k]), d->p.task[k].ver_target);
@@ -512,8 +815,9 @@ static bool verify_step(void)
                 }
             }
             st_unlock();
-            ESP_LOGI(TAG, "%s 复核开始（%d 颗，最多 %d s）",
-                     devname(d), d->sent_n, VERIFY_ALL_MS / 1000);
+            const uint32_t budget = s_run_special ? VERIFY_ALL_MS_SPECIAL : VERIFY_ALL_MS;
+            ESP_LOGI(TAG, "%s 复核开始（%d 颗，最多 %u s）",
+                     devname(d), d->sent_n, (unsigned)(budget / 1000));
             return true;                /* 下一拍再探，别连着发请求 */
         }
 
@@ -526,26 +830,6 @@ static bool verify_step(void)
         return verify_pass(i);
     }
     return false;
-}
-
-/* 轮询挑一台有 PENDING 的设备（公平：从上次的下一位开始找） */
-static int pick_post(int *rr)
-{
-    for (int k = 0; k < s_run.ndev; k++) {
-        const int i = (*rr + k) % s_run.ndev;
-        sched_dev_t *d = &s_dev[i];
-
-        if (d->st != DEV_SENDING) {
-            continue;
-        }
-        if (ota_plan_next_pending(&d->p, d->next_idx) < 0) {
-            finish_sending(i);          /* 这台没待发的了：进复核或收尾 */
-            continue;
-        }
-        *rr = (i + 1) % s_run.ndev;
-        return i;
-    }
-    return -1;
 }
 
 static bool all_done(void)
@@ -583,7 +867,14 @@ static int prepare_auto(void)
         if (!snap[i].identified) {
             char ipb[16];
             ip_str(ipb, sizeof(ipb), snap[i].ip);
-            ESP_LOGW(TAG, "%s 身份未知，跳过（先在设备页识别一次）", ipb);
+            ESP_LOGI(TAG, "%s 尚未识别，先不入队（识别完成后会自动补入本轮）", ipb);
+            continue;
+        }
+        if (!dev_model_known(snap[i].id.model)) {
+            char ipb[16];
+            ip_str(ipb, sizeof(ipb), snap[i].ip);
+            ESP_LOGW(TAG, "%s 型号 '%s' 不在支持产品列表（ColorScaping/WAC Home/Ventrix），不进自动升级",
+                     ipb, snap[i].id.model);
             continue;
         }
         dev_reset(&s_dev[cnt], snap[i].ip, snap[i].mac, NULL);
@@ -591,6 +882,124 @@ static int prepare_auto(void)
     }
     free(snap);
     return cnt;
+}
+
+/* 判版一台已经放进 s_dev 的设备：填好计划、统计，返回 true 表示需要升级。
+ * 初始批量和中途新接入的设备都走同一个入口，规则只写一份。 */
+static bool analyze_slot(int di)
+{
+    sched_dev_t *d = &s_dev[di];
+    ota_plan_status_t tmp;
+
+    st_lock();
+    d->st = DEV_ANALYZING;
+    st_unlock();
+
+    const esp_err_t err = ota_plan_build(&tmp, d->p.ip, d->product);
+    if (err != ESP_OK) {
+        st_lock();
+        d->p.n = OTA_PLAN_MOD_MAX;
+        for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
+            d->p.task[k].st = OTA_T_FAILED;
+            copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
+                     "设备不在表里，判不了版");
+        }
+        d->p.st = OTA_PLAN_DONE;
+        d->st   = DEV_DONE;
+        s_run.analyzed++;
+        s_run.finished++;
+        s_run.dev_bad++;
+        st_unlock();
+        ESP_LOGE(TAG, "%s 判版失败：%s", devname(d), esp_err_to_name(err));
+        return false;
+    }
+
+    ota_plan_log(&tmp);
+
+    st_lock();
+    d->p    = tmp;
+    d->p.st = (tmp.todo > 0) ? OTA_PLAN_RUNNING : OTA_PLAN_DONE;
+    d->p.cur = -1;
+    d->st    = (tmp.todo > 0) ? DEV_SENDING : DEV_DONE;
+    s_run.analyzed++;
+    if (tmp.todo == 0) {
+        s_run.finished++;
+        s_run.uptodate++;
+    }
+    st_unlock();
+
+    return (tmp.todo > 0);
+}
+
+/* 自动模式：把本批开始后才上线/才识别完的设备补进 s_dev 并立刻判版。
+ * 设备表快照由调用方传进来（sched_task 里一次性分配，别每次轮询都申请堆）。 */
+static int auto_add_devices(dev_entry_t *snap)
+{
+    if (!s_run_auto || snap == NULL) {
+        return 0;
+    }
+
+    int added = 0;
+    const int n = dev_table_snapshot(snap, APP_DEV_MAX);
+
+    for (int i = 0; i < n; i++) {
+        if (!snap[i].used || !snap[i].online || !snap[i].identified || snap[i].ip == 0) {
+            continue;
+        }
+        /* 支持产品之外（如 iotGW）不加入升级列表/任务 */
+        if (!dev_model_known(snap[i].id.model)) {
+            continue;
+        }
+
+        st_lock();
+        const int cnt = s_run.ndev;
+        bool dup = false;
+        for (int j = 0; j < cnt; j++) {
+            if (s_dev[j].st == DEV_FREE) {
+                continue;
+            }
+            if (s_dev[j].p.ip == snap[i].ip) {
+                dup = true;
+                break;
+            }
+            const bool mac_ok = (snap[i].mac[0] | snap[i].mac[1] | snap[i].mac[2] |
+                                 snap[i].mac[3] | snap[i].mac[4] | snap[i].mac[5]) != 0;
+            if (mac_ok && memcmp(s_dev[j].p.mac, snap[i].mac, 6) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        st_unlock();
+        if (dup) {
+            continue;
+        }
+
+        if (cnt >= OTA_SCHED_DEV_MAX) {
+            static uint32_t s_full_log_ms;
+            const uint32_t t = now_ms();
+            if ((uint32_t)(t - s_full_log_ms) >= 5000u) {
+                s_full_log_ms = t;
+                ESP_LOGW(TAG, "本轮已满 %d 台，新接入设备本轮不再加入", OTA_SCHED_DEV_MAX);
+            }
+            break;
+        }
+
+        /* 先在锁内把槽位和 ndev 一起公布：界面这一拍就能看到"准备中"，
+         * 不会扫到半截槽位。 */
+        st_lock();
+        dev_reset(&s_dev[cnt], snap[i].ip, snap[i].mac, NULL);
+        s_run.ndev = cnt + 1;
+        st_unlock();
+
+        char ipb[16];
+        ip_str(ipb, sizeof(ipb), snap[i].ip);
+        ESP_LOGI(TAG, "%s 新接入（已识别），加入本轮升级：第 %d 台", ipb, cnt + 1);
+        added++;
+
+        (void)analyze_slot(cnt);
+    }
+
+    return added;
 }
 
 static void sched_task(void *arg)
@@ -613,46 +1022,7 @@ static void sched_task(void *arg)
         if (s_abort) {
             break;
         }
-        sched_dev_t *d = &s_dev[i];
-        ota_plan_status_t tmp;
-
-        st_lock();
-        d->st = DEV_ANALYZING;
-        st_unlock();
-
-        const esp_err_t err = ota_plan_build(&tmp, d->p.ip, d->product);
-        if (err != ESP_OK) {
-            st_lock();
-            for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
-                d->p.task[k].st = OTA_T_FAILED;
-                copy_str(d->p.task[k].note, sizeof(d->p.task[k].note),
-                         "设备不在表里，判不了版");
-            }
-            d->p.st = OTA_PLAN_DONE;
-            d->st   = DEV_DONE;
-            s_run.analyzed++;
-            s_run.finished++;
-            s_run.dev_bad++;
-            st_unlock();
-            ESP_LOGE(TAG, "%s 判版失败：%s", devname(d), esp_err_to_name(err));
-            continue;
-        }
-
-        ota_plan_log(&tmp);
-
-        st_lock();
-        d->p    = tmp;
-        d->p.st = (tmp.todo > 0) ? OTA_PLAN_RUNNING : OTA_PLAN_DONE;
-        d->p.cur = -1;
-        d->st    = (tmp.todo > 0) ? DEV_SENDING : DEV_DONE;
-        s_run.analyzed++;
-        if (tmp.todo == 0) {
-            s_run.finished++;
-            s_run.uptodate++;
-        }
-        st_unlock();
-
-        if (tmp.todo > 0) {
+        if (analyze_slot(i)) {
             todo_dev++;
         }
     }
@@ -665,27 +1035,83 @@ static void sched_task(void *arg)
 
     if (!s_abort && todo_dev > 0) {
         ESP_LOGI(TAG, "开始执行：%d 台需升级 / 共 %d 台（%d 台无需升级），"
-                      "同一时刻只发一路 POST",
-                 todo_dev, run_dev, run_dev - todo_dev);
+                      "最多 %d 路并发发送",
+                 todo_dev, run_dev, run_dev - todo_dev, SCHED_TX_WORKERS);
     }
 
-    /* ② 执行：发一颗 → 推一次复核 → 再发；没有可发的就等复核 */
-    int rr = 0;
+    /* ② 执行：发送交给 worker 池（每台仍逐颗串行），调度任务负责派发、
+     *    收结果、推进复核，并轮询等待在飞任务结束。
+     *
+     * 自动模式下设备是陆续上电的：本批开始后才识别出来的设备，在这里按
+     * 设备表快照补进 s_dev 并立刻判版，和初始设备走同一套发送/复核流程，
+     * 不需要重启任务，也不需要人工点重试。 */
+    dev_entry_t *dsnap = NULL;
+    if (s_run_auto) {
+        dsnap = heap_caps_malloc(sizeof(dev_entry_t) * APP_DEV_MAX,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (dsnap == NULL) {
+            dsnap = malloc(sizeof(dev_entry_t) * APP_DEV_MAX);
+        }
+        if (dsnap == NULL) {
+            ESP_LOGW(TAG, "中途接入轮询缓冲申请失败：只处理启动时已在表的设备");
+        }
+    }
+
+    uint32_t last_join_ms = 0;
+    uint32_t all_done_ms  = 0;
     for (;;) {
         if (s_abort) {
             break;
         }
-        (void)verify_step();
-        const int di = pick_post(&rr);
-        if (di >= 0) {
-            post_one(di);
-            continue;
+        const uint32_t t_loop = now_ms();
+        if (s_run_auto && dsnap != NULL &&
+            (uint32_t)(t_loop - last_join_ms) >= AUTO_JOIN_POLL_MS) {
+            last_join_ms = t_loop;
+            if (auto_add_devices(dsnap) > 0) {
+                all_done_ms = 0;
+            }
         }
-        if (all_done()) {
+
+        handle_completions();
+        dispatch_jobs();
+        (void)verify_step();
+
+        st_lock();
+        const int inflight = s_inflight;
+        st_unlock();
+        if (inflight == 0 && all_done()) {
+            if (s_run_auto && dsnap != NULL) {
+                if (auto_add_devices(dsnap) > 0) {
+                    all_done_ms = 0;
+                    continue;
+                }
+                const uint32_t t_end = now_ms();
+                if (all_done_ms == 0) {
+                    all_done_ms = t_end;
+                }
+                if ((uint32_t)(t_end - all_done_ms) < AUTO_LINGER_MS) {
+                    vTaskDelay(pdMS_TO_TICKS(IDLE_TICK_MS));
+                    continue;
+                }
+            }
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(IDLE_TICK_MS));
     }
+
+    /* 取消时等所有在飞发送退出：worker 还在写 s_dev / 回调 on_prog，
+     * 不等干净就收尾会与下一次批量撞上。worker 在块边界查 s_abort，
+     * 队列里没开跑的任务直接按取消回报。 */
+    for (;;) {
+        st_lock();
+        const int inflight = s_inflight;
+        st_unlock();
+        if (inflight == 0) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    handle_completions();
 
     /* ③ 收尾：取消/中断时把没做完的标清楚，别让界面挂着"发送中" */
     for (int i = 0; i < s_run.ndev; i++) {
@@ -713,6 +1139,7 @@ static void sched_task(void *arg)
              (unsigned)(tot.elapsed_ms / 1000));
 
     s_busy = false;
+    free(dsnap);
     vTaskDelete(NULL);
 }
 
@@ -746,7 +1173,7 @@ static void preview_task(void *arg)
         s_dev[slot].p.st  = OTA_PLAN_DONE;   /* 预览：结论摆出来，不发包 */
         s_dev[slot].p.cur = -1;
         if (s_dev[slot].p.n == 0) {
-            s_dev[slot].p.n = OTA_PLAN_MOD_MAX;
+            s_dev[slot].p.n = 0;
         }
         s_dev[slot].st = DEV_DONE;
         copy_str(s_dev[slot].product, sizeof(s_dev[slot].product), prod);
@@ -776,8 +1203,23 @@ esp_err_t ota_sched_init(void)
         if (s_mtx == NULL) {
             return ESP_ERR_NO_MEM;
         }
+        s_job_q = xQueueCreate(SCHED_TX_WORKERS, sizeof(sched_job_t));
+        if (s_job_q == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
+        /* 发送 worker 常驻（不在每批里反复建删），阻塞在队列上 */
+        for (int i = 0; i < SCHED_TX_WORKERS; i++) {
+            char name[16];
+            snprintf(name, sizeof(name), "ota_tx%d", i);
+            if (xTaskCreate(tx_worker_task, name, TX_TASK_STACK, NULL,
+                            TX_TASK_PRIO, NULL) != pdPASS) {
+                ESP_LOGE(TAG, "发送 worker 创建失败（%d/%d）", i + 1, SCHED_TX_WORKERS);
+                return ESP_ERR_NO_MEM;
+            }
+        }
     }
 
+    s_inflight = 0;
     memset(s_dev, 0, sizeof(s_dev));
     memset(&s_prev, 0, sizeof(s_prev));
     s_prev.st = OTA_PLAN_IDLE;
@@ -789,6 +1231,7 @@ esp_err_t ota_sched_init(void)
     s_run.st  = OTA_SCHED_IDLE;
     s_run.cur = -1;
     s_run_auto = false;
+    s_run_special = false;
     return ESP_OK;
 }
 
@@ -824,7 +1267,7 @@ esp_err_t ota_sched_preview(uint32_t ip, const char *product)
         s_prev.st  = OTA_PLAN_ANALYZING;
         s_prev.ip  = ip;
         s_prev.cur = -1;
-        s_prev.n   = OTA_PLAN_MOD_MAX;
+        s_prev.n   = 0;
     }
     st_unlock();
 
@@ -877,6 +1320,13 @@ esp_err_t ota_sched_start(const uint32_t *ips, int n)
                 ESP_LOGW(TAG, "跳过 %s：身份未知，定不了模块表", ipb);
                 continue;
             }
+            if (!dev_model_known(e->id.model)) {
+                char ipb[16];
+                ip_str(ipb, sizeof(ipb), ips[i]);
+                ESP_LOGW(TAG, "跳过 %s：型号 '%s' 不在支持产品列表，不升级",
+                         ipb, e->id.model);
+                continue;
+            }
             dev_reset(&s_dev[cnt], ips[i], e->mac, NULL);
             cnt++;
         }
@@ -897,6 +1347,7 @@ esp_err_t ota_sched_start(const uint32_t *ips, int n)
     st_unlock();
 
     s_run_auto = (cnt == 0);
+    s_run_special = fw_store_is_special();
     s_abort    = false;
     s_busy     = true;
 
@@ -1015,15 +1466,17 @@ bool ota_sched_brief(uint32_t ip, ota_sched_brief_t *out)
         out->failed  = p->failed;
         out->unknown = p->unknown;
         out->blocked = p->blocked;
-        /* 5 颗里"不用升级"的（本来就最新 / 受阻 / 读不到版本）固定有
-         * OTA_PLAN_MOD_MAX - todo 颗，它们在下面这套终态表里也各占一个；
+        /* 计划里"不用升级"的（本来就最新 / 受阻 / 读不到版本）固定有
+         * n - todo 颗，它们在下面这套终态表里也各占一个；
          * 相减之后 done_n 就只统计"确实要升级且已经出结论"的颗数。
          * VERIFYING 也算已完成：发完进复核时进度条不能往回缩。 */
+        const int nmod = plan_n(p);
         int raw_done = 0;
-        for (int k = 0; k < OTA_PLAN_MOD_MAX; k++) {
+        for (int k = 0; k < nmod; k++) {
             switch (p->task[k].st) {
             case OTA_T_SUCCESS:
             case OTA_T_SKIPPED_UP_TO_DATE:
+            case OTA_T_SKIPPED_NO_PACKAGE:
             case OTA_T_FAILED:
             case OTA_T_UNKNOWN:
             case OTA_T_CANCELLED:
@@ -1034,6 +1487,7 @@ bool ota_sched_brief(uint32_t ip, ota_sched_brief_t *out)
             case OTA_T_BLOCKED_HIGHER_VER:
             case OTA_T_VERSION_UNKNOWN:
             case OTA_T_MANIFEST_NOT_FOUND:
+            case OTA_T_BLOCKED_NOT_ADAPTED:
                 raw_done++;
                 break;
             case OTA_T_SENDING:
@@ -1049,7 +1503,7 @@ bool ota_sched_brief(uint32_t ip, ota_sched_brief_t *out)
                 break;
             }
         }
-        int done = raw_done - (OTA_PLAN_MOD_MAX - p->todo);
+        int done = raw_done - (nmod - p->todo);
         if (done < 0) {
             done = 0;
         }

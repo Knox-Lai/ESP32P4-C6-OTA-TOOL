@@ -64,7 +64,7 @@ typedef enum {
 
     /* 设备列表 */
     D_TITLE,
-    D_FW,                 /* "fw %u.%u.%u.%u" */
+    D_FW,                 /* "%u.%u.%u.%u" */
     D_FW_NONE,
 
     /* 设备详情。标签直接用 /device 的字段名（英文中文都是同一串），
@@ -343,10 +343,71 @@ typedef enum {
     U_ERR_DL,             /* "固件下载失败" */
     U_AUTO_WAIT,          /* "等待设备接入…" */
     U_PREPARING,          /* "准备中…" */
+    U_VERIFYING,          /* "确认中…"（发完等设备重启上线并回读版本） */
     U_ALL_DONE,           /* "全部升级完成" */
     U_FAIL_N_FMT,         /* "%d 台未成功，请重试" */
     U_RETRY,              /* "重试"（跑失败/被拦下后重新走一遍询问） */
     U_FW_LATEST,          /* "已是最新固件"（卡上固件逐条比对清单后无缺件） */
+
+    /* 设置 → 固件更新（2026-12：线上拉取/下载/清理旧固件从升级页搬来）。
+     * 新增汉字：删 除 稍 包 服 务 器 线 清 —— 加完要重跑 tools/fontgen/gen_fonts.py。 */
+    SET_FW,               /* 行标题 / 子页标题："固件更新" */
+    FW_NEED_FMT,          /* "需要拉取最新固件：缺 %d 个包" */
+    FW_BTN_DL,            /* "下载最新固件" */
+    FW_DONE_FMT,          /* "已下载 %d，跳过 %d，删除旧固件 %d" */
+    FW_BUSY_UPG,          /* "设备正在升级，请稍后再试" */
+    FW_HINT,              /* 子页说明：拉清单 → 补缺件 → 删旧版本 */
+
+    /* 设置 → 设备发现（mDNS / IP Scan，依据 mdns_device_discovery_development_plan.md）。
+     * 新增汉字：加完要重跑 tools/fontgen/gen_fonts.py。 */
+    SET_DISCOVERY,        /* 设置页网络卡行标题 / 子页标题："设备发现" */
+    DISC_SEC_MODE,    /* 子页分组："发现方式" */
+    DISC_LBL_MDNS,       /* "mDNS" */
+    DISC_LBL_IPSCAN,     /* "IP Scan" */
+    DISC_AUTO,            /* "自动扫描" */
+    DISC_SCAN_NOW,        /* "立即扫描" */
+    DISC_ON,              /* "开启" */
+    DISC_OFF,             /* "关闭" */
+    DISC_SCANNING,        /* "扫描中…" */
+    DISC_NOT_SCANNED,     /* "尚未扫描" */
+    DISC_FOUND_FMT,       /* "已发现 %d 台" */
+    DISC_NO_ANSWER,       /* "未收到 mDNS 应答" */
+    DISC_NO_IP,           /* "等待以太网 DHCP 地址" */
+    DISC_HINT_MDNS,       /* mDNS 失败/使用提示 */
+    DISC_HINT_IPSCAN,     /* IP Scan 说明 */
+    I_DISC,               /* 信息页行标签："设备发现" */
+    I_DISC_FMT,           /* 信息页取值："%s · %d 台" */
+    DISC_ADDR_LBL,        /* "DHCP 主机地址"（IP Scan 下方子行 + 编辑浮层标题） */
+    DISC_MDNS_ADDR_LBL,   /* "DHCP 地址"（mDNS 下方子行：路由器分配的本机地址） */
+    DISC_ADDR_NONE,       /* mDNS 子行未拿到地址时显示："未分配" */
+    DISC_ADDR_AUTO,       /* "自动 (DHCP)"（保留文案，当前默认用固定地址） */
+    DISC_ADDR_TIP,        /* DHCP 主机地址输入浮层说明（4 段 IPv4） */
+    DISC_ADDR_BAD,        /* "IPv4 地址无效" */
+    DISC_SAVE,            /* "保存" */
+    DISC_WAIT_LINK,       /* IP Scan 下等待以太网链路 */
+
+    /* 设置 → 固件更新：线上（清单）与 TF 卡版本对比表 */
+    FW_CMP_MODULE,        /* "模块" */
+    FW_CMP_ONLINE,        /* "线上" */
+    FW_CMP_CARD,          /* "卡上" */
+    FW_CMP_STATUS,        /* "状态" */
+    FW_CMP_LATEST,        /* "已最新" */
+    FW_CMP_UPDATE,        /* "需更新" */
+    FW_CMP_MISSING,       /* "未下载" */
+    FW_CMP_NEWER,         /* "高于线上" */
+    FW_CMP_NO_MANIFEST,   /* "无清单" */
+
+    /* 设置 → 升级模式：正常版本 / 特殊版本（追加在末尾，避免枚举整体移位） */
+    SET_UPG_MODE,         /* "升级模式"（设置页开关行） */
+    MODE_NORMAL,          /* "正常版本" */
+    MODE_SPECIAL,         /* "特殊版本" */
+    O_ERR_VERIFY_OFF,     /* "关闭固件校验失败"（特殊版本刷写前置动作失败） */
+
+    /* 设置页"固件"分组与固件更新行右侧的在线检查结果（追加在末尾） */
+    SET_FIRMWARE,         /* "固件"分组标题（固件更新 + 升级模式） */
+    FW_CHK_RUNNING,       /* "检查中…" */
+    FW_CHK_AVAIL_FMT,     /* "有 %d 个可更新" */
+    FW_CHK_LATEST,        /* "已是最新" */
 
     I18N_STR_MAX
 } i18n_str_t;
@@ -373,6 +434,7 @@ extern const lv_font_t ui_font_en_34;
  * 与状态栏/列表小图标（24 px） */
 extern const lv_font_t ui_icon_40;
 extern const lv_font_t ui_icon_24;
+extern const lv_font_t ui_icon_96;   /* 仅桌面四个 App 码位：图标放大到 216 组件尺寸用 */
 
 /**
  * 四档界面字号。中文和英文各取适合自己字面的号数：
@@ -401,6 +463,7 @@ typedef enum {
 #define ICO_DEVICES     "\xEE\xAE\xB7"   /* ebb7 设备管理     */
 #define ICO_UPLOAD      "\xEE\x9F\x99"   /* e7d9 cloud-upload（底部浮条的工具图标） */
 #define ICO_UPGRADE     "\xEE\x9C\xA7"   /* e727 云端同步（云 + 向下箭头，桌面升级 App） */
+#define ICO_DUAL_MODE   "\xEE\x98\x92"   /* e612 双模式切换（设置页"升级模式"行） */
 #define ICO_INFO        "\xEE\x9A\x9E"   /* e69e information */
 #define ICO_SETTINGS    "\xEE\xAE\x8D"   /* eb8d 设置        */
 #define ICO_LANG        "\xEE\x99\x94"   /* e654 多语言（设置里的"语言"行） */
@@ -408,6 +471,9 @@ typedef enum {
 #define ICO_LANG_ZH     "\xEE\xAF\xA2"   /* ebe2 中文        */
 #define ICO_BRIGHT      "\xEE\x9A\x9B"   /* e69b brightness1（太阳左半填充，24 px 下比空心的 e698 更有分量） */
 #define ICO_WIFI        "\xEE\x9F\xA0"   /* e7e0 wifi（状态栏 / 设置里的 WiFi 行） */
+#define ICO_MDNS        "\xEE\x9A\x97"   /* e697 buy-webhosting-step1-dns（设备发现 mDNS 方式） */
+#define ICO_FIND        "\xEE\x98\x8B"   /* e60b faxianshebei（设置页“设备发现”行） */
+#define ICO_DHCP        "\xEE\x9A\x94"   /* e694 DHCP（IP Scan 单选行 / IP Scan 地址行） */
 #define ICO_LOCK        "\xF3\xB0\x83\x89"   /* f00c9 suoding（锁定，加密网络标记）
                                               * 注意是 4 字节 UTF-8：这个码位在**补充私有区**
                                               * （U+F00C9），超出 BMP，不在 e6xx-ecxx 那一段。

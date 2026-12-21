@@ -10,6 +10,8 @@
  */
 #pragma once
 
+#include <stdint.h>
+
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -24,6 +26,9 @@ esp_err_t dev_discovery_start(void);
 
 /** @brief 手动触发一次广播（UI 上"刷新"按钮用；可中途插入） */
 void dev_discovery_broadcast_now(void);
+
+/** @brief 收到 DHCP 租约（来自 esp_netif 事件或 IP Scan 自建 DHCP Server 回调）时入表并触发识别 */
+void dev_discovery_handle_lease(uint32_t ip_net, const uint8_t mac[6], const char *hostname);
 
 /**
  * @brief 打印设备表。内部做节流：有变化时立刻打，否则最多 30 s 一次。

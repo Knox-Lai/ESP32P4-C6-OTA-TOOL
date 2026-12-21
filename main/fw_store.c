@@ -22,6 +22,7 @@
 #include "wear_levelling.h"
 
 #include "bsp_sdcard.h"
+#include "prod_cfg.h"
 
 static const char *TAG = "fw_store";
 
@@ -50,14 +51,11 @@ static SemaphoreHandle_t s_scan_mtx  = NULL;
 static volatile bool s_dirty  = true;
 static bool          s_sd_was = false;
 static volatile uint32_t s_gen = 0;      /* 每次扫描完成 +1，UI 靠它判断要不要重建列表 */
+static bool          s_special = false;  /* true = 只扫 /sdcard/special（特殊版本模式） */
 
-/* 文档 §2.3 的产品子目录名。数组顺序即"同名文件冲突时的优先级"：
- * 先扫到的排在前面，dedupe 保留靠前的那条。 */
-static const char *const k_products[] = {
-    "colorscaping",
-    "wachome",
-    "ventrix",
-};
+/* 文档 §2.3 的产品子目录名（colorscaping / wachome / ventrix）统一从
+ * prod_cfg 取，顺序即"同名文件冲突时的优先级"：先扫到的排在前面，
+ * dedupe 保留靠前的那条。加产品只改 prod_cfg.c。 */
 
 /* ---------------- 内部挂载 ---------------- */
 
@@ -99,10 +97,14 @@ bool fw_store_int_mounted(void)
 static bool has_bin_suffix(const char *name)
 {
     size_t l = strlen(name);
-    if (l < 5) {                     /* "a.bin" 至少 5 字符 */
-        return false;
+    if (l >= 4 && strcasecmp(name + l - 4, ".bin") == 0) {
+        return true;
     }
-    return strcasecmp(name + l - 4, ".bin") == 0;
+    /* WAC SLS 的 Linux 侧固件在清单里是 .jffs2（sls_gateway_linux） */
+    if (l >= 7 && strcasecmp(name + l - 6, ".jffs2") == 0) {
+        return true;
+    }
+    return false;
 }
 
 /* 一次扫描要带上的归属信息：这个目录属于哪个产品、哪个模块 */
@@ -210,6 +212,121 @@ static int scan_module_dirs(const char *dir, fw_src_t src, const char *product,
     return n;
 }
 
+/* 特殊版本目录 /sdcard/special 的扫描。
+ *
+ * 现场摆法：/sdcard/special/colorscaping/<module> 下的 bin 文件（和 firmware/ 镜像），
+ * 同时兼容 /sdcard/special/<module> 与直接摊平的 /sdcard/special 根下 bin：
+ *   - 第一层子目录名是模块名（iotm/scm/dmx/elv/panel/dcm）→ 当模块目录；
+ *   - 否则当产品目录 → 扫它的平铺文件，再下钻一层当模块目录；
+ *   - 只扫 TF 卡，不碰内部仓库 / 卡根 / 旧目录，保证"特殊版本固件只来自 SD special"。
+ */
+static bool special_is_module_dir(const char *name)
+{
+    /* 所有产品的模块 key（fw_ota 里的归一表）都算模块目录：Ventrix 的
+     * dcm2 / dcm2_cct / sensor / sensor2 / motor / motor2 也算，否则
+     * /sdcard/special/ventrix/sensor2/ 会被当成"产品目录"再往下扫错层。 */
+    for (int i = 0; i < FW_MOD_COUNT; i++) {
+        if (fw_store_module_eq(name, fw_module_key((fw_module_t)i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int scan_special_tree(fw_item_t *out, int cap, int n)
+{
+    const scan_tag_t flat = { .src = FW_SRC_SD, .product = NULL, .module = NULL };
+    n = scan_dir(FW_STORE_SPECIAL_DIR, &flat, out, cap, n);
+
+    DIR *d = opendir(FW_STORE_SPECIAL_DIR);
+    if (d == NULL) {
+        return n;                    /* special 目录不存在 = 没放特殊固件 */
+    }
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (n >= cap) {
+            break;
+        }
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+
+        char sub[FW_STORE_PATH_LEN];
+        const int m = snprintf(sub, sizeof(sub), "%s/%s", FW_STORE_SPECIAL_DIR, de->d_name);
+        if (m < 0 || m >= (int)sizeof(sub)) {
+            continue;
+        }
+
+        struct stat st;
+        if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) {
+            continue;
+        }
+
+        if (special_is_module_dir(de->d_name)) {
+            const scan_tag_t tag = { .src = FW_SRC_SD, .product = NULL, .module = de->d_name };
+            n = scan_dir(sub, &tag, out, cap, n);
+        } else {
+            const scan_tag_t tag = { .src = FW_SRC_SD, .product = de->d_name, .module = NULL };
+            n = scan_dir(sub, &tag, out, cap, n);
+            n = scan_module_dirs(sub, FW_SRC_SD, de->d_name, out, cap, n);
+        }
+    }
+    closedir(d);
+    return n;
+}
+
+/* 平铺命名的产品目录：firmware-<product>-<module>（现场已有这种目录名，如
+ * /sdcard/firmware-wachome-LINUX、/sdcard/firmware-ventrix-IOTM）。
+ * 名称里的模块段原样存成 module（可能是 LINUX / host / 大写 IOTM），
+ * 后续比较统一走 fw_store_module_eq() 做别名与大小写归一。 */
+static int scan_flat_tagged_dirs(const char *parent, fw_item_t *out, int cap, int n)
+{
+    DIR *d = opendir(parent);
+    if (d == NULL) {
+        return n;
+    }
+
+    struct dirent *de;
+    while (n < cap && (de = readdir(d)) != NULL) {
+        if (strncasecmp(de->d_name, "firmware-", 9) != 0) {
+            continue;
+        }
+        const char *rest = de->d_name + 9;
+        for (int i = 0; i < prod_count(); i++) {
+            const prod_info_t *pc = prod_at(i);
+            if (pc == NULL) {
+                continue;
+            }
+            const size_t pl = strlen(pc->key);
+            if (strncasecmp(rest, pc->key, pl) != 0) {
+                continue;
+            }
+            if (rest[pl] != '-' && rest[pl] != '_') {
+                continue;
+            }
+            const char *mod = rest + pl + 1;
+            if (mod[0] == '\0') {
+                continue;
+            }
+            char sub[FW_STORE_PATH_LEN];
+            const int m = snprintf(sub, sizeof(sub), "%s/%s", parent, de->d_name);
+            if (m < 0 || m >= (int)sizeof(sub)) {
+                continue;
+            }
+            struct stat st;
+            if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                continue;
+            }
+            const scan_tag_t tag = { .src = FW_SRC_SD, .product = pc->key, .module = mod };
+            n = scan_dir(sub, &tag, out, cap, n);
+            break;
+        }
+    }
+    closedir(d);
+    return n;
+}
+
 /* 排序与同名去重规则在 fw_store_pick.c（纯函数，宿主机可测） */
 int fw_store_scan(void)
 {
@@ -230,29 +347,41 @@ int fw_store_scan(void)
     }
     int n = 0;
 
-    /* 1) 文档 §2.3 的产品目录，两种摆法都认：
-     *      firmware/<product>/<module>/xxx.bin   现场实际用的（按模块分目录）
-     *      firmware/<product>/xxx.bin            直接放产品目录下
-     *    顺序决定"同名冲突时谁优先"：先产品目录、再模块子目录。 */
-    for (size_t i = 0; i < sizeof(k_products) / sizeof(k_products[0]); i++) {
-        char dir[FW_STORE_PATH_LEN];
-        const int m = snprintf(dir, sizeof(dir), "%s/%s", FW_STORE_FW_ROOT, k_products[i]);
-        if (m < 0 || m >= (int)sizeof(dir)) {
-            continue;
+    if (s_special) {
+        /* 特殊模式：只认 TF 卡 /sdcard/special，正常固件目录与内部仓库一律不扫 */
+        n = scan_special_tree(tmp, FW_STORE_MAX, n);
+    } else {
+        /* 1) 文档 §2.3 的产品目录，两种摆法都认：
+         *      firmware/<product>/<module>/xxx.bin   现场实际用的（按模块分目录）
+         *      firmware/<product>/xxx.bin            直接放产品目录下
+         *    顺序决定"同名冲突时谁优先"：先产品目录、再模块子目录。 */
+        for (int i = 0; i < prod_count(); i++) {
+            const prod_info_t *pc = prod_at(i);
+            if (pc == NULL) {
+                continue;
+            }
+            char dir[FW_STORE_PATH_LEN];
+            const int m = snprintf(dir, sizeof(dir), "%s/%s", FW_STORE_FW_ROOT, pc->key);
+            if (m < 0 || m >= (int)sizeof(dir)) {
+                continue;
+            }
+            const scan_tag_t tag = { .src = FW_SRC_SD, .product = pc->key, .module = NULL };
+            n = scan_dir(dir, &tag, tmp, FW_STORE_MAX, n);
+            n = scan_module_dirs(dir, FW_SRC_SD, pc->key, tmp, FW_STORE_MAX, n);
         }
-        const scan_tag_t tag = { .src = FW_SRC_SD, .product = k_products[i], .module = NULL };
-        n = scan_dir(dir, &tag, tmp, FW_STORE_MAX, n);
-        n = scan_module_dirs(dir, FW_SRC_SD, k_products[i], tmp, FW_STORE_MAX, n);
+        /* 1b) 平铺命名的产品目录 firmware-<product>-<module>/（卡根或 firmware/ 下） */
+        n = scan_flat_tagged_dirs(BSP_SD_MOUNT_POINT, tmp, FW_STORE_MAX, n);
+        n = scan_flat_tagged_dirs(FW_STORE_FW_ROOT, tmp, FW_STORE_MAX, n);
+        /* 2) 直接摊在 firmware/ 下的（清单在的话，正规摆法不会放这里） */
+        const scan_tag_t flat = { .src = FW_SRC_SD, .product = NULL, .module = NULL };
+        n = scan_dir(FW_STORE_FW_ROOT, &flat, tmp, FW_STORE_MAX, n);
+        /* 3) 旧目录与卡根：多数人早期直接把 .bin 丢在这两处，不能"看不见" */
+        n = scan_dir(FW_STORE_SD_DIR, &flat, tmp, FW_STORE_MAX, n);
+        n = scan_dir(BSP_SD_MOUNT_POINT, &flat, tmp, FW_STORE_MAX, n);
+        /* 4) 内部仓库 */
+        const scan_tag_t flash = { .src = FW_SRC_FLASH, .product = NULL, .module = NULL };
+        n = scan_dir(FW_STORE_INT_DIR, &flash, tmp, FW_STORE_MAX, n);
     }
-    /* 2) 直接摊在 firmware/ 下的（清单在的话，正规摆法不会放这里） */
-    const scan_tag_t flat = { .src = FW_SRC_SD, .product = NULL, .module = NULL };
-    n = scan_dir(FW_STORE_FW_ROOT, &flat, tmp, FW_STORE_MAX, n);
-    /* 3) 旧目录与卡根：多数人早期直接把 .bin 丢在这两处，不能"看不见" */
-    n = scan_dir(FW_STORE_SD_DIR, &flat, tmp, FW_STORE_MAX, n);
-    n = scan_dir(BSP_SD_MOUNT_POINT, &flat, tmp, FW_STORE_MAX, n);
-    /* 4) 内部仓库 */
-    const scan_tag_t flash = { .src = FW_SRC_FLASH, .product = NULL, .module = NULL };
-    n = scan_dir(FW_STORE_INT_DIR, &flash, tmp, FW_STORE_MAX, n);
 
     n = fw_store_sort_pick(tmp, n);
     if (s_mtx != NULL) {
@@ -282,6 +411,32 @@ uint32_t fw_store_generation(void)
 void fw_store_request_scan(void)
 {
     s_dirty = true;
+}
+
+void fw_store_set_special(bool on)
+{
+    if (s_special == on) {
+        return;
+    }
+    s_special = on;
+
+    /* 清当前缓存并让代次 +1：模式切换后旧列表（正常固件/特殊固件）立刻作废，
+     * 界面不会拿错来源的包；后台任务下一拍重扫出新列表。 */
+    if (s_mtx != NULL) {
+        xSemaphoreTake(s_mtx, portMAX_DELAY);
+    }
+    s_count = 0;
+    s_gen++;
+    if (s_mtx != NULL) {
+        xSemaphoreGive(s_mtx);
+    }
+    s_dirty = true;
+    ESP_LOGI(TAG, "固件来源切换：%s", on ? FW_STORE_SPECIAL_DIR : FW_STORE_FW_ROOT);
+}
+
+bool fw_store_is_special(void)
+{
+    return s_special;
 }
 
 int fw_store_snapshot(fw_item_t *out, int max)

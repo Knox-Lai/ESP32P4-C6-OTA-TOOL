@@ -51,6 +51,12 @@ extern "C" {
 #define FW_ADDR_ELV          167772157u     /* 0x09FFFFFD */
 #define FW_ADDR_PANEL        134217729u     /* 0x08000001 */
 
+/* SCM 调试通道（POST /scmDebug）下的模块地址，特殊版本刷写前用它关闭固件校验。
+ * Postman scm 集合 "关闭固件校验" 用的就是 67115845 = 0x04001B45（高字节 0x04 = SCM 段）。
+ * 外挂三颗（DMX/ELV/PANEL）在 /scmDebug 里复用升级地址 FW_ADDR_*（样例里的
+ * ELV 167772157 两者一致）；IOTM 没有调试地址，特殊模式跳过关闭校验。 */
+#define FW_ADDR_SCM_DBG      67115845u      /* 0x04001B45 */
+
 /**
  * 可升级的模块。
  *
@@ -69,6 +75,23 @@ typedef enum {
     FW_MOD_DMX   = 3,
     FW_MOD_ELV   = 4,
     FW_MOD_PANEL = 5,
+    /* 以下为 Ventrix 清单里的模块（文档 §2.1 / 清单 ventrix；Basic OTA 通道待确认，
+     * 见 prod_cfg.c）：dcm2( type=dcm)、CCT( key=dcm2_cct)、sensor/sensor2、motor/motor2。 */
+    FW_MOD_DCM2    = 6,
+    FW_MOD_CCT     = 7,
+    FW_MOD_SENSOR  = 8,
+    FW_MOD_SENSOR2 = 9,
+    FW_MOD_MOTOR   = 10,
+    FW_MOD_MOTOR2  = 11,
+    /* WAC SLS（归在 WAC Home 产品下）的 HOST 侧固件：版本取 /device 的
+     * hostVer；没有确认 Basic OTA 通道，不进自动升级计划（只供详情页显示）。 */
+    FW_MOD_HOST    = 12,
+    /* WAC SLS 网关的两份清单固件：
+     *   sls_gateway_linux → 界面模块 IOTM（版本与 /device iotmVer 对应）
+     *   sls_gateway_host  → 界面模块 HOST（版本与 /device hostVer 对应）
+     * 固件更新页按清单下载，OTA 通道未确认。 */
+    FW_MOD_SLS_HOST  = 13,
+    FW_MOD_SLS_LINUX = 14,
     FW_MOD_COUNT
 } fw_module_t;
 
@@ -81,6 +104,7 @@ typedef enum {
     FW_OTA_ERR_DEVICE,      /* 设备明确回了 result != 0，看 res->result */
     FW_OTA_ERR_TIMEOUT,     /* 发完了但等不到响应 */
     FW_OTA_ERR_ABORT,       /* 用户取消 */
+    FW_OTA_ERR_PREP,        /* 发送前置动作失败：特殊版本关闭固件校验失败 */
 } fw_ota_err_t;
 
 /** 进度回调：在调用 fw_ota_run 的那个任务上下文里执行，
@@ -91,6 +115,12 @@ typedef struct {
     uint32_t         ip;        /* 网络字节序，与 dev_entry_t.ip 同一口径 */
     fw_module_t      module;
     uint32_t         address;   /* 仅 DCM 使用；其他模块忽略 */
+    /**
+     * 产品配置给出的 Module 头覆盖值（prod_mod_t.ota_hdr）；NULL = 按
+     * fw_module_ota_header(module) 推。三款产品的模块映射不同，由 ota_plan
+     * 从 prod_cfg 取出后传进来，fw_ota 层只负责按值发。
+     */
+    const char      *ota_hdr;
     const char      *path;      /* .bin 的 VFS 绝对路径 */
     fw_ota_prog_cb_t prog;      /* 可为 NULL */
     void            *ud;
@@ -115,7 +145,9 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res);
 /** @brief "IOTM" / "SCM" / "DCM" / "DMX" / "ELV" / "PANEL"（Header 里用的值） */
 const char *fw_module_str(fw_module_t m);
 
-/** @brief 报文里的 Module 头值：DMX / ELV / PANEL 都映射成 "DCM" */
+/** @brief 报文里的 Module 头值：DMX / ELV / PANEL 都映射成 "DCM"；
+ *         Ventrix 的 DCM2 / CCT / SENSOR / MOTOR（及 sensor2/motor2）通道未确认，
+ *         返回 NULL —— fw_ota_run 收到 NULL 直接拒绝，不发半截请求。 */
 const char *fw_module_ota_header(fw_module_t m);
 
 /**

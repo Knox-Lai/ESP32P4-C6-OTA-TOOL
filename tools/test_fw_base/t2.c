@@ -141,9 +141,14 @@ int main(void)
         esp_err_t e2 = fw_manifest_parse(REAL, r, FW_MF_MAX, &rn);
 
         ck("整体解析成功", e2 == ESP_OK);
-        ck("条目数 = 4（gen2fan/gen3fan 出 0 条）", rn == 4);
+        /* ventrix 3 条 + colorscaping 1 条；gen2fan / gen3fan 等平坦结构产品
+         * 不在支持范围，跳过且不合成条目。 */
+        ck("条目数 = 4（ventrix 3 + colorscaping 1）", rn == 4);
         ck("flat 产品没把后面的产品吞掉",
            fw_manifest_find(r, rn, "colorscaping", "iotm") != NULL);
+        ck("gen3fan 未适配，不合成 wachome 条目",
+           fw_manifest_find(r, rn, "gen3fan", "iotm") == NULL &&
+           fw_manifest_find(r, rn, "wachome", "iotm") == NULL);
 
         const fw_mf_item_t *vd = fw_manifest_find(r, rn, "ventrix", "dcm");
         const fw_mf_item_t *vd2 = fw_manifest_find(r, rn, "ventrix", "dcm2");
@@ -160,6 +165,21 @@ int main(void)
         ck("dcm2 文件名取 link 而不是 DCM2-*", !strcmp(fn, "DCM-05-02-0000.bin"));
         ck("dcm2 走 DCM 头", fw_manifest_ota_module(vd2->type) &&
                              !strcmp(fw_manifest_ota_module(vd2->type), "DCM"));
+
+        /* WAC Home：清单外层 key 是 sls，产品 key 归一为 wachome */
+        static const char *SLS_JSON =
+            "{\"sls\":{"
+            "\"sls_gateway_host\":{\"type\":\"sls_gateway_host\","
+            "  \"version\":\"01.02.0029\",\"link\":\"x/SLS-GATEWAY-HOST-01-02-0029.bin\"},"
+            "\"sls_gateway_linux\":{\"type\":\"sls_gateway_linux\","
+            "  \"version\":\"02.01.0001\",\"link\":\"x/SLS-GATEWAY-LINUX-02-01-0001.jffs2\"}}}";
+        fw_mf_item_t s2[FW_MF_MAX];
+        int sn = 0;
+        ck("sls 解析成功", fw_manifest_parse(SLS_JSON, s2, FW_MF_MAX, &sn) == ESP_OK);
+        const fw_mf_item_t *sh = fw_manifest_find(s2, sn, "sls", "sls_gateway_host");
+        const fw_mf_item_t *sl = fw_manifest_find(s2, sn, "wachome", "sls_gateway_linux");
+        ck("sls_gateway_host 归一到 wachome", sh != NULL && !strcmp(sh->product, "wachome"));
+        ck("sls_gateway_linux 可用 wachome / sls 找到", sl != NULL && !strcmp(sl->version, "02.01.0001"));
     }
 
     printf("\n-- 文件名 -> 版本（升级后回读比对用） --\n");
@@ -182,6 +202,12 @@ int main(void)
         ck("长数字组（日期）被跳过",
            fw_ver_from_name("IOTM-20261209-01-04-0196.bin", v, sizeof(v)) &&
            !strcmp(v, "01.04.0196"));
+        ck("jffs2 扩展名里的 2 不算版本段",
+           fw_ver_from_name("SLS-GATEWAY-LINUX-02-01-0001.jffs2", v, sizeof(v)) &&
+           !strcmp(v, "02.01.0001"));
+        ck("SLS host 包",
+           fw_ver_from_name("SLS-GATEWAY-HOST-01-02-0029.bin", v, sizeof(v)) &&
+           !strcmp(v, "01.02.0029"));
 
         unsigned t[4] = {9, 9, 9, 9};
         ck("01.04.0196 -> 1,4,0,196",

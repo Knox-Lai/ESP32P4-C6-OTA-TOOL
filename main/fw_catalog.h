@@ -123,6 +123,47 @@ int fw_catalog_pending_product(const char *product);
 bool fw_catalog_latest_ver(const char *product, const char *module,
                            char *out, size_t cap);
 
+/**
+ * @brief 卡上这个模块是不是已经有指定版本的文件（实际文件名校验）
+ * @param product  产品 key（工具 key 或清单 key，内部归一）
+ * @param module   模块 key（按别名归一，如 panel / host / LINUX）
+ * @param version  期望版本串（清单版本，如 "01.02.0029"）
+ * @return true = 卡上有该模块、且文件名解析出的版本就是 version
+ * @note  与 fw_catalog_pending_product() 的缺件判断同一口径：下载前用它把
+ *        "卡上已是最新"的模块剔掉，点击下载只真正下需要更新的那几份。
+ */
+bool fw_catalog_has_ver(const char *product, const char *module,
+                        const char *version);
+
+/**
+ * @brief 卡上这个模块的本地固件版本（取版本最高的那份文件）
+ *
+ * 和 fw_catalog_latest_ver() 配对给"线上 vs 卡上"对比表用：
+ *   - 版本优先从实际文件名推（fw_ver_from_name），这样模块目录里留着的旧版本
+ *     文件不会被清单版本号冒充（fw_catalog_refresh 会把同目录旧文件认领给
+ *     清单条目，条目的 version 是清单最新版，但 name/path 是旧文件）；
+ *   - 所有有文件的条目都看（包括清单没收录的手拖副本、卡根散落副本），
+ *     只按产品（空产品条目也认）与模块归一后过滤；
+ *   - 都没有文件时返回 false 且 out 置空串。
+ * @note  纯内存查表、带锁，可在 LVGL 刷新里调用。
+ */
+bool fw_catalog_card_ver(const char *product, const char *module,
+                         char *out, size_t cap);
+
+/**
+ * @brief 卡上清单缓存里这个（清单产品 key, 模块, 版本）条目的期望 MD5
+ * @param manifest_product  清单外层 key（如 "colorscaping"；不是工具 key）
+ * @param module            模块 key（内部按别名归一，`panel` / `ctrl_panel` 互认）
+ * @param version           版本串（按 '.' 分段数值比较，"03.43" == "03.43.0000"）
+ * @param out/cap           输出 32 位小写十六进制（建议 FW_MF_MD5_LEN）
+ * @return false = 本地没有可用清单 / 没这个版本 / 清单没给 md5（out 置空串）
+ * @note  特殊版本判断"卡上这颗包和设备正在跑的那份是否同一份"用：设备 REST
+ *        接口只报运行版本串、不报运行镜像 MD5，只能拿清单里该版本的 md5 当参照。
+ *        只读本地缓存（不联网、不扫盘）；查不到时调用方应照常升级，不能当作相同。
+ */
+bool fw_catalog_manifest_md5(const char *manifest_product, const char *module,
+                             const char *version, char *out, size_t cap);
+
 /** @brief 最后一次尝试读取的清单路径（读失败也有值，便于现场排查放错位置） */
 const char *fw_catalog_manifest_path(void);
 
@@ -146,6 +187,31 @@ esp_err_t fw_catalog_verify(int idx, char *hex, size_t hex_cap, fw_md5_state_t *
 
 /** @brief 打一份落到日志的摘要（开机自检用） */
 void fw_catalog_log(void);
+
+/** @brief 清理旧固件的结果 */
+typedef struct {
+    int      removed;   /* 已删除的旧 .bin 个数 */
+    int      failed;    /* unlink 失败的个数 */
+    uint32_t bytes;     /* 删除释放的字节数 */
+} fw_prune_res_t;
+
+/**
+ * @brief 删除指定产品目录下已被清单新版本取代的旧固件（.bin）
+ *
+ * 范围（故意收窄，避免误删）：
+ *   - 只动 TF 卡 `firmware/<product>/<module>/` 下的文件（下载目录），
+ *     内部仓库、卡根、平铺/旧目录、其他产品一概不碰；
+ *   - 只删目录归属模块已被清单认领的条目（清单里该模块本地已有文件才算数，
+ *     新包还没下成功时旧包不动）；
+ *   - 文件名版本与清单最新版本相同的不删（同版本改名的副本保留）。
+ *
+ * @param product  产品 key，如 "colorscaping"
+ * @param res      结果输出，可为 NULL
+ * @return ESP_OK 扫完（逐条失败记在 res->failed）；参数/内存错误返回错误码
+ * @note  调用前先 `fw_store_scan()` + `fw_catalog_ensure()`，保证目录是下载后的
+ *        新状态；调用方需自行保证此时没有 OTA / 下载在读写这些文件。
+ */
+esp_err_t fw_catalog_prune_old(const char *product, fw_prune_res_t *res);
 
 #ifdef __cplusplus
 }

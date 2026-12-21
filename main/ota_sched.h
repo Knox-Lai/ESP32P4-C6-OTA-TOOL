@@ -2,19 +2,19 @@
  * @file  ota_sched.h
  * @brief 多设备升级调度（开发文档 v1.2 §5.5 ~ §5.8 / Phase 4B）
  *
- * 一台设备一个队列，全局一个调度器：
+ * 一台设备一个队列，调度任务 + 发送 worker 池：
  *   - 判版交给 ota_plan（每台一次，全部判完再动手，沿用 §5.4-1 的做法）；
- *   - 发送严格串行（并发上限 1，§5.6 第一版要求），一台一颗轮着发；
- *   - 复核（重启等待 / 重连 / 回读）在两次发送之间穿插推进，
+ *   - 发送由 SCHED_TX_WORKERS（4）个常驻 worker 并发执行，同一台设备仍按
+ *     PANEL → ELV → DMX → SCM → IOTM 逐颗串行，最多 4 台同时收固件；
+ *   - 复核（重启等待 / 重连 / 回读）由调度任务在派发间隙推进，
  *     所以"一台在等 IOTM 重启"的同时，别的设备照样在收固件；
  *   - 单台失败只暂停该台（§5.8），其余设备继续。
  *
- * 为什么复核不另起任务：esp_http_client + dev_rest 的响应缓冲都不是
- * 可重入的（dev_rest 只有一个全局 s_resp），两个任务同时探设备会互相踩。
- * 单 worker 协作式已经够用：一次 POST 只有几十秒，两次发送之间就有
- * 一次探测机会，VERIFY_ALL_MS 的预算里有好几次。
+ * 为什么探测不在 worker 里做：esp_http_client + dev_rest 的响应缓冲都不是
+ * 可重入的（dev_rest 只有一个全局 s_resp），所以 ota_plan_online/refresh_mods
+ * 只由调度任务串行调用；发送 worker 只跑 fw_ota_run（不碰 dev_rest）。
  *
- * 线程模型：一个后台 worker（12 KB 栈）串行执行；
+ * 线程模型：调度任务（12 KB 栈）+ 4 个常驻发送 worker（各 8 KB 栈）；
  * 状态由互斥量保护，UI/串口只读快照，不在 LVGL 回调里做任何阻塞动作。
  */
 #pragma once
@@ -50,7 +50,7 @@ typedef struct {
     int      uptodate;          /* 无需升级的台数（todo == 0） */
     int      dev_ok;            /* 有下发且全部成功的台数 */
     int      dev_bad;           /* 有失败 / 未确认的台数 */
-    int      cur;               /* 正在发送的设备下标，-1 = 无 */
+    int      cur;               /* 并发发送时任意一台在飞设备下标，-1 = 无 */
     uint32_t started_ms;
     uint32_t elapsed_ms;
 } ota_sched_status_t;

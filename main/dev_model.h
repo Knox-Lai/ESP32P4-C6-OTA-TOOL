@@ -10,8 +10,10 @@
  *   归一化 = 转大写 + 丢弃 空白/-/_/./: 等分隔符，然后按
  *   **完全相等 > 前缀 > 包含** 三级降级比对。
  *
- * 重要：白名单**不是升级门槛**。未命中的型号照样进设备表、照样能手动选固件升级，
- * 只是不做自动匹配、UI 显示原始字符串。产线不因字符串差异被卡死。
+ * 重要：白名单只作为**自动升级门槛**（OTA 文档 §2.1 支持的产品：
+ * ColorScaping / WAC Home / Ventrix）。未命中的型号（如 iotGW）仍可进设备表、
+ * 在设备页查看，但不进入升级列表与自动调度，避免拿 ColorScaping 的模块清单
+ * 去刷非支持产品；UI 显示原始字符串。
  */
 #pragma once
 
@@ -21,13 +23,15 @@
 extern "C" {
 #endif
 
-/* 枚举名沿用内部叫法，但 canon 显示名一律照 IoT_Interface.docx 写：
- * 文档里 systemType 只有 strut / colorscaping / gen3fan 三个取值。 */
+/* 枚举名沿用内部叫法；界面显示名统一走产品名：
+ *   colorscaping -> "ColorScaping"
+ *   wachome      -> "WAC Home"
+ *   ventrix      -> "Ventrix" */
 typedef enum {
     FW_MODEL_UNKNOWN = 0,
-    FW_MODEL_VENTRIX,      /* systemType=strut        -> "Strut CPU" */
-    FW_MODEL_CS_XFMR,      /* systemType=colorscaping -> "colorscaping" */
-    FW_MODEL_WAC_GW,       /* systemType=gen3fan      -> "gen3fan" */
+    FW_MODEL_VENTRIX,      /* systemType=strut        -> "Ventrix" */
+    FW_MODEL_CS_XFMR,      /* systemType=colorscaping -> "ColorScaping" */
+    FW_MODEL_WAC_GW,       /* systemType=gen3fan      -> "WAC Home" */
     FW_MODEL_COUNT,
 } fw_model_t;
 
@@ -38,7 +42,7 @@ typedef enum {
  */
 fw_model_t dev_model_match(const char *raw);
 
-/** @brief 枚举 → 规范显示名（如 "Strut CPU"）；UNKNOWN 返回 "UNKNOWN" */
+/** @brief 枚举 → 规范显示名（ColorScaping / WAC Home / Ventrix）；UNKNOWN 返回 "UNKNOWN" */
 const char *dev_model_canon(fw_model_t m);
 
 /**

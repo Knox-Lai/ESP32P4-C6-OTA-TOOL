@@ -1,11 +1,20 @@
 /**
  * @file  dev_rest.c
- * @brief WAC IoT REST 通道：mDNS 发现 + POST /device 读身份
+ * @brief WAC IoT REST 通道：mDNS 发现（主）+ IP Scan（回退）+ POST /device 读身份
  *
- * 依据 docs/IoT_Interface.docx：
- *   - 发现：mDNS 服务 _easylink._tcp，TXT 里带 Firmware Ver / Protocol /
- *           Protocol Ver / MAC；mDNS 的 SRV 广告端口是 443，但真机
- *           实际只在 80 上提供 REST（实测 80 直接回 200），所以固定打 80。
+ * 依据 docs/IoT_Interface.docx 与 docs/mdns_device_discovery_development_plan.md：
+ *   - 发现方式由 设置 → 设备发现 选择：mDNS（默认）或 IP Scan；
+ *   - mDNS 在以太网接口查询 _easylink._tcp.local，解析 PTR/SRV/TXT/A，
+ *     取实例名、主机名、IP、SRV 端口与 TXT（Firmware Ver / Protocol /
+ *     Protocol Ver / MAC），按 MAC 去重，再 POST /device 读完整信息；
+ *   - SRV 广告端口是 443，但真机实测 REST/OTA 实际只在 80 上提供，本文件
+ *     仍按已验证规则连 80；SRV 端口保存在设备表（service_port）并打日志；
+ *   - mDNS 不可用且本机未从 DHCP 获得地址时可切 IP Scan：工具自配静态地址
+ *     （IP Scan 地址，默认 192.168.1.100/24）并在以太网上启动 DHCP Server
+ *     给直连设备分配地址，再对该 /24 做受控并发的 TCP 80 探测 + REST 确认；
+ *     本机已被路由器分配 IP 时 IP Scan 不可用（避免和路由器 DHCP 冲突）；
+ *   - 多网卡时 REST 请求通过 if_name / SO_BINDTODEVICE 固定走以太网，
+ *     互联网出口（manifest/固件下载）仍走 WiFi。
  *   - 读身份：POST /device，Content-Type: application/json，body {"query":true}
  *   - 响应 200 + 完整设备信息 JSON，result 为字符串 "0" 表示成功。
  *
@@ -37,7 +46,9 @@
 #include "app_config.h"
 #include "dev_rest.h"
 #include "dev_table.h"
+#include "disc_cfg.h"
 #include "net_eth.h"
+#include "net_iface.h"  /* 发现/升级出口选择：ETH 优先、WiFi STA 兜底 */
 #include "fw_batch.h"   /* 升级期间暂停 REST 轮询（见 rest_task） */
 #include "ota_sched.h"  /* 自动/批量升级跑的时候同样别敲设备（ota_busy） */
 
@@ -45,26 +56,37 @@ static const char *TAG = "dev_rest";
 
 /* 设备表最多 16 槽，mDNS 一次最多取 16 条就够 */
 #define REST_MDNS_MAX_RESULT    APP_DEV_MAX
-
-/* 单次 mDNS 查询超时。组播往返在局域网里 <100 ms，
- * 给 2 s 是为了兜住丢包重传（mDNS 不发重传，纯粹等应答窗口）。 */
-#define REST_MDNS_TIMEOUT_MS    2000
+/* PTR 应答里没带 A 记录时按 hostname 单独查 A 的超时（单播查询，1 s 足够） */
+#define REST_MDNS_A_TIMEOUT_MS  1000
 
 static bool     s_mdns_ready = false;
 static TaskHandle_t s_task = NULL;
 static volatile bool s_scan_req = false;
-static volatile bool s_probe_req = false;
+/* 发现方式切换后要清一次 IP Scan 判空缓存（跨任务只置标志，由 rest_task 清） */
+static volatile bool s_miss_clear_req = false;
+/* 宽限期截止时刻：切换模式 / 刚收到租约后的一小段时间内，探测失败的地址
+ * 不进 60 s 判空缓存 —— 否则第一轮扫描往往跑在设备拿到地址之前，整段 /24
+ * 被缓存 60 s，后面设备就绪了也一直被跳过（现场表现：切 IP Scan 要重启才搜到）。 */
+static volatile uint32_t s_fresh_until_ms = 0;
 
 /* 响应缓冲放静态区：单任务串行使用，避免在 6 KB 任务栈上放 4 KB 数组 */
 /* 设备表快照缓冲：一条 ~200 B × 16 = 3.2 KB，放栈上会和 esp_http_client
- * 的调用链抢 6 KB 的 rest_task 栈。只有 rest_task 用，一份静态足够
- * （sweep_task 只用 dev_table_find_ip，不取快照）。 */
+ * 的调用链抢 6 KB 的 rest_task 栈。只有 rest_task 用，一份静态足够。 */
 static dev_entry_t s_dsnap[APP_DEV_MAX];
 
 static char s_resp[APP_REST_RESP_MAX];
 
 /* 上一轮的发现数量，只在变化时打一行，稳态不刷屏 */
 static int s_last_found = -1;
+
+/* 最近一次扫描状态（UI 轮询读；单字节/32 位对齐字段，足够原子） */
+static volatile bool     s_scanning = false;
+static volatile bool     s_scanned = false;
+static volatile bool     s_answered = false;
+static volatile bool     s_no_ip = false;
+static volatile int      s_status_found = 0;
+static volatile uint8_t  s_status_mode = DISC_MODE_MDNS;
+static volatile uint32_t s_status_scan_ms = 0;
 
 static inline uint32_t now_ms(void)
 {
@@ -241,6 +263,29 @@ static const char *model_from_system(const char *sys)
         return "Strut CPU";
     }
     return sys;
+}
+
+/* 设备没报 deviceName、也没有 mDNS 实例名/DHCP 主机名可兜底时，按设备自报的
+ * systemType 拼默认名：ColorScaping=WAC_CS_、WAC Home=WAC_WH_、Strut/Ventrix=STRUT_
+ * （与设备自己的 mDNS 主机名规则一致；原来写死 WAC_CS_，WAC Home 会被错标成 CS）。 */
+static const char *model_name_prefix(const char *sys)
+{
+    if (sys == NULL || sys[0] == '\0') {
+        return "WAC_";
+    }
+    switch (dev_model_match(sys)) {
+    case FW_MODEL_CS_XFMR: return "WAC_CS_";
+    case FW_MODEL_WAC_GW:  return "WAC_WH_";
+    case FW_MODEL_VENTRIX: return "STRUT_";
+    default: break;
+    }
+    if (eq_ci(sys, "WAC_SLS") || eq_ci(sys, "sls")) {
+        return "WAC_WH_";
+    }
+    if (eq_ci(sys, "colorscaping") || eq_ci(sys, "cs")) {
+        return "WAC_CS_";
+    }
+    return "WAC_";
 }
 
 /* ------------------------------------------------------------------ */
@@ -455,6 +500,18 @@ static bool jget_scalar(const char *buf, const char *key, char *out, size_t cap)
 /* HTTP                                                                */
 /* ------------------------------------------------------------------ */
 
+/* "a.b.c.d" -> 网络字节序 uint32（与 dev_entry_t.ip / sockaddr 同口径）。
+ * 解析失败返回 0：此时不按目标网段选接口，退回"有 IP 的接口"兜底。 */
+static uint32_t ip_str_to_net(const char *s)
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (s == NULL || sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 ||
+        a > 255u || b > 255u || c > 255u || d > 255u) {
+        return 0;
+    }
+    return (uint32_t)(a | (b << 8) | (c << 16) | (d << 24));
+}
+
 /* 端口：只用 80（明文）。
  *
  * 文档 §Basic OTA 附近写的是 443，mDNS 的 SRV 广告的也是 443，但真机
@@ -463,18 +520,29 @@ static bool jget_scalar(const char *buf, const char *key, char *out, size_t cap)
  *   - 每遇到一台设备多等 3 s TLS 超时；
  *   - 串口刷 4 行 esp-tls / HTTP_CLIENT 的 E 级日志，把我们自己的诊断盖掉。
  * 所以删掉 443 分支，固定 http://<ip>/device。 */
-static esp_err_t rest_read_device(const char *ip, char *resp, size_t cap, int *status)
+static esp_err_t rest_read_device(const char *ip, char *resp, size_t cap, int *status,
+                                  int timeout_ms)
 {
     char url[64];
     snprintf(url, sizeof(url), "http://%s/device", ip);
 
+    /* 多网卡（ETH + WiFi STA）按目标 IP 选出口：
+     *   - 设备挂在工具以太网下 -> 绑 ETH，避免同网段时从 WiFi 出去；
+     *   - 工具只连路由器 WiFi、设备也挂在路由器上 -> 绑 WiFi STA。
+     * ifr 在本次调用栈上，esp_http_client_init/open 期间有效。 */
+    struct ifreq ifr;
+    const bool bind = net_iface_fill_ifreq_for_ip(ip_str_to_net(ip), &ifr);
+
     esp_http_client_config_t cfg = {
         .url                        = url,
         .method                     = HTTP_METHOD_POST,
-        .timeout_ms                 = APP_REST_HTTP_TIMEOUT_MS,
+        /* 心跳/完整扫描用默认 3 s；mDNS 快速轮传短超时，别让一台慢 httpd
+         * （典型是刚启动的 Linux 网关 WAC Home）把整条发现循环卡住 */
+        .timeout_ms                 = (timeout_ms > 0) ? timeout_ms : APP_REST_HTTP_TIMEOUT_MS,
         .buffer_size                = 512,
         .buffer_size_tx             = 256,
         .disable_auto_redirect      = true,
+        .if_name                    = bind ? &ifr : NULL,
     };
 
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
@@ -539,7 +607,7 @@ static esp_err_t rest_read_device(const char *ip, char *resp, size_t cap, int *s
  * 日志等级注意：本项目 CONFIG_LOG_MAXIMUM_LEVEL=3（INFO），
  * 原来的 ESP_LOGD 全部在编译期被删掉，所以之前现场什么也看不到。
  *
- * 同一 IP 5 s 内只打一次：30 s 扫描 + 60 s 兜底探测会反复打到同一台主机。
+ * 同一 IP 5 s 内只打一次：30 s mDNS 扫描 + 未识别槽直探会反复打到同一台主机。
  */
 static void dump_resp(const char *ip_str, const char *why, int status)
 {
@@ -628,6 +696,9 @@ static esp_err_t post_json(const char *ip_str, const char *path, const char *bod
     char url[80];
     snprintf(url, sizeof(url), "http://%s%s", ip_str, path);
 
+    struct ifreq ifr;
+    const bool bind = net_iface_fill_ifreq_for_ip(ip_str_to_net(ip_str), &ifr);
+
     esp_http_client_config_t cfg = {
         .url                   = url,
         .method                = HTTP_METHOD_POST,
@@ -637,6 +708,7 @@ static esp_err_t post_json(const char *ip_str, const char *path, const char *bod
         .buffer_size           = 2048,
         .buffer_size_tx        = 512,
         .disable_auto_redirect = true,
+        .if_name               = bind ? &ifr : NULL,
     };
 
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
@@ -691,6 +763,9 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
     char url[64];
     snprintf(url, sizeof(url), "http://%s/batchOTA", ip);
 
+    struct ifreq ifr;
+    const bool bind = net_iface_fill_ifreq_for_ip(ip_net, &ifr);
+
     esp_http_client_config_t cfg = {
         .url                   = url,
         .method                = HTTP_METHOD_POST,
@@ -700,6 +775,7 @@ static bool fetch_module_ver(const char *ip, uint32_t ip_net, int dump)
         .buffer_size           = 2048,
         .buffer_size_tx        = 512,
         .disable_auto_redirect = true,
+        .if_name               = bind ? &ifr : NULL,
     };
 
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
@@ -1213,6 +1289,57 @@ esp_err_t dev_rest_probe_scm(uint32_t ip_net, int action, uint32_t addr,
     return (status == 200) ? ESP_OK : ESP_FAIL;
 }
 
+/**
+ * 特殊版本刷写前关闭固件校验。
+ *
+ * 与 dev_rest_probe_scm 的区别：
+ *   - payload / action 固定为 "ota_ver_verify_en 0" / 6；
+ *   - 不仅看 HTTP 200，还要响应里的 result == "0" 才算成功（result 非 0 说明
+ *     设备没有接受这条调试参数，带着版本校验去刷非预期版本会被拒）；
+ *   - 失败原因按 ERROR 级别打出来，调用方（fw_batch）据此中止本次推送。
+ */
+esp_err_t dev_rest_disable_ota_verify(uint32_t ip_net, uint32_t addr)
+{
+    if (ip_net == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_ip4_addr_t a = {.addr = ip_net};
+    char ip_str[16];
+    esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
+
+    char body[128];
+    snprintf(body, sizeof(body),
+             "{\"action\":6,\"addr\":%lu,\"payload\":\"ota_ver_verify_en 0\"}",
+             (unsigned long)addr);
+
+    int status = 0;
+    const esp_err_t err = post_json(ip_str, "/scmDebug", body, &status,
+                                    s_resp, sizeof(s_resp));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "%s 关闭固件校验失败：POST /scmDebug 发送失败（addr=%lu）：%s",
+                 ip_str, (unsigned long)addr, esp_err_to_name(err));
+        return err;
+    }
+    if (status != 200) {
+        ESP_LOGE(TAG, "%s 关闭固件校验失败：POST /scmDebug HTTP %d（addr=%lu）",
+                 ip_str, status, (unsigned long)addr);
+        return ESP_FAIL;
+    }
+
+    char res[24] = "";
+    const bool has_res = jget_scalar(s_resp, "result", res, sizeof(res));
+    if (!has_res || strcmp(res, "0") != 0) {
+        ESP_LOGE(TAG, "%s 关闭固件校验失败：/scmDebug result=%s（addr=%lu）",
+                 ip_str, has_res ? res : "(没报)", (unsigned long)addr);
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "%s 已关闭固件校验：addr=%lu (0x%08lX) result=0",
+             ip_str, (unsigned long)addr, (unsigned long)addr);
+    return ESP_OK;
+}
+
 /* ------------------------------------------------------------------ */
 /* 一次读齐 controller 三个模组的版本                                    */
 /* ------------------------------------------------------------------ */
@@ -1239,11 +1366,27 @@ esp_err_t dev_rest_probe_scm(uint32_t ip_net, int action, uint32_t addr,
  */
 static bool read_controller_ver(const char *ip_str, uint32_t ip_net)
 {
+    /* 只有 ColorScaping 有外挂三颗（ELV / PANEL / DMX），走 /fixture action 3
+     * 与 /dmx action 6。其他产品不认这两个端点：请求会一直挂到 3 s 超时，还会把
+     * 设备 httpd 占住，紧接着 /device 心跳和 TCP 判活也跟着失败，设备反复被判离线
+     * （WAC Home 2026-12-18 现场日志；Ventrix/Strut 同样被 /dmx 拖到每 ~1 分钟
+     * 从设备表掉一次，2026-12-18 16:15 现场日志）。这里只对 ColorScaping 发，
+     * 其余型号直接标记"不用问"，一个请求都不发。 */
+    dev_entry_t *e0 = dev_table_find_ip(ip_net);
+    const fw_model_t mid = (e0 != NULL) ? e0->model_id : FW_MODEL_UNKNOWN;
+    const bool is_cs = (mid == FW_MODEL_CS_XFMR);
+    if (!is_cs) {
+        if (e0 != NULL) {
+            dev_table_mark_mod_ver_asked(e0);   /* 非 ColorScaping 没有可读的外挂模组 */
+        }
+        return false;
+    }
+
     char v_elv[16]   = "";
     char v_panel[16] = "";
     char v_dmx[16]   = "";
 
-    /* ---- ELV / PANEL：/fixture action 3 ---- */
+    /* ---- ELV / PANEL：/fixture action 3（仅 ColorScaping） ---- */
     /* 不能加 static：初始化器里有 v_elv / v_panel 的地址，那不是常量表达式，
      * static 存储期会直接报 "initializer element is not constant"。 */
     const struct {
@@ -1256,7 +1399,7 @@ static bool read_controller_ver(const char *ip_str, uint32_t ip_net)
         {"PANEL", DCM_ADDR_PANEL, v_panel, sizeof(v_panel)},
     };
 
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; is_cs && i < 2; i++) {
         char body[64];
         snprintf(body, sizeof(body), "{\"action\":3,\"addr\":%lu}",
                  (unsigned long)FX[i].addr);
@@ -1328,10 +1471,10 @@ esp_err_t dev_rest_probe_controller_ver(uint32_t ip_net)
  * 读一台设备并落表。端口固定 80，不再按 mDNS 广告的 443 去试（见
  * rest_read_device 上面的说明）。
  */
-static bool read_and_apply(const char *ip)
+static bool read_and_apply(const char *ip, int timeout_ms)
 {
     int status = 0;
-    esp_err_t err = rest_read_device(ip, s_resp, sizeof(s_resp), &status);
+    esp_err_t err = rest_read_device(ip, s_resp, sizeof(s_resp), &status, timeout_ms);
     if (err != ESP_OK || status != 200) {
         /* mDNS 都已经找到 _easylink 了，说明这确实是 WAC 设备 —— 这时候连不上
          * 或非 200 必须打出来，不能再藏在 DEBUG 里。 */
@@ -1349,7 +1492,8 @@ static bool read_and_apply(const char *ip)
 /* 解析 /device 响应并写入设备表                                        */
 /* ------------------------------------------------------------------ */
 
-static bool apply_device(uint32_t ip_net, const char *ip_str, const char *json)
+static bool apply_device(uint32_t ip_net, const char *ip_str, const char *json,
+                         const char *fallback_name)
 {
     char tmp[48] = {0};
 
@@ -1374,8 +1518,16 @@ static bool apply_device(uint32_t ip_net, const char *ip_str, const char *json)
     }
 
     char sys[24] = {0};
-    const bool has_sys = jget_scalar(json, "systemType", sys, sizeof(sys));
-    const char *model = has_sys ? model_from_system(sys) : NULL;
+    const bool has_sys = jget_scalar(json, "systemType", sys, sizeof(sys)) && sys[0] != '\0';
+    char built[24] = {0};
+    const bool has_built = jget_scalar(json, "builtFor", built, sizeof(built)) && built[0] != '\0';
+    /* 有的 Ventrix(Strut) 固件 /device 的 systemType 是空串（builtFor="strutHw"），
+     * 不能因此把设备判成 UNKNOWN：依次用 builtFor、mDNS 实例名（fallback_name，
+     * 如 STRUT_FA1CDC）兜底识别型号。 */
+    const char *model_raw = has_sys ? sys
+                          : (has_built ? built
+                          : ((fallback_name != NULL && fallback_name[0] != '\0') ? fallback_name : NULL));
+    const char *model = (model_raw != NULL) ? model_from_system(model_raw) : NULL;
     snprintf(id.model, sizeof(id.model), "%s",
              (model != NULL && model[0] != '\0') ? model : "UNKNOWN");
 
@@ -1401,13 +1553,18 @@ static bool apply_device(uint32_t ip_net, const char *ip_str, const char *json)
         ver_parse(scm_str, scm_ver);
     }
 
+    /* WAC SLS（systemType=WAC_SLS）只报 iotmVer 和 hostVer，HOST 版本原串
+     * 直接存设备表供详情页显示，不参与版本数值解析。 */
+    char host_str[24] = {0};
+    const bool has_host = jget_scalar(json, "hostVer", host_str, sizeof(host_str));
+
     /* 兜底探测会把 POST /device 发给同网段的所有主机（含 PC）。
      * 普通 PC 的 80 端口如果开着，返回的多半是 HTML 或 404 JSON，
      * 靠 WAC 独有的字段判断"这确实是 WAC 设备"，避免把 PC 标成 UNKNOWN。
      * 不能只看 systemType + iotmVer：文档自己的字段表把 systemType 标成
      * Number，真机也可能只回 nwkState / systemSpecificParams 里的东西，
      * 卡太死会把真设备一起丢掉。 */
-    const bool wac_like = has_sys || has_ver || has_scm
+    const bool wac_like = has_sys || has_built || has_ver || has_scm
                           || json_value(json, "nwkState") != NULL
                           || json_value(json, "systemSpecificParams") != NULL
                           || json_value(json, "restVer") != NULL;
@@ -1444,6 +1601,27 @@ static bool apply_device(uint32_t ip_net, const char *ip_str, const char *json)
     if (!jget_any(json, "deviceName", name, sizeof(name))) {
         (void)jget_any(json, "name", name, sizeof(name));   /* 个别固件只给 name */
     }
+    /* /device 没报 deviceName（或报空串）时用 mDNS 实例名兜底：
+     * 没有 DHCP Server 之后没人再给设备表塞租约主机名，不兜底列表就只剩 "-"。 */
+    if ((name[0] == '\0' || strcmp(name, "-") == 0) &&
+        fallback_name != NULL && fallback_name[0] != '\0') {
+        snprintf(name, sizeof(name), "%s", fallback_name);
+    }
+    /* 设备没报 deviceName（或报空串/"-"）时，已有名字优先保留：
+     * mDNS 实例名 / DHCP 主机名 / 上次识别写入的名字都在 e->hostname 里。
+     * 心跳每 8 s 调一次且 fallback_name=NULL，原来这里会直接拿默认名覆盖，
+     * 界面上的名字就会在 WAC_WH_xxxxxx 和默认名之间来回跳。 */
+    if ((name[0] == '\0' || strcmp(name, "-") == 0) && e != NULL &&
+        e->hostname[0] != '\0' && strcmp(e->hostname, "-") != 0) {
+        snprintf(name, sizeof(name), "%s", e->hostname);
+    }
+    /* 仍没有名字（IP Scan 没有 mDNS 实例名、DHCP 也没主机名）才用设备自报的
+     * STA MAC 生成与设备 mDNS 主机名同规则的默认名，前缀按 systemType 区分产品：
+     * ColorScaping=WAC_CS_、WAC Home=WAC_WH_、Strut/Ventrix=STRUT_。 */
+    if ((name[0] == '\0' || strcmp(name, "-") == 0) && mac_ok) {
+        snprintf(name, sizeof(name), "%s%02X%02X%02X",
+                 model_name_prefix(model_raw), mac[3], mac[4], mac[5]);
+    }
 
     int acc = -1;
     if (!jget_int(json, "accessoryType", &acc)) {
@@ -1474,21 +1652,24 @@ static bool apply_device(uint32_t ip_net, const char *ip_str, const char *json)
         /* 原串另存一份给界面：数字版本用来比大小，显示必须用设备自己写的那串 */
         .iotm_ver    = (has_ver && ver[0] != '\0') ? ver : NULL,
         .scm_ver_raw = (has_scm && scm_str[0] != '\0') ? scm_str : NULL,
+        .host_ver    = (has_host && host_str[0] != '\0') ? host_str : NULL,
         .ap_mac    = ap_ok ? ap_mac : NULL,
         .ble_mac   = ble_ok ? ble_mac : NULL,
         .date_code = date_ok ? date_str : NULL,
         .rest_ver  = rest_ok ? rest_str : NULL,
     };
     dev_table_apply_rest_extra(e, &extra);
+    dev_table_mark_rest_full(e);   /* 完整 /device 已读到：快速轮不用再补 */
 
     if (first) {
         /* 详情页每个字段的来源都在这一行里，缺哪个一眼能看出是设备没报
          * 还是解析没命中（后者会和下面的原始响应体对不上）。 */
-        ESP_LOGI(TAG, "识别到设备 %s  model='%s' iotm=%s scm=%s rest=%s acc=%d "
+        ESP_LOGI(TAG, "识别到设备 %s  model='%s' iotm=%s scm=%s host=%s rest=%s acc=%d "
                       "name='%s' date='%s' ap='%s' ble='%s'",
                  ip_str, id.model,
                  has_ver && ver[0] != '\0' ? ver : "-",
                  has_scm ? scm_str : "-",
+                 has_host && host_str[0] != '\0' ? host_str : "-",
                  rest_ok && rest_str[0] != '\0' ? rest_str : "-",
                  acc,
                  name[0] != '\0' ? name : "-",
@@ -1526,20 +1707,35 @@ static bool resolve_ip(const char *host, uint32_t *out_net)
 
     esp_ip4_addr_t ip;
     memset(&ip, 0, sizeof(ip));
-    if (mdns_query_a(h, REST_MDNS_TIMEOUT_MS, &ip) != ESP_OK) {
+    if (mdns_query_a(h, REST_MDNS_A_TIMEOUT_MS, &ip) != ESP_OK) {
         return false;
     }
     *out_net = ip.addr;
     return ip.addr != 0;
 }
 
+/* 优先用 PTR 应答里已经带回来的 A 记录，省一次单播查询；没有 IPv4 再按
+ * hostname 单独查 A。SRV 应答里只有 hostname，很多固件会把它和 A 一起回。 */
+static bool result_ipv4(const mdns_result_t *r, uint32_t *out_net)
+{
+    for (const mdns_ip_addr_t *a = r->addr; a != NULL; a = a->next) {
+        if (a->addr.type == ESP_IPADDR_TYPE_V4 && a->addr.u_addr.ip4.addr != 0) {
+            *out_net = a->addr.u_addr.ip4.addr;
+            return true;
+        }
+    }
+    return resolve_ip(r->hostname, out_net);
+}
+
+/* TXT key 按不区分大小写匹配：文档写 "Firmware Ver"/"Protocol Ver"，不同固件
+ * 的大小写不一定完全一致。 */
 static const char *txt_get(const mdns_result_t *r, const char *key)
 {
     if (r->txt == NULL) {
         return NULL;
     }
     for (size_t i = 0; i < r->txt_count; i++) {
-        if (r->txt[i].key != NULL && strcmp(r->txt[i].key, key) == 0) {
+        if (r->txt[i].key != NULL && eq_ci(r->txt[i].key, key)) {
             return r->txt[i].value;
         }
     }
@@ -1561,6 +1757,10 @@ static bool apply_mdns_only(uint32_t ip_net, const mdns_result_t *r, const char 
 {
     dev_entry_t *e = dev_table_find_ip(ip_net);
     if (e != NULL && e->identified) {
+        /* 已有完整/兜底身份：不覆盖 REST 字段，但 mDNS 应答说明设备此刻在线。
+         * 若条目还处在离线态（刚插回来、httpd 还没起），先拉回在线并给启动宽限，
+         * 让界面立刻恢复而不是等下一次 2 s 复探；在线时只刷新 last_seen。 */
+        dev_table_mdns_present(e, now_ms(), false);
         return true;
     }
 
@@ -1580,10 +1780,19 @@ static bool apply_mdns_only(uint32_t ip_net, const mdns_result_t *r, const char 
     prefix[k] = '\0';
 
     char model[DEV_MODEL_LEN + 1] = {0};
+    char p6[8] = {0};
+    snprintf(p6, sizeof(p6), "%.6s", inst);
     if (eq_ci(prefix, "STRUT")) {
         snprintf(model, sizeof(model), "Strut CPU");
-    } else if (eq_ci(prefix, "COLORSCAPING") || eq_ci(prefix, "CS")) {
+    } else if (eq_ci(prefix, "COLORSCAPING") || eq_ci(prefix, "CS") ||
+               eq_ci(p6, "WAC_CS")) {
+        /* colorscaping 实例名/主机名实测是 WAC_CS_XXXXXX；只认前缀 "WAC"
+         * 会落到 UNKNOWN，被"非支持产品不进升级列表"过滤掉，所以单独兜一下。 */
         snprintf(model, sizeof(model), "colorscaping");
+    } else if (eq_ci(prefix, "WACHOME") || eq_ci(prefix, "GEN3FAN") ||
+               eq_ci(prefix, "WAC_SLS") || eq_ci(p6, "WAC_WH")) {
+        /* WAC Home 实例名/主机名实测是 WAC_WH_XXXXXX，同样兜到 gen3fan */
+        snprintf(model, sizeof(model), "gen3fan");
     } else {
         snprintf(model, sizeof(model), "%s", prefix);
     }
@@ -1616,8 +1825,15 @@ static bool apply_mdns_only(uint32_t ip_net, const mdns_result_t *r, const char 
     }
 
     dev_table_apply_identity(e, &id, now_ms());
-    /* mDNS 只有实例名和 TXT 里的版本，/device 的其余字段都没拿到 */
-    const dev_rest_extra_t extra = { .name = inst };
+    /* mDNS 只有实例名、SRV 端口和 TXT 里的版本，/device 的其余字段都没拿到。
+     * 设备刚上电时 mDNS 往往比 httpd 先起来：apply_identity 已把 online 置 true，
+     * 这里再给一次启动宽限，等 httpd 就绪期间 TCP 判活失败不会把设备反复打成离线。 */
+    dev_table_mdns_present(e, now_ms(), true);
+    /* mDNS 只有实例名、SRV 端口和 TXT 里的版本，/device 的其余字段都没拿到 */
+    const dev_rest_extra_t extra = {
+        .name = inst,
+        .service_port = (r->port > 0) ? (int)r->port : 0,
+    };
     dev_table_apply_rest_extra(e, &extra);
 
     ESP_LOGW(TAG, "%s /device 读不到，按 mDNS 认定：instance='%s' model='%s' fw=%s",
@@ -1625,49 +1841,216 @@ static bool apply_mdns_only(uint32_t ip_net, const mdns_result_t *r, const char 
     return true;
 }
 
-static void scan_once(void)
+/**
+ * mDNS TXT 里的 MAC 和 /device 自报的 staMac 交叉校验。
+ *
+ * 文档要求：MAC 是设备唯一标识，mDNS 的 MAC 与 /device 的 staMac 不一致时
+ * 记录异常，不要直接合并。两个都解析成功且不同才判冲突；任一方缺失
+ * （老固件 TXT 不带 MAC、/device 没回 staMac）按不冲突处理，继续走正常流程。
+ */
+static bool mdns_mac_conflict(const mdns_result_t *r, const char *json, const char *ip_str)
 {
+    const char *mtxt = txt_get(r, "MAC");
+    uint8_t m1[6];
+    if (mtxt == NULL || !mac_parse(mtxt, m1)) {
+        return false;
+    }
+    char sta[24] = "";
+    uint8_t m2[6];
+    if (!jget_str(json, "staMac", sta, sizeof(sta)) || !mac_parse(sta, m2)) {
+        return false;
+    }
+    if (memcmp(m1, m2, 6) == 0) {
+        return false;
+    }
+    ESP_LOGW(TAG, "%s mDNS TXT MAC=%s 与 /device staMac=%s 不一致，本轮不合并该结果",
+             ip_str, mtxt, sta);
+    return true;
+}
+
+/* mDNS TXT 的 MAC 与表里已知的 MAC/身份 MAC 是否一致。
+ * 表里没有可比 MAC（未识别槽 / 静态 IP 无 MAC）时按一致处理，不误判换机。
+ * 用于快速轮跳过 HTTP 前的一道保险：同一 IP 换了设备（DHCP 复用）时
+ * 不能因为旧槽 rest_full 还亮着就一直跳过 /device。 */
+static bool known_mac_matches(const dev_entry_t *e, const uint8_t mac[6])
+{
+    static const uint8_t zero6[6] = {0};
+    static const uint8_t zero_tail[DEV_UID_LEN - 6] = {0};
+    if (e == NULL) {
+        return true;
+    }
+    if (e->identified && memcmp(e->id.uid + 6, zero_tail, sizeof(zero_tail)) == 0 &&
+        memcmp(e->id.uid, zero6, 6) != 0) {
+        return memcmp(e->id.uid, mac, 6) == 0;   /* REST：staMac 在 uid 前 6 字节 */
+    }
+    if (memcmp(e->mac, zero6, 6) != 0) {
+        return memcmp(e->mac, mac, 6) == 0;
+    }
+    return true;
+}
+
+/* 扫描状态收尾：rest_task 单线程调用，s_scanning 置 true 期间 UI 能看到"扫描中" */
+static void scan_finish(int found, bool answered, bool no_ip)
+{
+    s_status_found   = found;
+    s_answered       = answered;
+    s_no_ip          = no_ip;
+    s_scanned        = true;
+    s_status_scan_ms = now_ms();
+    s_scanning       = false;
+}
+
+static bool tcp_alive(uint32_t ip_net, uint16_t port, int timeout_ms);
+
+/**
+ * 一轮 mDNS 发现：查询 _easylink._tcp.local，解析 PTR/SRV/TXT/A。
+ *
+ * 文档要求单轮留 3~5 s 窗口把同一网段所有应答收齐，不能收到第一条就结束；
+ * APP_DISC_MDNS_TIMEOUT_MS 就是 mdns_query_ptr 的收集窗口。
+ * 每条服务：
+ *   1) 取 IPv4（优先 PTR 应答里的 A 记录，没有再用 hostname 查 A）；
+ *   2) 读 TXT：Protocol / Firmware Ver / Protocol Ver / MAC；
+ *   3) 按 IP 与 MAC 去重（文档：同一设备按 MAC 合并）；
+ *   4) Protocol 必须是 com.waclighting.* 才继续；
+ *   5) POST /device 读完整信息并落表；MAC 与 TXT 不一致时记异常、不合并；
+ *   6) /device 读不到时用 TXT + 实例名兜底（apply_mdns_only）。
+ *
+ * timeout_ms：完整扫描传 APP_DISC_MDNS_TIMEOUT_MS（3 s）；快速探测传
+ * APP_DISC_MDNS_FAST_TIMEOUT_MS（250 ms）。background=true 时只更新设备表，
+ * 不改扫描状态/统计、也不动 s_last_found 的日志节流（避免 UI 状态闪烁）。
+ */
+static void scan_mdns_once(uint32_t timeout_ms, bool background)
+{
+    if (!background) {
+        s_scanning = true;
+        s_status_mode = DISC_MODE_MDNS;
+    }
+
+    /* mDNS 结果里的 IP 必须和本机某个可用接口（以太网或 WiFi STA）在同一网段
+     * 才去直连 HTTP。现场日志：设备表里混进一个 192.168.1.121 的 iotGW，而本机是
+     * 192.168.5.48/24 —— 它是别的网段/旧接口留下的 A 记录，每次扫描都让
+     * /device 白等 3 s 超时，把真正插上来的设备挡在后面。 */
+    if (!net_iface_discovery_ready()) {
+        /* 以太网和 WiFi 都没有可用地址时组播发不出去，不白等 */
+        if (!background) {
+            scan_finish(0, false, true);
+            if (s_last_found != 0) {
+                ESP_LOGI(TAG, "mDNS 扫描跳过：以太网和 WiFi 都没有可用 IP");
+                s_last_found = 0;
+            }
+        }
+        return;
+    }
+
     mdns_result_t *res = NULL;
     esp_err_t err = mdns_query_ptr("_easylink", "_tcp",
-                                   REST_MDNS_TIMEOUT_MS, REST_MDNS_MAX_RESULT, &res);
+                                   timeout_ms, REST_MDNS_MAX_RESULT, &res);
     if (err != ESP_OK) {
-        ESP_LOGI(TAG, "mDNS 查询失败：%s", esp_err_to_name(err));
+        if (!background) {
+            ESP_LOGI(TAG, "mDNS 查询失败：%s", esp_err_to_name(err));
+            scan_finish(0, false, false);
+            s_last_found = 0;
+        }
         return;
     }
     if (res == NULL) {
-        /* 直连设备（网线点对点）大概率不广播 mDNS —— 文档里的 mDNS 是给
-         * App 在 WiFi 局域网里找设备用的，以太网口不一定注册这个服务。
-         * 这会每 30 s 命中一次，只在状态变化时打一行，否则串口被它刷满，
-         * 真正的识别日志反而看不见。 */
-        if (s_last_found != 0) {
-            ESP_LOGI(TAG, "mDNS 扫描：没有 _easylink._tcp 应答（改为直连探测，不影响识别）");
+        /* 交换机开 IGMP snooping / AP 隔离时组播可能整轮不通。
+         * 每 30 s 命中一次，只在状态变化时打一行，避免刷屏。
+         * 快速探测没应答不记日志（可能只是 250 ms 窗口内没赶上），交给完整扫描判定。 */
+        if (!background) {
+            if (s_last_found != 0) {
+                ESP_LOGI(TAG, "mDNS 扫描：没有 _easylink._tcp 应答（可切 IP Scan）");
+                s_last_found = 0;
+            }
+            scan_finish(0, false, false);
         }
-        s_last_found = 0;
         return;
     }
 
     int found = 0;
-    char seen[4][56];
+    int with_ip = 0;
+    char seen[4][96];
     int  nseen = 0;
+
+    uint32_t seen_ip[APP_DEV_MAX];
+    int      nseen_ip = 0;
+    uint8_t  seen_mac[APP_DEV_MAX][6];
+    int      nseen_mac = 0;
 
     for (mdns_result_t *r = res; r != NULL; r = r->next) {
         uint32_t ip_net = 0;
-        if (!resolve_ip(r->hostname, &ip_net)) {
+        if (!result_ipv4(r, &ip_net)) {
             ESP_LOGW(TAG, "服务 '%s' 解析不到 IPv4，跳过",
                      r->hostname ? r->hostname : "(无主机名)");
             continue;
+        }
+        with_ip++;
+
+        /* 同一 IP 只处理一次 */
+        bool dup = false;
+        for (int i = 0; i < nseen_ip; i++) {
+            if (seen_ip[i] == ip_net) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        if (nseen_ip < APP_DEV_MAX) {
+            seen_ip[nseen_ip++] = ip_net;
+        }
+
+        /* 同一个 MAC 只处理一次（多网口/多实例广告） */
+        const char *mtxt = txt_get(r, "MAC");
+        uint8_t mac[6];
+        const bool mac_ok = (mtxt != NULL && mac_parse(mtxt, mac));
+        if (mac_ok) {
+            for (int i = 0; i < nseen_mac; i++) {
+                if (memcmp(seen_mac[i], mac, 6) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                continue;
+            }
+            if (nseen_mac < APP_DEV_MAX) {
+                memcpy(seen_mac[nseen_mac++], mac, 6);
+            }
         }
 
         esp_ip4_addr_t a = {.addr = ip_net};
         char ip_str[16];
         esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
 
+        if (!net_iface_ip_in_local_subnet(ip_net)) {
+            static uint32_t last_warn_ms;
+            static char     last_warn_ip[16];
+            const uint32_t t = now_ms();
+            if (strcmp(last_warn_ip, ip_str) != 0 ||
+                (uint32_t)(t - last_warn_ms) >= 30000u) {
+                snprintf(last_warn_ip, sizeof(last_warn_ip), "%s", ip_str);
+                last_warn_ms = t;
+                ESP_LOGW(TAG, "%s 不在本机任一网段，忽略该 mDNS 结果（旧接口/跨网段 A 记录）",
+                         ip_str);
+            }
+            continue;
+        }
+
         const char *proto = txt_get(r, "Protocol");
         const char *fw    = txt_get(r, "Firmware Ver");
+        const char *pver  = txt_get(r, "Protocol Ver");
 
         if (nseen < 4) {
-            snprintf(seen[nseen++], sizeof(seen[0]), "%s '%s' fw '%s'",
-                     ip_str, proto ? proto : "-", fw ? fw : "-");
+            snprintf(seen[nseen++], sizeof(seen[0]),
+                     "%s inst='%s' port=%u fw='%s' proto='%s'/%s",
+                     ip_str,
+                     r->instance_name ? r->instance_name : "-",
+                     (unsigned)r->port,
+                     fw ? fw : "-",
+                     proto ? proto : "-",
+                     pver ? pver : "-");
         }
 
         /* 文档只写了 com.waclighting.strut，但同一套 easylink 服务也用在
@@ -1679,11 +2062,51 @@ static void scan_once(void)
         }
 
         bool ok = false;
-        if (read_and_apply(ip_str)) {
-            ok = apply_device(ip_net, ip_str, s_resp);
+        bool conflict = false;
+        dev_entry_t *known = dev_table_find_ip(ip_net);
+        const bool same_dev = !mac_ok || known_mac_matches(known, mac);
+        if (known != NULL && known->identified && known->online &&
+            known->rest_full && same_dev) {
+            /* 表里已在线且已拿到 /device 完整信息：快速轮里不再重复 POST，
+             * 既避免每次发现都被 N 台 HTTP 拖慢，也把带宽/时延留给新插入的设备。
+             * 设备版本的刷新由 8 s 心跳（poll_identified）负责。
+             * 判据用 rest_full 而不是 rest_ver：WAC Home 等型号的 /device 不
+             * 一定报 restVer，按 restVer 判会让快速轮每拍都对它重发 /device，
+             * 连续请求把 Linux 网关的 httpd 拖慢，也占住整条发现循环。
+             * rest_full=false 说明上次只是 mDNS 兜底识别，还要补全 /device。 */
+            /* 应答本身也是存活证据：刷新 last_seen 并清 miss。Ventrix 偶发
+             * /device 慢超时后，紧随的 TCP 80 判活会连吃失败，不靠这条真实的
+             * mDNS 应答清 miss 就会被判离线 → 3 s 后移出表 → 反复掉线。 */
+            dev_table_mdns_present(known, now_ms(), false);
+            ok = true;
+        } else if (tcp_alive(ip_net, 80, 120) &&
+                   read_and_apply(ip_str, background ? APP_REST_QUICK_HTTP_TIMEOUT_MS : 0)) {
+            /* 先用 120 ms TCP 判活挡一道：设备刚上电时 mDNS 可能先起来、httpd
+             * 还没就绪，直接 POST 会卡满 3 s，既拖慢整条发现循环（拔线判活的
+             * probe_alive 排在后面），也把其它新设备挡在门外。80 没开时先按
+             * mDNS 兜底入表，下一轮快探（≤500 ms）端口一通就立刻补全 /device ——
+             * 和 IP Scan 的 1 s 快探节奏一致。 */
+            if (mdns_mac_conflict(r, s_resp, ip_str)) {
+                conflict = true;
+            } else {
+                ok = apply_device(ip_net, ip_str, s_resp, r->instance_name);
+                if (ok && r->port > 0) {
+                    /* SRV 端口只存档：真机实测 REST/OTA 只在 80，
+                     * 实际通信固定 http://<ip>/...（见 rest_read_device 说明）。 */
+                    dev_entry_t *e = dev_table_find_ip(ip_net);
+                    const dev_rest_extra_t pe = {
+                        .acc_type = -1,          /* 不动其他字段 */
+                        .service_port = (int)r->port,
+                    };
+                    dev_table_apply_rest_extra(e, &pe);
+                }
+            }
+        }
+        if (conflict) {
+            continue;
         }
         if (!ok) {
-            /* /device 没走通，但服务名和 Protocol 已经证明是 WAC 设备 */
+            /* /device 没走通（或 80 还没开），但服务名和 Protocol 已经证明是 WAC 设备 */
             ok = apply_mdns_only(ip_net, r, ip_str);
         }
         if (ok) {
@@ -1693,10 +2116,15 @@ static void scan_once(void)
 
     mdns_query_results_free(res);
 
+    if (background) {
+        return;   /* 快速探测只更新设备表，状态/统计留给完整扫描 */
+    }
+
     if (found != s_last_found) {
         s_last_found = found;
         if (found == 0) {
-            ESP_LOGI(TAG, "mDNS 扫描完成：0 台应答 /device（服务见下）");
+            ESP_LOGI(TAG, "mDNS 扫描完成：0 台 WAC 设备（%d 个应答，%d 个有 IPv4）",
+                     nseen > 0 ? (int)nseen : 0, with_ip);
         } else {
             ESP_LOGI(TAG, "mDNS 扫描完成：%d 台 WAC 设备", found);
         }
@@ -1704,6 +2132,8 @@ static void scan_once(void)
             ESP_LOGI(TAG, "  mDNS 服务 %s", seen[i]);
         }
     }
+
+    scan_finish(found, true, with_ip == 0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1715,14 +2145,14 @@ static bool tcp_alive(uint32_t ip_net, uint16_t port, int timeout_ms);   /* 定�
 /*
  * 拔线后要多久才能显示"离线"，取决于这里的三件事：
  *   1. APP_REST_POLL_MS —— 每轮心跳的间隔（现在 8 s）
- *   2. APP_DEV_OFFLINE_MISS —— 连续几次失败判离线（现在 1 次）
+ *   2. APP_DEV_OFFLINE_MISS —— 连续几次失败判离线（现在 2 次）
  *   3. 单台失败要多久 —— 这是关键：直接调 read_and_apply 的话，设备拔了线
- *      TCP 连不上要等满 3 s 超时，8 台全拔就是 24 s 才轮完一圈，
- *      实际表现是"拔线后好几十秒才变灰"。
+ *      TCP 连不上要等满 3 s 超时，8 台全拔就是 24 s 才轮完一圈。
  *
- * 所以每台先做一次 200 ms 的 TCP 判活：不通直接记 miss，不再走 HTTP。
- * 全拔 8 台 ≈ 1.6 s 一轮，下一轮（8 s）就变灰；在线设备照常读 /device。
- * 判灰后再过 APP_DEV_OFFLINE_TTL_MS（20 s）条目被 dev_table 删掉。
+ * 所以每台先做一次短超时 TCP 判活：不通直接记 miss，不再走 HTTP；
+ * TCP 通了但 /device 读失败只说明设备 HTTP 忙，不记离线（否则 IP Scan
+ * 刚认出来的设备会因为一次 /device 超时被判掉）。判灰后再过
+ * APP_DEV_OFFLINE_TTL_MS（3 s）条目才被 dev_table 删掉。
  */
 static void poll_identified(void)
 {
@@ -1735,7 +2165,7 @@ static void poll_identified(void)
             continue;
         }
 
-        /* 已判离线的降频复探（30 s 一次），别让它占着每轮 8 s 的节拍 */
+        /* 已判离线的按 next_poll_ms 复探（3 s 一次），别占着每轮 8 s 的节拍 */
         if (!snap[i].online && (int32_t)(t - snap[i].next_poll_ms) < 0) {
             continue;
         }
@@ -1744,15 +2174,18 @@ static void poll_identified(void)
         char ip_str[16];
         esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
 
-        if (!tcp_alive(snap[i].ip, 80, 200)) {
+        /* 超时给 400 ms：IP Scan 扫过 /24 后本机 ARP 表可能刚被冲刷，
+         * 150~200 ms 来不及完成 ARP + TCP 握手，会把在线设备误判成无应答。 */
+        if (!tcp_alive(snap[i].ip, 80, 400)) {
             dev_table_note_miss(dev_table_find_ip(snap[i].ip), now_ms());
             continue;
         }
+        dev_table_note_alive(dev_table_find_ip(snap[i].ip), now_ms());
 
-        bool ok = read_and_apply(ip_str);
+        bool ok = read_and_apply(ip_str, 0);
 
         if (ok) {
-            (void)apply_device(snap[i].ip, ip_str, s_resp);
+            (void)apply_device(snap[i].ip, ip_str, s_resp, NULL);
 
             /* 刚"离线 → 在线" = 中间重启过（OTA 写入生效、掉电、手动重启都算）。
              * 设备重启后三颗外挂芯片的版本可能已经变了，而 mod_ver_asked 还记着
@@ -1773,15 +2206,72 @@ static void poll_identified(void)
              * "离线→在线"或再刷一次机才恢复。改成三颗都读到才收手，最多试
              * DEV_MOD_VER_MAX_TRIES 轮。 */
             if (!snap[i].mod_ver_asked) {
-                (void)read_controller_ver(ip_str, snap[i].ip);
                 dev_entry_t *me = dev_table_find_ip(snap[i].ip);
-                const bool got_all = (me != NULL) && me->mod_elv[0] != '\0' &&
-                                     me->mod_dmx[0] != '\0' && me->mod_panel[0] != '\0';
-                (void)dev_table_mod_ver_tried(me, got_all);
+                const fw_model_t mid = (me != NULL) ? me->model_id : FW_MODEL_UNKNOWN;
+                if (mid == FW_MODEL_CS_XFMR) {
+                    (void)read_controller_ver(ip_str, snap[i].ip);
+                    me = dev_table_find_ip(snap[i].ip);
+                    const bool got_all = (me != NULL) && me->mod_elv[0] != '\0' &&
+                                         me->mod_dmx[0] != '\0' && me->mod_panel[0] != '\0';
+                    (void)dev_table_mod_ver_tried(me, got_all);
+                } else if (me != NULL) {
+                    /* WAC Home / Ventrix 没有可读的外挂 controller，别去敲 /fixture /dmx：
+                     * 请求挂在设备 httpd 上会把 /device 心跳和 TCP 判活一起拖挂。 */
+                    dev_table_mark_mod_ver_asked(me);
+                }
             }
+        }
+        /* else：TCP 判活已通过，说明设备在线；/device 这次只是忙/超时，
+         * 不计 miss，下一轮心跳再刷新即可。给一段 HTTP 忙宽限，避免设备
+         * 还在处理上一次慢请求时，紧随其后的 TCP 判活失败把它级联判离线。 */
+        dev_table_note_http_slow(dev_table_find_ip(snap[i].ip), now_ms());
+    }
+}
+
+/* 轻量在线判活：每 APP_REST_ALIVE_MS（2 s）做一次 TCP 80 判活，不读 /device。
+ *
+ * poll_identified 每 8 s 才一轮。把"活着没"单独拆成 2 s 一拍后：
+ *   - 连续 APP_DEV_OFFLINE_MISS(2) 次失败约 4 s 判离线，一次成功即清零 miss；
+ *   - 超时放宽到 500 ms，容忍 IP Scan 后的 ARP 解析延迟；
+ *   - 已离线设备按 next_poll_ms（2 s）复探，TTL 3 s 内可自动救回一次。 */
+static void probe_alive(void)
+{
+    dev_entry_t *snap = s_dsnap;
+    const int n = dev_table_snapshot(snap, APP_DEV_MAX);
+    const uint32_t t = now_ms();
+
+    for (int i = 0; i < n; i++) {
+        if (!snap[i].identified || snap[i].ip == 0) {
+            continue;
+        }
+
+        if (snap[i].online) {
+            if (tcp_alive(snap[i].ip, 80, 500)) {
+                dev_table_note_alive(dev_table_find_ip(snap[i].ip), now_ms());
+            } else {
+                dev_table_note_miss(dev_table_find_ip(snap[i].ip), now_ms());
+            }
+            continue;
+        }
+
+        /* 已离线：没到复探时刻就跳过（next_poll_ms 由 note_miss/note_identify_miss 排） */
+        if ((int32_t)(t - snap[i].next_poll_ms) < 0) {
+            continue;
+        }
+
+        esp_ip4_addr_t a = {.addr = snap[i].ip};
+        char ip_str[16];
+        esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
+
+        if (!tcp_alive(snap[i].ip, 80, 500)) {
+            dev_table_note_identify_miss(dev_table_find_ip(snap[i].ip), now_ms());
+            continue;
+        }
+        if (read_and_apply(ip_str, 0) &&
+            apply_device(snap[i].ip, ip_str, s_resp, NULL)) {
+            dev_table_invalidate_mod_ver(dev_table_find_ip(snap[i].ip));
         } else {
-            dev_entry_t *e = dev_table_find_ip(snap[i].ip);
-            dev_table_note_miss(e, now_ms());
+            dev_table_note_identify_miss(dev_table_find_ip(snap[i].ip), now_ms());
         }
     }
 }
@@ -1795,14 +2285,26 @@ static void poll_identified(void)
  *
  * 只打 80：真机 REST 就在 80（见 rest_read_device 上面的说明），
  * 443 那条分支删掉之后这一层失败的代价也从 3 s 降到一次 RST 的时间。
+ *
+ * 每拍（500 ms）由 rest_task 调一次，但**按每个槽自己的 next_poll_ms 到点才发**：
+ *   - 租约入表时 next_poll_ms=0 → 下一拍立刻探（不再排在 scan_once 的 2 s
+ *     mDNS 超时后面，也不受原 60 s 全局周期约束）；
+ *   - 失败后 dev_table_note_identify_miss 排期：1 s 快档 × 3 → 10 s 慢档，
+ *     判离线后 8 s 复活复探。设备"先 DHCP、几秒后 httpd 才起"的窗口
+ *     就靠这几次快探兜住，不再干等一分钟。
  */
 static void probe_unknown(void)
 {
     dev_entry_t *snap = s_dsnap;
     const int n = dev_table_snapshot(snap, APP_DEV_MAX);
+    const uint32_t now = now_ms();
 
     for (int i = 0; i < n; i++) {
         if (snap[i].identified || snap[i].ip == 0) {
+            continue;
+        }
+        /* 还没到重探时刻（无符号差值兼容回绕） */
+        if ((int32_t)(now - snap[i].next_poll_ms) < 0) {
             continue;
         }
 
@@ -1811,12 +2313,12 @@ static void probe_unknown(void)
         esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
 
         int status = 0;
-        esp_err_t e = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status);
+        esp_err_t e = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status, 0);
         if (e != ESP_OK || status != 200) {
-            /* 记一次 miss：未识别条目原来没人更新 online，会永远以"在线"留在
-             * 表里（PC 拔了半个月也还在设备页上）。连续 2 次失败置 offline 之后，
-             * dev_table 的 TTL 淘汰才能把它清掉。 */
-            dev_table_note_miss(dev_table_find_ip(snap[i].ip), now_ms());
+            /* 记一次 miss（可能判离线）+ 排下一次重探时刻。未识别条目原来
+             * 没人更新 online，会永远以"在线"留在表里；排期交给 dev_table，
+             * 这里不用自己算档位。 */
+            dev_table_note_identify_miss(dev_table_find_ip(snap[i].ip), now_ms());
 
             /* 每台未识别 IP 每轮都失败的情况很常见（PC 就在表里）。
              * 全局限流 10 s，既能看见"到底连不上还是 404"，又不刷屏。 */
@@ -1829,45 +2331,46 @@ static void probe_unknown(void)
             }
             continue;
         }
-        (void)apply_device(snap[i].ip, ip_str, s_resp);
+        (void)apply_device(snap[i].ip, ip_str, s_resp, NULL);
     }
 }
 
 /* ------------------------------------------------------------------ */
-/* 地址池主动扫描                                                      */
+/* IP Scan（回退发现方式）                                             */
 /* ------------------------------------------------------------------ */
 /*
- * 为什么必须有这一层：
- *
- *   原来的唯一发现入口是 DHCP 租约事件（dev_discovery 的 on_dhcp_lease）。
- *   但设备**上电时如果还持有一份未过期的租约，就不会发 DISCOVER** ——
- *   它安静地等到租期过半（T1）才单播续租。工具这边重新上电/重新烧录后，
- *   DHCPS 没有任何租约记录，于是：
- *     设备：我有 IP，我等着
- *     工具：我没收到 DISCOVER，我不知道有设备
- *   表一直是空的，直到把设备的网线拔插一次，逼它链路 down/up 重新 DHCP。
- *
- *   实测三台设备挂在交换机上、开机后 lease=0 / dev=0，就是这个状态。
- *
- * 做法：直接按地址池扫一遍，先做 120 ms 的 TCP 80 连通性判断（不占用
- *       esp_http_client 的 3 s 超时），通了再走正常的 /device 读取。
- *       探过没东西的地址记一笔，1 分钟内不重试 —— 稳态下几乎零开销。
- */
-#define SWEEP_ADDR_COUNT       (APP_POOL_END - APP_POOL_START + 1)
-#define SWEEP_MISS_HOLD_MS     60000u    /* 探过是空地址，1 分钟内不再试 */
-#define SWEEP_TCP_TIMEOUT_MS   120      /* 局域网里 SYN-ACK <1 ms，120 ms 足够 */
-#define SWEEP_PERIOD_MS        15000
+ * IP Scan 是 mDNS 不可用时的回退发现方式，任何时候都可选：
+ *   - 本机有 DHCP 地址（接路由器）：保持 DHCP Client，按本机 DHCP IP/Netmask
+ *     推导网段扫描（最多 /24），不启 DHCP Server、不改本机地址；
+ *   - 本机没有 DHCP 地址（直连设备）：net_eth_ipscan_enter 停 DHCP Client、
+ *     自配静态 IP（IP Scan 地址 /24）并启动 lwIP DHCP Server（net_dhcps.c）
+ *     给直连设备发地址；
+ *   - IP Scan 自建 DHCP Server 的新租约回调入表并踢一轮扫描
+ *     （dev_discovery_handle_lease）；
+ *   - 扫描目标：按本机地址所在 /24，逐个非阻塞 TCP 80 并发探测
+ *     （每批 APP_DISC_IPSCAN_BATCH 个 socket，超时 APP_DISC_IPSCAN_CONN_MS），
+ *     通了的再做 POST /device，响应字段符合 WAC 设备特征才入表；
+ *   - 探过没开 80 的地址缓存 60 s 不再重复探，稳态下开销很小。 */
 
-static uint32_t s_sweep_miss[SWEEP_ADDR_COUNT];   /* 上次判空时刻，0 = 没试过 */
+#define IPSCAN_MISS_HOLD_MS   60000u
 
-/* 非阻塞 connect + select 判"这台活没活"。
- * 不能用 esp_http_client 直接试：它对不可达地址要等满 3 s，
- * 31 个地址一轮就是 90 s，任务会被拖死。 */
+static uint32_t s_ipscan_base = 0;              /* 本轮网段基址（主机序） */
+static uint32_t s_ipscan_self = 0;              /* 本机 IP（主机序） */
+static uint32_t s_ipscan_miss[256];             /* 上次判空时刻，0 = 没试过 */
+static int      s_last_ipscan_found = -1;       /* 日志节流 */
+
+/* 单地址 TCP 存活判断（心跳轮询用；连接超时短，避免拔线后等满 HTTP 超时） */
 static bool tcp_alive(uint32_t ip_net, uint16_t port, int timeout_ms)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return false;
+    }
+
+    /* 多网卡按目标 IP 选出口：设备在以太网侧走 ETH，设备在路由器侧走 WiFi STA */
+    struct ifreq ifr;
+    if (net_iface_fill_ifreq_for_ip(ip_net, &ifr)) {
+        (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr));
     }
 
     int fl = fcntl(fd, F_GETFL, 0);
@@ -1908,96 +2411,229 @@ static bool tcp_alive(uint32_t ip_net, uint16_t port, int timeout_ms)
     return ok;
 }
 
-static uint32_t pool_ip(int host)
+/* 一批候选地址并发非阻塞 connect(SYN) 探测 TCP 80。
+ * 单批最多 APP_DISC_IPSCAN_BATCH 个 socket，避免占满 lwIP socket 表。 */
+static void tcp_probe_batch(const uint32_t *ips, int n, uint16_t port,
+                            int timeout_ms, bool *alive)
 {
-    const uint32_t host_order = ((uint32_t)APP_NET_A << 24) | ((uint32_t)APP_NET_B << 16)
-                                | ((uint32_t)APP_NET_C << 8) | (uint32_t)host;
-    return htonl(host_order);
-}
+    int fds[APP_DISC_IPSCAN_BATCH];
+    if (n > APP_DISC_IPSCAN_BATCH) {
+        n = APP_DISC_IPSCAN_BATCH;
+    }
 
-static void sweep_pool_once(void)
-{
-    /* 按需申请（仅当地址池内发现未入表且 80 端口可达的主机时），省掉 4 KB 常驻 .bss */
-    char *resp = NULL;
+    /* 探测 socket 同样绑定以太网接口：手动目标地址可能与本机不在同一网段，
+     * 不绑接口时若 WiFi 已连接，SYN 会从默认路由（WiFi）出去 */
+    struct ifreq ifr;
+    const bool bind_eth = net_eth_fill_ifreq(&ifr);
 
-    int found = 0;
+    for (int i = 0; i < n; i++) {
+        alive[i] = false;
+        fds[i] = -1;
 
-    for (int h = APP_POOL_START; h <= APP_POOL_END; h++) {
-        const uint32_t ip = pool_ip(h);
-
-        /* 已经在表里的不用再扫：识别与否交给 poll_identified / probe_unknown */
-        if (dev_table_find_ip(ip) != NULL) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
             continue;
         }
-
-        const int k = h - APP_POOL_START;
-        const uint32_t t = now_ms();
-        if (s_sweep_miss[k] != 0 && (uint32_t)(t - s_sweep_miss[k]) < SWEEP_MISS_HOLD_MS) {
-            continue;
+        if (bind_eth) {
+            (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, &ifr, sizeof(ifr));
+        }
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) {
+            (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         }
 
-        if (!tcp_alive(ip, 80, SWEEP_TCP_TIMEOUT_MS)) {
-            s_sweep_miss[k] = now_ms();
-            continue;
-        }
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof(a));
+        a.sin_family      = AF_INET;
+        a.sin_port        = htons(port);
+        a.sin_addr.s_addr = ips[i];
 
-        if (resp == NULL) {
-            resp = malloc(APP_REST_RESP_MAX);
-            if (resp == NULL) {
-                break;
+        int r = connect(fd, (struct sockaddr *)&a, sizeof(a));
+        if (r == 0) {
+            alive[i] = true;
+            close(fd);
+        } else if (errno == EINPROGRESS) {
+            fds[i] = fd;
+        } else {
+            close(fd);
+        }
+    }
+
+    fd_set wf;
+    FD_ZERO(&wf);
+    int maxfd = -1;
+    for (int i = 0; i < n; i++) {
+        if (fds[i] >= 0) {
+            FD_SET(fds[i], &wf);
+            if (fds[i] > maxfd) {
+                maxfd = fds[i];
             }
         }
+    }
 
-        esp_ip4_addr_t a = {.addr = ip};
+    if (maxfd >= 0) {
+        struct timeval tv;
+        tv.tv_sec  = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        int r = select(maxfd + 1, NULL, &wf, NULL, &tv);
+        if (r > 0) {
+            for (int i = 0; i < n; i++) {
+                if (fds[i] >= 0 && FD_ISSET(fds[i], &wf)) {
+                    int so_err = 0;
+                    socklen_t len = sizeof(so_err);
+                    if (getsockopt(fds[i], SOL_SOCKET, SO_ERROR, &so_err, &len) == 0 &&
+                        so_err == 0) {
+                        alive[i] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < n; i++) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
+        }
+    }
+}
+
+/* 一批探测完后对存活主机做 POST /device 确认；alive_n 累加 TCP 80 存活数。
+ * cache_miss=false（切换模式/新租约后的宽限期）时失败的地址只跳过本轮、
+ * 不写入 60 s 判空缓存，让后续扫描可以立刻重试。 */
+static void ipscan_flush(const uint32_t *ips, const int *hosts, int n,
+                         int *found, int *alive_n, bool cache_miss)
+{
+    bool alive[APP_DISC_IPSCAN_BATCH];
+    tcp_probe_batch(ips, n, 80, APP_DISC_IPSCAN_CONN_MS, alive);
+
+    for (int i = 0; i < n; i++) {
+        const uint32_t now = now_ms();
+        if (!alive[i]) {
+            if (cache_miss) {
+                s_ipscan_miss[hosts[i]] = now;
+            }
+            continue;
+        }
+        (*alive_n)++;
+
+        esp_ip4_addr_t a = {.addr = ips[i]};
         char ip_str[16];
         esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
 
         int status = 0;
-        esp_err_t e = rest_read_device(ip_str, resp, APP_REST_RESP_MAX, &status);
-        if (e == ESP_OK && status == 200 && apply_device(ip, ip_str, resp)) {
-            s_sweep_miss[k] = 0;
-            found++;
-            ESP_LOGI(TAG, "地址池扫描命中：%s", ip_str);
+        esp_err_t e = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status, 0);
+        if (e == ESP_OK && status == 200 && apply_device(ips[i], ip_str, s_resp, NULL)) {
+            s_ipscan_miss[hosts[i]] = 0;
+            (*found)++;
+            ESP_LOGI(TAG, "IP Scan 命中：%s", ip_str);
         } else {
-            s_sweep_miss[k] = now_ms();
+            /* 80 端口通但不是 WAC 设备（PC / NAS / 路由器等），60 s 内不重复敲 */
+            if (cache_miss) {
+                s_ipscan_miss[hosts[i]] = now;
+            }
         }
-    }
-
-    free(resp);
-
-    if (found > 0) {
-        ESP_LOGI(TAG, "地址池扫描：本轮新识别 %d 台", found);
     }
 }
 
-static void sweep_task(void *arg)
+/**
+ * 一轮 IP Scan：按本机 Ethernet DHCP 的 IP/Netmask 推导网段，逐批探测 TCP 80
+ * 并对命中的主机做 POST /device 确认。
+ * cache_miss=false 表示本轮处于切换后的宽限期，失败地址不缓存 60 s。
+ */
+static void scan_ip_once(bool cache_miss)
 {
-    (void)arg;
+    s_scanning = true;
+    s_status_mode = DISC_MODE_IP_SCAN;
 
-    /* 开机先等 DHCP 与链路稳定：设备如果正常发 DISCOVER，
-     * 租约事件会先把它带进来，扫描只是兜底。 */
-    vTaskDelay(pdMS_TO_TICKS(3000));
-
-    while (true) {
-        if (net_eth_link_up()) {
-            sweep_pool_once();
+    esp_netif_ip_info_t info;
+    if (!net_eth_get_ip_info(&info) || info.ip.addr == 0) {
+        scan_finish(0, false, true);
+        if (s_last_ipscan_found != 0) {
+            ESP_LOGI(TAG, "IP Scan 跳过：以太网还没有可用地址");
+            s_last_ipscan_found = 0;
         }
-        vTaskDelay(pdMS_TO_TICKS(SWEEP_PERIOD_MS));
+        return;
     }
-}
 
-static esp_err_t sweep_start(void)
-{
-    /* esp_http_client 的调用链要几 KB 栈，4 KB 会在读响应时溢出 */
-    if (xTaskCreate(sweep_task, "dev_sweep", 6144, NULL,
-                    tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "地址池扫描任务创建失败");
-        return ESP_ERR_NO_MEM;
+    /* 在主机序下推导网段，避免字节序把掩码算反 */
+    const uint32_t self_h = ntohl(info.ip.addr);
+    uint32_t base_h;
+    uint32_t host_bits;
+    /* 手动地址只在"无 DHCP 地址 -> 静态 IP Scan"形态下有意义：
+     * 有 DHCP 地址时本机就在路由器网段里，必须扫当前 DHCP 网段，
+     * 不能去扫设置里那个静态地址所在 /24（除非用户恰好配成同一网段）。 */
+    const char *manual = net_eth_ipscan_active() ? disc_cfg_ipscan_addr() : "";
+    uint32_t manual_h = 0;
+    const bool use_manual = (manual[0] != '\0' && disc_cfg_ipv4_parse(manual, &manual_h));
+
+    if (use_manual) {
+        /* 手动指定 IP Scan 地址：按该地址所在 /24 扫描（不扫更宽的掩码） */
+        base_h = manual_h & 0xFFFFFF00u;
+        host_bits = 0xFFu;
+    } else {
+        const uint32_t mask_h = ntohl(info.netmask.addr);
+        base_h = self_h & mask_h;
+        host_bits = ~mask_h;
+        /* 最多按 /24：掩码比 /24 宽（如 /16）时只扫本机所在 /24 */
+        if (host_bits > 0xFFu) {
+            base_h = self_h & 0xFFFFFF00u;
+            host_bits = 0xFFu;
+        }
     }
-    ESP_LOGI(TAG, "地址池扫描已启动：%d.%d.%d.%d ~ %d.%d.%d.%d，每 %d s 一轮",
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_START,
-             APP_NET_A, APP_NET_B, APP_NET_C, APP_POOL_END, SWEEP_PERIOD_MS / 1000);
-    return ESP_OK;
+
+    if (s_ipscan_base != base_h || s_ipscan_self != self_h) {
+        s_ipscan_base = base_h;
+        s_ipscan_self = self_h;
+        memset(s_ipscan_miss, 0, sizeof(s_ipscan_miss));
+        ESP_LOGI(TAG, "IP Scan 网段（%s）：%u.%u.%u.%u（主机号 1~%u），本机 .%u",
+                 use_manual ? "手动" : "DHCP 自动",
+                 (unsigned)(base_h >> 24) & 0xFF, (unsigned)(base_h >> 16) & 0xFF,
+                 (unsigned)(base_h >> 8) & 0xFF, (unsigned)base_h & 0xFF,
+                 (unsigned)(host_bits - 1), (unsigned)(self_h & 0xFF));
+    }
+
+    uint32_t batch_ip[APP_DISC_IPSCAN_BATCH];
+    int      batch_host[APP_DISC_IPSCAN_BATCH];
+    int      bn = 0;
+    int      found = 0;
+    int      alive_n = 0;
+
+    for (uint32_t h = 1; h < host_bits && h < 255u; h++) {
+        const uint32_t ip_h = base_h + h;
+        if (ip_h == self_h) {
+            continue;
+        }
+        const uint32_t ip = htonl(ip_h);
+
+        /* 已经在设备表里的不用再扫：在线判断交给 poll_identified，
+         * 未识别的交给 probe_unknown */
+        if (dev_table_find_ip(ip) != NULL) {
+            continue;
+        }
+        const uint32_t t = now_ms();
+        if (s_ipscan_miss[h] != 0 &&
+            (uint32_t)(t - s_ipscan_miss[h]) < IPSCAN_MISS_HOLD_MS) {
+            continue;
+        }
+
+        batch_ip[bn]   = ip;
+        batch_host[bn] = (int)h;
+        bn++;
+        if (bn >= APP_DISC_IPSCAN_BATCH) {
+            ipscan_flush(batch_ip, batch_host, bn, &found, &alive_n, cache_miss);
+            bn = 0;
+        }
+    }
+    if (bn > 0) {
+        ipscan_flush(batch_ip, batch_host, bn, &found, &alive_n, cache_miss);
+    }
+
+    if (found != s_last_ipscan_found) {
+        s_last_ipscan_found = found;
+        ESP_LOGI(TAG, "IP Scan 完成：新识别 %d 台（TCP 80 存活 %d 个）", found, alive_n);
+    }
+
+    scan_finish(found, alive_n > 0, false);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2013,24 +2649,25 @@ static void rest_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(1000));
 
     uint32_t last_scan  = 0;
+    uint32_t last_quick = 0;
     uint32_t last_poll  = 0;
-    uint32_t last_probe = 0;
+    uint32_t last_alive = 0;
+    disc_mode_t last_mode = (disc_mode_t)0xFF;   /* 非法初值：首轮一定按当前设置扫描 */
 
-    /* 三个 last_* 都先退回一个周期，让首轮循环立刻各跑一次。
+    /* 两个 last_* 都先退回一个周期，让首轮循环立刻各跑一次。
      * 原来初值写 0，而 now_ms() 是开机毫秒数（起任务时已经 8 s 多），
-     * 于是首次 mDNS 扫描要等开机满 30 s、首次兜底探测要等满 60 s ——
-     * 表现就是插上设备后半分钟界面上什么都没有，像没工作。
+     * 于是首次 mDNS 扫描要等开机满 30 s —— 表现就是插上设备后半分钟界面上
+     * 什么都没有，像没工作。
      * 无符号回绕减法是对的：now - last 仍恰好等于一个周期。 */
     {
         const uint32_t t0 = now_ms();
         last_scan  = t0 - APP_REST_SCAN_MS;
+        last_quick = t0 - APP_DISC_MDNS_FAST_MS;
         last_poll  = t0 - APP_REST_POLL_MS;
-        last_probe = t0 - APP_REST_PROBE_MS;
+        last_alive = t0 - APP_REST_ALIVE_MS;
     }
 
     while (true) {
-        uint32_t now = now_ms();
-
         /* 本机正在往设备推 1~2 MB 镜像时，别再去敲同一台设备的 /device。
          * 现场日志（2026-12-10 09:47:20）：
          *   W HTTP_CLIENT: Connection timed out before data was ready!
@@ -2043,7 +2680,7 @@ static void rest_task(void *arg)
          * UDP 心跳（dev_discovery）不受影响 —— 在另一条任务里、且不占设备的
          * HTTP 处理时间，设备表的版本号靠它照样能刷新。
          *
-         * 不更新 last_poll / last_probe：批次一结束就到点，立刻补一轮，
+         * 不更新 last_poll：批次一结束就到点，立刻补一轮，
          * 界面不用再等 8 s 才看到最新状态。
          *
          * ota_plan 也要算进来：Phase 4A 的自动升级走自己的任务，
@@ -2051,32 +2688,89 @@ static void rest_task(void *arg)
          * 连续超时还会把设备判成离线 —— 那颗 90 s 的回读窗口就白等了。 */
         const bool ota_busy = fw_batch_busy() || ota_sched_busy();
 
-        if (!ota_busy && (s_scan_req || now - last_scan >= APP_REST_SCAN_MS)) {
-            s_scan_req = false;
-            scan_once();
-            last_scan = now_ms();
+        /* 未识别槽直探：内部按每槽自己的 next_poll_ms 判到期，所以每拍（500 ms）
+         * 调一次即可，不再受原来的 60 s 全局周期约束。
+         * 必须排在 scan_once **之前**：mDNS 查询会阻塞一个窗口，排在后面会把
+         * 租约入表后的第一次直探推后 —— 那时设备 httpd 通常还没起来，这一枪
+         * 打空，识别就要再等下一轮重探。 */
+        if (!ota_busy) {
+            probe_unknown();
         }
 
-        if (!ota_busy && now - last_poll >= APP_REST_POLL_MS) {
+        /* 轻量 TCP 判活：优先于 mDNS 扫描，保证拔线后 2 s 左右就能判离线，
+         * 不被查询窗口和 HTTP 请求拖住。 */
+        if (!ota_busy && (uint32_t)(now_ms() - last_alive) >= APP_REST_ALIVE_MS) {
+            probe_alive();
+            last_alive = now_ms();
+        }
+
+        /* 判离线后 TTL 到点立刻清槽（与 IP Scan 同一节奏）：
+         * 紧跟探测之后做，不会被后面的 mDNS 扫描窗口再拖一拍。 */
+        (void)dev_table_expire(now_ms());
+
+        const uint32_t tscan = now_ms();
+
+        /* 发现扫描：按 设置 → 设备发现 的模式跑 mDNS 或 IP Scan。
+         *   - 模式切换（mode_changed）与设置页"立即扫描"（s_scan_req）立刻整轮扫；
+         *   - Auto Scan 打开时每 APP_REST_SCAN_MS（30 s）整轮重扫一次；
+         *   - mDNS + Auto Scan 时，两轮完整扫描之间每 APP_DISC_MDNS_FAST_MS（500 ms）
+         *     做一次短窗口（250 ms）快速探测：设备拔插/重新上线后能立刻应答，
+         *     插上到识别约 1 s（与 IP Scan 的快探节奏一致）；快速探测只更新
+         *     设备表，不碰 UI 的扫描状态与统计。IP Scan 是整网段 TCP 探测，不做快速轮。
+         *   - Auto Scan 关闭时只有上面两种情况才扫，不自动碰网络。 */
+        const disc_mode_t mode_now = disc_cfg_mode();
+        const bool mode_changed = (mode_now != last_mode);
+        const bool auto_on = disc_cfg_auto_scan();
+        const uint32_t tnow = now_ms();
+        const bool fresh = ((int32_t)(s_fresh_until_ms - tnow) > 0);
+        if (s_miss_clear_req) {
+            s_miss_clear_req = false;
+            memset(s_ipscan_miss, 0, sizeof(s_ipscan_miss));
+        }
+        if (!ota_busy && (mode_changed || s_scan_req ||
+                          (auto_on && (uint32_t)(tscan - last_scan) >= APP_REST_SCAN_MS))) {
+            const bool user_req = s_scan_req;
+            s_scan_req = false;
+            last_mode = mode_now;
+            if (mode_now == DISC_MODE_IP_SCAN) {
+                /* 切模式 / 设置页"立即扫描"时清掉 60 s miss 缓存：
+                 * 否则上一次扫过但不在线的地址被跳过，刚插上的设备要等满 60 s 才认。
+                 * fresh 宽限期内失败也不写缓存（设备可能还在拿 DHCP 地址）。 */
+                if (mode_changed || user_req) {
+                    memset(s_ipscan_miss, 0, sizeof(s_ipscan_miss));
+                }
+                scan_ip_once(fresh);
+            } else {
+                scan_mdns_once(APP_DISC_MDNS_TIMEOUT_MS, false);
+            }
+            last_scan = now_ms();
+            last_quick = last_scan;
+            /* 扫描（尤其 IP Scan 敲完整个 /24）结束后先静一拍再判活：
+             * 扫描会冲刷本机 ARP 表、设备 httpd 也可能刚接完一轮 /device，
+             * 立刻做 TCP 判活容易出现瞬时失败，累积成"假离线"。 */
+            last_alive = last_scan;
+        } else if (!ota_busy && mode_now == DISC_MODE_MDNS && auto_on &&
+                   (uint32_t)(tscan - last_quick) >= APP_DISC_MDNS_FAST_MS) {
+            scan_mdns_once(APP_DISC_MDNS_FAST_TIMEOUT_MS, true);
+            last_quick = now_ms();
+        }
+
+        if (!ota_busy && (uint32_t)(now_ms() - last_poll) >= APP_REST_POLL_MS) {
             poll_identified();
             last_poll = now_ms();
         }
 
-        /* 租约刚下来时会被踢一次（dev_rest_scan_now），除了扫 mDNS
-         * 还要立刻探一遍这个新 IP —— mDNS 查不到时它就是唯一出路。 */
-        if (!ota_busy && (s_probe_req || now - last_probe >= APP_REST_PROBE_MS)) {
-            s_probe_req = false;
-            probe_unknown();
-            last_probe = now_ms();
-        }
-
-        /* 淘汰离线超过 TTL 的槽（已识别 10 分钟 / 未识别 5 分钟）。
+        /* 淘汰离线超过 TTL 的槽（统一 APP_DEV_OFFLINE_TTL_MS = 3 s）。
          * 私有发现通道默认是关的（APP_DISC_LEGACY=0），poll_pass 不编译，
          * 所以这一拍必须由 REST 这边驱动，否则设备页会一直挂着已关机的设备。
-         * 不放在 ota_busy 里挡：升级期间同样要清掉早就离线的其它设备。 */
-        (void)dev_table_expire(now);
+         * 不放在 ota_busy 里挡：升级期间同样要清掉早就离线的其它设备。
+         * 必须用此刻的 now_ms()：上面 poll/scan 可能阻塞数秒，沿用循环开头
+         * 的旧 now 会算出巨大无符号差，把刚判离线的条目立刻删掉。 */
+        (void)dev_table_expire(now_ms());
 
-        vTaskDelay(pdMS_TO_TICKS(500));
+        /* 快速 mDNS 探测（250 ms 窗口）+ 200 ms 休眠 ≈ 450 ms 一拍：
+         * 插上/拔掉设备后状态更新更快；probe_alive 的 1 s 判活粒度也跟着变细。 */
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
@@ -2096,8 +2790,8 @@ esp_err_t dev_rest_init(void)
     (void)mdns_hostname_set("afut-tool");
 
     s_mdns_ready = true;
-    ESP_LOGI(TAG, "mDNS 就绪，查询服务 _easylink._tcp，重扫周期 %d s",
-             APP_REST_SCAN_MS / 1000);
+    ESP_LOGI(TAG, "mDNS 就绪，查询服务 _easylink._tcp.local，窗口 %d ms，重扫周期 %d s（mDNS / IP Scan 可在设置里切换）",
+             APP_DISC_MDNS_TIMEOUT_MS, APP_REST_SCAN_MS / 1000);
     return ESP_OK;
 }
 
@@ -2110,16 +2804,27 @@ esp_err_t dev_rest_start(void)
         return ESP_OK;
     }
 
-    /* 6 KB：HTTP 客户端 + TLS 握手 + cJSON 递归都在这个任务里，
-     * 4 KB 会因为 cJSON 的递归解析直接踩栈。 */
+    /* 6 KB：HTTP 客户端 + TLS 握手（历史遗留）+ mDNS 结果解析都在这个任务里，
+     * 4 KB 会踩栈。 */
     if (xTaskCreate(rest_task, "dev_rest", 6144, NULL, tskIDLE_PRIORITY + 3, &s_task) != pdPASS) {
         s_task = NULL;
         return ESP_ERR_NO_MEM;
     }
-
-    /* 起不来说明内存不够，但 mDNS 通道仍然可用，不要因此让整个发现失败 */
-    (void)sweep_start();
     return ESP_OK;
+}
+
+void dev_rest_get_status(dev_rest_status_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    out->scanning     = s_scanning;
+    out->scanned      = s_scanned;
+    out->answered     = s_answered;
+    out->no_ip        = s_no_ip;
+    out->last_found   = s_status_found;
+    out->last_mode    = s_status_mode;
+    out->last_scan_ms = s_status_scan_ms;
 }
 
 /**
@@ -2140,7 +2845,7 @@ esp_err_t dev_rest_probe_device(uint32_t ip_net, int dump)
     esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
 
     int status = 0;
-    esp_err_t err = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status);
+    esp_err_t err = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "%s /device 请求失败：%s", ip_str, esp_err_to_name(err));
         return err;
@@ -2158,7 +2863,7 @@ esp_err_t dev_rest_probe_device(uint32_t ip_net, int dump)
     if (status != 200) {
         return ESP_FAIL;
     }
-    return apply_device(ip_net, ip_str, s_resp) ? ESP_OK : ESP_FAIL;
+    return apply_device(ip_net, ip_str, s_resp, NULL) ? ESP_OK : ESP_FAIL;
 }
 
 /**
@@ -2184,7 +2889,7 @@ esp_err_t dev_rest_probe_ver(uint32_t ip_net, int dump)
     esp_ip4addr_ntoa(&a, ip_str, sizeof(ip_str));
 
     int status = 0;
-    esp_err_t err = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status);
+    esp_err_t err = rest_read_device(ip_str, s_resp, sizeof(s_resp), &status, 0);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "%s /device 请求失败：%s", ip_str, esp_err_to_name(err));
         return err;
@@ -2196,11 +2901,14 @@ esp_err_t dev_rest_probe_ver(uint32_t ip_net, int dump)
 
     char iotm[24] = "";
     char scm[24]  = "";
+    char host[24] = "";
     const bool ok_i = jget_scalar(s_resp, "iotmVer", iotm, sizeof(iotm));
     const bool ok_s = jget_scalar(s_resp, "scmVer", scm, sizeof(scm));
+    const bool ok_h = jget_scalar(s_resp, "hostVer", host, sizeof(host));
 
-    ESP_LOGI(TAG, "%s IOTM = %-12s SCM = %s", ip_str,
-             ok_i ? iotm : "(没报)", ok_s ? scm : "(没报)");
+    ESP_LOGI(TAG, "%s IOTM = %-12s SCM = %-8s HOST = %s", ip_str,
+             ok_i ? iotm : "(没报)", ok_s ? scm : "(没报)",
+             ok_h ? host : "(没报)");
 
     if (!ok_i && !ok_s) {
         ESP_LOGW(TAG, "%s /device 里既没有 iotmVer 也没有 scmVer（加 raw 看原文）", ip_str);
@@ -2212,7 +2920,7 @@ esp_err_t dev_rest_probe_ver(uint32_t ip_net, int dump)
         }
     }
 
-    (void)apply_device(ip_net, ip_str, s_resp);
+    (void)apply_device(ip_net, ip_str, s_resp, NULL);
     return ESP_OK;
 }
 
@@ -2232,6 +2940,40 @@ esp_err_t dev_rest_probe_mod_ver(uint32_t ip_net, int dump)
 
 void dev_rest_scan_now(void)
 {
-    s_scan_req  = true;
-    s_probe_req = true;   /* mDNS 不通时立刻改走直连探测 */
+    /* 踢一轮发现扫描：rest_task 下一拍按当前 disc_cfg_mode() 跑 mDNS 或
+     * IP Scan；设置页"立即扫描"、切换模式/开关自动扫描时调用。 */
+    s_scan_req = true;
+}
+
+void dev_rest_on_mode_change(void)
+{
+    /* 切发现方式（mDNS ↔ IP Scan）或改了 IP Scan 地址：旧模式留下的状态
+     * 一律作废，立刻按新模式完整重扫，不需要重启工具。
+     *
+     * 关键点是两件事一起做：
+     *   1) 清掉 IP Scan 的 60 s 判空缓存（request 标志，rest_task 里清）；
+     *   2) 开 20 s 宽限期：刚切过去那一轮扫描经常跑在交换机/设备拿到地址之前，
+     *      旧逻辑会把整段 /24 全部记成"没开 80"缓存 60 s，之后设备就绪了
+     *      也一直被跳过 —— 现场就是"切到 IP Scan 搜不到，重启才好"。 */
+    const uint32_t now = now_ms();
+    s_fresh_until_ms = now + 20000u;
+    s_miss_clear_req = true;
+    s_scan_req = true;
+    /* 旧模式的结果不再代表当前模式：状态先回到"尚未扫描""不扫描中"，
+     * 由下一个完整扫描重新给出（避免 UI 一直挂着 mDNS 的"未收到应答"）。 */
+    s_scanned = false;
+    s_scanning = false;
+    s_status_mode = (uint8_t)disc_cfg_mode();
+}
+
+void dev_rest_lease_kick(void)
+{
+    /* 租约入表后 probe_unknown 下一拍（next_poll_ms=0）就会直接读 /device；
+     * 这里只续宽限期：让该地址/同网段其它刚上线的设备不被旧的判空缓存挡住。
+     * 不置 s_scan_req —— 整 /24 扫描单轮要十几秒，租约不该再触发一轮。 */
+    const uint32_t now = now_ms();
+    const uint32_t until = now + 12000u;
+    if ((int32_t)(until - s_fresh_until_ms) > 0) {
+        s_fresh_until_ms = until;
+    }
 }

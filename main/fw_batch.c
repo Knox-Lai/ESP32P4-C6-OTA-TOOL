@@ -55,6 +55,7 @@ typedef struct {
     fw_module_t module;
     uint32_t    ips[APP_DEV_MAX];
     int         n;
+    bool        disable_verify;     /* 特殊版本：发送前关固件校验、不做回读 */
 } batch_job_t;
 
 static fw_batch_status_t s_st;
@@ -390,6 +391,20 @@ static void verify_devices(void)
 
 /* ---------------- 批次任务 ---------------- */
 
+/* 特殊版本：哪些模块需要先关闭固件校验，以及它们在 /scmDebug 里的 addr。
+ * 地址表与 fw_ota.h 保持一致（ELV 样例 167772157，SCM 用 Postman 的 67115845）；
+ * IOTM 是板载主控，没有 /scmDebug 目标地址，返回 false 表示跳过。 */
+static bool verify_disable_addr(fw_module_t m, uint32_t *out)
+{
+    switch (m) {
+    case FW_MOD_SCM:   *out = FW_ADDR_SCM_DBG; return true;
+    case FW_MOD_DMX:   *out = FW_ADDR_DMX;     return true;
+    case FW_MOD_ELV:   *out = FW_ADDR_ELV;     return true;
+    case FW_MOD_PANEL: *out = FW_ADDR_PANEL;   return true;
+    default:           return false;
+    }
+}
+
 static void batch_task(void *arg)
 {
     (void)arg;
@@ -406,6 +421,33 @@ static void batch_task(void *arg)
         s_st.dev[i].sent  = 0;
         s_st.dev[i].total = s_job.size;
         st_unlock();
+
+        /* 特殊版本：先关目标模块的固件校验。失败就不发固件 —— 带着版本校验
+         * 刷非预期版本只会被设备拒掉（还会留一条容易误判的失败记录）。 */
+        if (s_job.disable_verify) {
+            uint32_t vaddr = 0;
+            if (verify_disable_addr(s_job.module, &vaddr)) {
+                ESP_LOGI(TAG, "[%d/%d] 特殊版本：先关闭 %s 固件校验（/scmDebug addr=%lu）",
+                         i + 1, s_job.n, fw_module_str(s_job.module),
+                         (unsigned long)vaddr);
+                const esp_err_t derr = dev_rest_disable_ota_verify(s_job.ips[i], vaddr);
+                if (derr != ESP_OK) {
+                    st_lock();
+                    s_st.dev[i].st     = FWQ_FAIL;
+                    s_st.dev[i].err    = FW_OTA_ERR_PREP;
+                    s_st.dev[i].result = FW_OTA_RESULT_NONE;
+                    s_st.dev[i].ms     = 0;
+                    s_st.fail++;
+                    st_unlock();
+                    ESP_LOGE(TAG, "[%d/%d] 关闭固件校验失败（%s），本次不发送固件",
+                             i + 1, s_job.n, esp_err_to_name(derr));
+                    continue;
+                }
+            } else {
+                ESP_LOGI(TAG, "[%d/%d] 特殊版本：%s 没有 /scmDebug 地址，跳过关闭固件校验",
+                         i + 1, s_job.n, fw_module_str(s_job.module));
+            }
+        }
 
         ESP_LOGI(TAG, "[%d/%d] 开始推送", i + 1, s_job.n);
 
@@ -528,8 +570,9 @@ esp_err_t fw_batch_init(void)
     return ESP_OK;
 }
 
-esp_err_t fw_batch_start(const fw_item_t *fw, fw_module_t mod, const uint32_t *ips, int n,
-                         const char *expect_ver)
+static esp_err_t batch_start_ex(const fw_item_t *fw, fw_module_t mod,
+                                const uint32_t *ips, int n,
+                                const char *expect_ver, bool disable_verify)
 {
     if (fw == NULL || ips == NULL || n <= 0 || n > APP_DEV_MAX) {
         return ESP_ERR_INVALID_ARG;
@@ -544,11 +587,15 @@ esp_err_t fw_batch_start(const fw_item_t *fw, fw_module_t mod, const uint32_t *i
     memset(&s_job, 0, sizeof(s_job));
     snprintf(s_job.path, sizeof(s_job.path), "%s", fw->path);
     snprintf(s_job.name, sizeof(s_job.name), "%s", fw->name);
-    if (expect_ver != NULL && expect_ver[0] != '\0') {
-        snprintf(s_job.expect_ver, sizeof(s_job.expect_ver), "%s", expect_ver);
-    } else if (!fw_ver_from_name(fw->name, s_job.expect_ver, sizeof(s_job.expect_ver))) {
-        s_job.expect_ver[0] = '\0';        /* 推不出来就不做回读 */
+    /* 特殊版本不设期望版本：不靠文件名推版本，后面也不做回读确认 */
+    if (!disable_verify) {
+        if (expect_ver != NULL && expect_ver[0] != '\0') {
+            snprintf(s_job.expect_ver, sizeof(s_job.expect_ver), "%s", expect_ver);
+        } else if (!fw_ver_from_name(fw->name, s_job.expect_ver, sizeof(s_job.expect_ver))) {
+            s_job.expect_ver[0] = '\0';        /* 推不出来就不做回读 */
+        }
     }
+    s_job.disable_verify = disable_verify;
     s_job.size   = fw->size;
     s_job.module = mod;
     s_job.n      = n;
@@ -586,10 +633,23 @@ esp_err_t fw_batch_start(const fw_item_t *fw, fw_module_t mod, const uint32_t *i
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "批次开始：%s（%u KB）Module=%s  共 %d 台  期望版本 %s",
+    ESP_LOGI(TAG, "批次开始：%s（%u KB）Module=%s  共 %d 台  %s %s",
              s_job.name, (unsigned)(s_job.size / 1024u), fw_module_str(mod), n,
-             s_job.expect_ver[0] ? s_job.expect_ver : "(未知，不做回读)");
+             disable_verify ? "特殊版本（关闭校验、不做回读）" : "期望版本",
+             disable_verify ? "" : (s_job.expect_ver[0] ? s_job.expect_ver : "(未知，不做回读)"));
     return ESP_OK;
+}
+
+esp_err_t fw_batch_start(const fw_item_t *fw, fw_module_t mod, const uint32_t *ips, int n,
+                         const char *expect_ver)
+{
+    return batch_start_ex(fw, mod, ips, n, expect_ver, false);
+}
+
+esp_err_t fw_batch_start_special(const fw_item_t *fw, fw_module_t mod,
+                                 const uint32_t *ips, int n)
+{
+    return batch_start_ex(fw, mod, ips, n, NULL, true);
 }
 
 void fw_batch_cancel(void)

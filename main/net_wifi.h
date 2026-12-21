@@ -96,6 +96,21 @@ const char *net_wifi_ssid(void);
 /** @brief 当前连接的 IP 字符串；没有返回 "0.0.0.0" */
 const char *net_wifi_ip(void);
 
+struct ifreq;
+
+/**
+ * @brief 拷贝当前 STA 的 IPv4 配置（IP / Netmask / Gateway）。
+ * @return true = 已连接且拿到有效地址；false = 未连接 / 还没拿到地址
+ */
+bool net_wifi_get_ip_info(esp_netif_ip_info_t *out);
+
+/**
+ * @brief 填 WiFi STA 的 lwIP 接口名到 ifreq（例如 "wlan0"）。
+ *        给 esp_http_client_config_t.if_name / SO_BINDTODEVICE 用：
+ *        工具只连 WiFi、设备也挂在路由器上时，发现/升级请求要走这个接口。
+ */
+bool net_wifi_fill_ifreq(struct ifreq *ifr);
+
 /**
  * @brief 当前（最后一次请求的）密码明文
  *
@@ -222,6 +237,18 @@ esp_netif_t *net_wifi_ap_netif(void);
 typedef void (*net_wifi_cb_t)(void);
 
 void net_wifi_set_cb(net_wifi_cb_t cb);
+
+/* ---------------- DNS 保护 ----------------
+ * 本工程 CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF 关闭，lwIP 的 DNS 服务器
+ * 存在全局表里（WiFi DHCP 拿到的路由器 DNS 也在其中）。但以太网链路 up 时
+ * glue 的 action_connected 会自动 dhcpc_start(ETH)，以及 IP Scan 切静态地址 /
+ * 恢复 DHCP Client，esp_netif 内部都会清空这张全局表。直连设备时以太网拿不到
+ * 新 DNS，就变成"WiFi 已连接但域名解析 EAI_FAIL"（固件更新拉不到清单）。
+ * 这里记住 WiFi DHCP 下发过的 DNS，供其他模块在清表路径后写回。 */
+void net_wifi_dns_restore(void);
+
+/** @brief 打印当前全局 DNS 配置（诊断用，why 为调用场景） */
+void net_wifi_dns_log(const char *why);
 
 #ifdef __cplusplus
 }

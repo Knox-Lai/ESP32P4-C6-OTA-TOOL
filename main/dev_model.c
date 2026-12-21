@@ -35,6 +35,8 @@ static const model_alias_t ALIASES[] = {
     { FW_MODEL_CS_XFMR, "TRANSFORMER" },
 
     { FW_MODEL_WAC_GW,  "GEN3FAN" },
+    { FW_MODEL_WAC_GW,  "WACHOME" },
+    { FW_MODEL_WAC_GW,  "WACSLS" },    /* 现场 WAC Home 设备 systemType=WAC_SLS */
     { FW_MODEL_WAC_GW,  "WACHOMEGATEWAY" },
     { FW_MODEL_WAC_GW,  "WACHG" },
     { FW_MODEL_WAC_GW,  "HOMEGATEWAY" },
@@ -114,17 +116,17 @@ fw_model_t dev_model_match(const char *raw)
     return FW_MODEL_UNKNOWN;
 }
 
-/* 规范显示名一律照文档抄：
- *   strut        -> "Strut CPU"   （IoT_Interface.docx "Supported Devices" 表）
- *   colorscaping -> "colorscaping"（文档只给了枚举值，原样显示）
- *   gen3fan      -> "gen3fan"     （同上）
- * 界面上看到的名字，能直接在协议文档里 grep 到，不再出现文档里查不到的说法。 */
+/* 规范显示名（界面统一用产品名）：
+ *   CS_XFMR -> "ColorScaping"
+ *   WAC_GW  -> "WAC Home"
+ *   VENTRIX -> "Ventrix"
+ * 只用于显示；内部产品 key / 匹配仍按归一化大写比较，不受大小写影响。 */
 const char *dev_model_canon(fw_model_t m)
 {
     switch (m) {
-    case FW_MODEL_VENTRIX: return "Strut CPU";
-    case FW_MODEL_CS_XFMR: return "colorscaping";
-    case FW_MODEL_WAC_GW:  return "gen3fan";
+    case FW_MODEL_VENTRIX: return "Ventrix";
+    case FW_MODEL_CS_XFMR: return "ColorScaping";
+    case FW_MODEL_WAC_GW:  return "WAC Home";
     default:               return "UNKNOWN";
     }
 }

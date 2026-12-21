@@ -12,6 +12,10 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+#include "lwip/sockets.h"
+
+#include "net_iface.h"
+
 static const char *TAG = "fw_ota";
 
 /* ---------------- 小工具 ---------------- */
@@ -107,6 +111,11 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
     char url[64];
     snprintf(url, sizeof(url), "http://%s/ota", ipstr);
 
+    /* 按目标 IP 选出口：设备挂在工具以太网下走 ETH，设备挂在路由器上、
+     * 工具只连 WiFi 时走 WiFi STA。同网段不绑定可能从另一张网卡出去。 */
+    struct ifreq ifr;
+    const bool bind = net_iface_fill_ifreq_for_ip(req->ip, &ifr);
+
     esp_http_client_config_t cfg = {
         .url           = url,
         .method        = HTTP_METHOD_POST,
@@ -116,6 +125,7 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
         /* 设备自签证书、80 端口是明文；字段保留是为了 443 回退时行为一致 */
         .skip_cert_common_name_check = true,
         .disable_auto_redirect       = true,
+        .if_name                     = bind ? &ifr : NULL,
     };
 
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
@@ -138,8 +148,20 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
      * 真机一旦确认，把这里换成分支即可。 */
     /* Module 头：DMX / ELV / PANEL 都发 DCM（它们是 DCM 家族的芯片），
      * 具体是哪一颗由 Address 头决定 —— 地址表见 fw_ota.h 的 FW_ADDR_*。
-     * 外接灯具（FW_MOD_DCM）的地址由调用方从 /fixture 里选，走 req->address。 */
-    const char *hdr_mod = fw_module_ota_header(req->module);
+     * 外接灯具（FW_MOD_DCM）的地址由调用方从 /fixture 里选，走 req->address。
+     * 产品配置可以通过 req->ota_hdr 覆盖（不同产品的模块映射见 prod_cfg）。 */
+    const char *hdr_mod = (req->ota_hdr != NULL) ? req->ota_hdr
+                                                 : fw_module_ota_header(req->module);
+    if (hdr_mod == NULL || hdr_mod[0] == '\0') {
+        /* 通道未确认的模块（如 Ventrix 的 sensor/motor）：宁可在这里拒绝，
+         * 也不带空 Module 头去撞设备。 */
+        ESP_LOGE(TAG, "%s 模块 %s 的 Basic OTA Module 头未确认，拒绝发送",
+                 ipstr, fw_module_str(req->module));
+        esp_http_client_cleanup(c);
+        fclose(f);
+        res->err = FW_OTA_ERR_ARG;
+        return ESP_ERR_INVALID_ARG;
+    }
     uint32_t    addr    = fw_module_ota_addr(req->module);
     if (req->module == FW_MOD_DCM) {
         addr = req->address;
@@ -314,34 +336,58 @@ const char *fw_module_ota_header(fw_module_t m)
     case FW_MOD_ELV:
     case FW_MOD_PANEL:
         return "DCM";
-    default:
+    case FW_MOD_IOTM:
+    case FW_MOD_SCM:
+    case FW_MOD_DCM:
         return fw_module_str(m);
+    default:
+        /* Ventrix 的 dcm2 / CCT / sensor / motor 等：Basic OTA 通道未确认（§9 Q11），
+         * 不给默认值；要用时必须由产品配置的 ota_hdr 显式给出已确认的值 */
+        return NULL;
     }
 }
 
 const char *fw_module_key(fw_module_t m)
 {
     switch (m) {
-    case FW_MOD_IOTM:  return "iotm";
-    case FW_MOD_SCM:   return "scm";
-    case FW_MOD_DCM:   return "dcm";
-    case FW_MOD_DMX:   return "dmx";
-    case FW_MOD_ELV:   return "elv";
-    case FW_MOD_PANEL: return "panel";
-    default:           return "iotm";
+    case FW_MOD_IOTM:   return "iotm";
+    case FW_MOD_SCM:    return "scm";
+    case FW_MOD_DCM:    return "dcm";
+    case FW_MOD_DMX:    return "dmx";
+    case FW_MOD_ELV:    return "elv";
+    case FW_MOD_PANEL:  return "panel";
+    case FW_MOD_DCM2:   return "dcm2";
+    case FW_MOD_CCT:    return "dcm2_cct";
+    case FW_MOD_SENSOR: return "sensor";
+    case FW_MOD_SENSOR2:return "sensor2";
+    case FW_MOD_MOTOR:  return "motor";
+    case FW_MOD_MOTOR2: return "motor2";
+    case FW_MOD_HOST:   return "host";
+    case FW_MOD_SLS_HOST:  return "sls_gateway_host";
+    case FW_MOD_SLS_LINUX: return "sls_gateway_linux";
+    default:            return "iotm";
     }
 }
 
 const char *fw_module_str(fw_module_t m)
 {
     switch (m) {
-    case FW_MOD_IOTM:  return "IOTM";
-    case FW_MOD_SCM:   return "SCM";
-    case FW_MOD_DCM:   return "DCM";
-    case FW_MOD_DMX:   return "DMX";
-    case FW_MOD_ELV:   return "ELV";
-    case FW_MOD_PANEL: return "PANEL";
-    default:           return "?";
+    case FW_MOD_IOTM:   return "IOTM";
+    case FW_MOD_SCM:    return "SCM";
+    case FW_MOD_DCM:    return "DCM";
+    case FW_MOD_DMX:    return "DMX";
+    case FW_MOD_ELV:    return "ELV";
+    case FW_MOD_PANEL:  return "PANEL";
+    case FW_MOD_DCM2:   return "DCM2";
+    case FW_MOD_CCT:    return "CCT";
+    case FW_MOD_SENSOR: return "SENSOR";
+    case FW_MOD_SENSOR2:return "SENSOR2";
+    case FW_MOD_MOTOR:  return "MOTOR";
+    case FW_MOD_MOTOR2: return "MOTOR2";
+    case FW_MOD_HOST:   return "HOST";
+    case FW_MOD_SLS_HOST:  return "HOST";
+    case FW_MOD_SLS_LINUX: return "IOTM";
+    default:            return "?";
     }
 }
 
@@ -356,6 +402,7 @@ const char *fw_ota_err_str(fw_ota_err_t e)
     case FW_OTA_ERR_DEVICE:  return "设备拒绝";
     case FW_OTA_ERR_TIMEOUT: return "等响应超时";
     case FW_OTA_ERR_ABORT:   return "已取消";
+    case FW_OTA_ERR_PREP:    return "关闭校验失败";
     default:                 return "未知错误";
     }
 }
