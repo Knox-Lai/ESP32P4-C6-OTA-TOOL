@@ -11,12 +11,15 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "esp_attr.h"      /* EXT_RAM_BSS_ATTR：批量状态放 PSRAM */
 #include "esp_log.h"
 #include "esp_timer.h"
 
 #include "dev_rest.h"
 #include "dev_table.h"
+#include "err_log.h"        /* 失败设备与原因落盘到 SD 卡 /sdcard/log */
 #include "fw_manifest.h"    /* fw_ver_from_name / fw_ver_to_tuple */
+#include "prod_cfg.h"       /* prod_default_ota_hdr：WAC Home HOST → SCM */
 
 static const char *TAG = "fw_batch";
 
@@ -58,11 +61,28 @@ typedef struct {
     bool        disable_verify;     /* 特殊版本：发送前关固件校验、不做回读 */
 } batch_job_t;
 
-static fw_batch_status_t s_st;
+EXT_RAM_BSS_ATTR static fw_batch_status_t s_st;
 static batch_job_t       s_job;
 static SemaphoreHandle_t s_mtx     = NULL;
 static volatile bool     s_abort   = false;
 static volatile bool     s_running = false;
+
+/* 把一条失败写进 SD 卡失败日志（异步无阻塞） */
+static void batch_log_fail(err_log_stage_t stage, int i,
+                           const char *module, const char *reason)
+{
+    const uint32_t ip = s_job.ips[i];
+    uint8_t mac[6] = {0};
+    char dev_name[33] = "";
+    char model[24] = "";
+    const dev_entry_t *e = dev_table_find_ip(ip);
+    if (e != NULL && e->used) {
+        dev_table_stable_id(e, mac);
+        snprintf(dev_name, sizeof(dev_name), "%s", e->hostname);
+        dev_model_display(e->id.model, model, sizeof(model));
+    }
+    err_log_fail(stage, ip, mac, dev_name, model, NULL, module, reason);
+}
 
 /* ---------------- 内部工具 ---------------- */
 
@@ -379,9 +399,18 @@ static void verify_devices(void)
                      i + 1, s_job.n,
                      s_st.dev[i].ver_now[0] ? s_st.dev[i].ver_now : "?",
                      s_job.expect_ver);
+            char why[96];
+            snprintf(why, sizeof(why), "复核超时不一致：%.15s / %.15s",
+                     s_st.dev[i].ver_now[0] ? s_st.dev[i].ver_now : "?",
+                     s_job.expect_ver);
+            batch_log_fail(ERR_LOG_STAGE_VERIFY, i,
+                           fw_module_str(s_job.module), why);
         } else if (s_st.dev[i].verify == FWQ_VERIFY_OFFLINE) {
             ESP_LOGE(TAG, "[%d/%d] 已下发但**读不到版本**：设备一直没上线"
                           "（重启失败/掉线，稍后手动 dev 确认）", i + 1, s_job.n);
+            batch_log_fail(ERR_LOG_STAGE_VERIFY, i,
+                           fw_module_str(s_job.module),
+                           "复核超时：设备没重新上线");
         }
     }
 
@@ -441,6 +470,11 @@ static void batch_task(void *arg)
                     st_unlock();
                     ESP_LOGE(TAG, "[%d/%d] 关闭固件校验失败（%s），本次不发送固件",
                              i + 1, s_job.n, esp_err_to_name(derr));
+                    char why[96];
+                    snprintf(why, sizeof(why), "特殊版本：关闭固件校验失败（%s）",
+                             esp_err_to_name(derr));
+                    batch_log_fail(ERR_LOG_STAGE_SEND, i,
+                                   fw_module_str(s_job.module), why);
                     continue;
                 }
             } else {
@@ -451,12 +485,23 @@ static void batch_task(void *arg)
 
         ESP_LOGI(TAG, "[%d/%d] 开始推送", i + 1, s_job.n);
 
+        /* Ventrix 的 DMX 地址不固定，用设备表里 /dmx action 6 读到的值；
+         * ColorScaping 保持 fw_ota.h 里的固定 FW_ADDR_DMX（传 0 走默认）。 */
+        uint32_t dmx_addr = 0;
+        if (s_job.module == FW_MOD_DMX) {
+            const dev_entry_t *e = dev_table_find_ip(s_job.ips[i]);
+            if (e != NULL && e->model_id == FW_MODEL_VENTRIX) {
+                dmx_addr = e->dmx_addr;
+            }
+        }
+
+        /* Module 头按产品配置取：WAC Home 的 sls_gateway_host → "SCM"，
+         * Ventrix 的 DMX → "DCM"；没确认的模块保持 NULL 由 fw_ota 拒绝。 */
         fw_ota_req_t req = {
             .ip      = s_job.ips[i],
             .module  = s_job.module,
-            /* 外接灯具（DCM）的地址由调用方给；DMX/ELV/PANEL 用 fw_ota.h 里的
-             * FW_ADDR_* 常量，这里传 0 即可 */
-            .address = 0,
+            .address = dmx_addr,
+            .ota_hdr = prod_default_ota_hdr(s_job.module),
             .path    = s_job.path,
             .prog    = on_prog,
             .ud      = (void *)(intptr_t)i,
@@ -509,6 +554,19 @@ static void batch_task(void *arg)
             s_st.fail++;
         }
         st_unlock();
+
+        if (ns == FWQ_FAIL) {
+            char why[96];
+            if (res.err == FW_OTA_ERR_DEVICE) {
+                snprintf(why, sizeof(why), "设备拒绝：%s",
+                         fw_ota_result_str(res.result));
+            } else {
+                snprintf(why, sizeof(why), "%s（状态码 %d）",
+                         fw_ota_err_str(res.err), res.http_status);
+            }
+            batch_log_fail(ERR_LOG_STAGE_SEND, i,
+                           fw_module_str(s_job.module), why);
+        }
 
         if (ns == FWQ_ABORT) {
             mark_waiting_aborted(i + 1);

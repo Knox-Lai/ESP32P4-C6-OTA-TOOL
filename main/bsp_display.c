@@ -60,7 +60,12 @@ static const char *TAG = "disp";
  *   - 真正要做的是把"没必要的重绘"全部掐掉（见 ui_app.c 的判重与死区），
  *     主页静止时 LVGL 的刷新定时器会自己 pause，一帧都不刷。
  *
- * 50 行 = 1024 x 50 x 2 B = 100 KB，放在内部 RAM（buff_spiram = false）。 */
+ * 50 行 = 1024 x 50 x 2 B = 100 KB。绘制缓冲放 PSRAM（buff_spiram = true）：
+ * 内部 RAM 只有 768 KB、常驻 92% 时这 100 KB 是最大的一块可搬开销；
+ * P4 的 PSRAM 支持 DMA（CONFIG_SOC_PSRAM_DMA_CAPABLE=1），且这里
+ * buff_dma=false，不会触发 lvgl_port 的 "DMA+SPIRAM 不支持" 断言。
+ * 注意：早期双 FB + PSRAM 整屏重绘会闪（20~40 ms）；现在是单 FB +
+ * 局部刷新、只刷脏区，风险低，但换缓冲位置后仍需真机确认无闪烁。 */
 #define LCD_DRAW_BUF_LINES  50
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
@@ -442,8 +447,13 @@ static void gt911_autocal(esp_lcd_panel_io_handle_t tp_io)
              xmax, BSP_LCD_H_RES - 1, ymax, BSP_LCD_V_RES - 1);
 }
 
-static esp_err_t touch_init(lv_display_t *disp)
+/* I2C0 总线：触摸 GT911 与 RTC RX8025 共用。
+ * 独立成函数供启动早期（sys_clock_init 读 RTC）调用；触摸那里复用同一句柄。 */
+i2c_master_bus_handle_t bsp_i2c_bus_init(void)
 {
+    if (s_i2c_bus != NULL) {
+        return s_i2c_bus;
+    }
     const i2c_master_bus_config_t bus_cfg = {
         .clk_source = I2C_CLK_SRC_DEFAULT,
         .i2c_port   = BSP_I2C_PORT,
@@ -452,7 +462,19 @@ static esp_err_t touch_init(lv_display_t *disp)
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
-    ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_cfg, &s_i2c_bus), TAG, "I2C 总线创建失败");
+    if (i2c_new_master_bus(&bus_cfg, &s_i2c_bus) != ESP_OK) {
+        s_i2c_bus = NULL;
+        return NULL;
+    }
+    return s_i2c_bus;
+}
+
+static esp_err_t touch_init(lv_display_t *disp)
+{
+    if (bsp_i2c_bus_init() == NULL) {
+        ESP_LOGE(TAG, "I2C 总线创建失败");
+        return ESP_FAIL;
+    }
 
     const esp_lcd_touch_config_t tp_cfg = {
         .x_max        = BSP_LCD_H_RES,
@@ -724,7 +746,7 @@ esp_err_t bsp_display_init(void)
         .color_format = LV_COLOR_FORMAT_RGB565,
         .flags = {
             .buff_dma    = false,
-            .buff_spiram = false,
+            .buff_spiram = true,   /* 100 KB 绘制缓冲挪 PSRAM，给内部 RAM 腾地方 */
             /* 局部刷新：只重绘脏区。整屏重绘会把"每秒一个数字"放大成
              * 一次 1.2 MB 全屏渲染，那才是主页闪的直接来源。 */
             .full_refresh = false,

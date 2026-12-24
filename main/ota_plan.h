@@ -69,7 +69,7 @@ typedef enum {
     OTA_T_PAUSED,               /* 前序模块失败，该设备后续任务不再下发（§5.8） */
     OTA_T_CANCELLED,            /* 用户取消 */
     OTA_T_BLOCKED_NOT_ADAPTED,  /* 该产品/模块的 OTA 通道未确认（§9）：只提示，不自动下发 */
-    OTA_T_SKIPPED_NO_PACKAGE,   /* 特殊版本：SD 卡对应目录没有这颗的包，跳过（不算受阻/失败） */
+    OTA_T_SKIPPED_NO_PACKAGE,   /* 无条件跳过（特殊版本卡上无包 / Ventrix 读不到 DMX 地址），不算受阻/失败 */
 } ota_task_st_t;
 
 typedef struct {
@@ -172,7 +172,8 @@ void ota_plan_send(const ota_send_req_t *r, fw_ota_res_t *res);
 
 /** 发送结果分类（§5.8 那张表的前四行） */
 typedef enum {
-    OTA_POST_OK = 0,        /* result=0，或 Body 已发完但没回响应（DCM 家族）：待复核 */
+    OTA_POST_OK = 0,        /* result=0，或 Body 已发完但没回响应（DCM/IOTM）：待复核，
+                             * 两者由 res->err 区分，不能一概说成设备回 result=0 */
     OTA_POST_SAME,          /* result=-5：与当前镜像相同，按已最新处理 */
     OTA_POST_FAILED,        /* 明确失败：连接中断 / HTTP 非 200 / 设备拒绝 */
     OTA_POST_CANCELLED,     /* 用户取消 */

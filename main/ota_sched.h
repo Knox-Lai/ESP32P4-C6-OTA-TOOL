@@ -20,18 +20,22 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "esp_err.h"
 
+#include "app_config.h"
 #include "ota_plan.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** 一次批量最多几台（§5.10 阶段 B：4 ~ 8 台混合版本）。 */
-#define OTA_SCHED_DEV_MAX  8
+/** 一次批量最多几台：与设备表槽位数对齐（APP_DEV_MAX=16），
+ *  现场"同时接入十几台"时一轮就能全部纳入；实际并发发送仍由
+ *  SCHED_TX_WORKERS=4 控制，不会把十六路同时发到网络上。 */
+#define OTA_SCHED_DEV_MAX  APP_DEV_MAX
 
 typedef enum {
     OTA_SCHED_IDLE = 0,
@@ -53,6 +57,11 @@ typedef struct {
     int      cur;               /* 并发发送时任意一台在飞设备下标，-1 = 无 */
     uint32_t started_ms;
     uint32_t elapsed_ms;
+    /** 本次升级页会话累计（跨轮次，含已拔下的设备）：
+     *  完成 = 升级成功 + 本来已最新；失败 = 有失败/结果未知。
+     *  进页面新开会话时清零，重试会从失败累计里扣回并重跑。 */
+    int      sess_done;
+    int      sess_fail;
 } ota_sched_status_t;
 
 /** 一台设备的轻量摘要（左卡每行徽标用，别为了一个徽标拷 1.2 KB） */
@@ -62,7 +71,9 @@ typedef struct {
     ota_plan_state_t st;
     int              todo;      /* 需要升级的模块数 */
     int              done_n;    /* 需升级模块里已发完/有结论的个数（0 ~ todo；不含本来就最新/受阻的） */
-    int              cur_pct;   /* 正在发送的模块已发字节百分比（0 ~ 99；没在发为 0） */
+    int              cur_permille; /* 正在发送的模块已发字节千分比（0 ~ 999；没在发为 0）。
+                                   * 上限 999：发完等真实 result 时仍停在段内 99.9%，
+                                   * 收到 result 后 done_n 进 1 才跨到下一段。 */
     int              ok;
     int              failed;
     int              unknown;
@@ -93,6 +104,27 @@ void ota_sched_cancel(void);
 /** @brief 有任务在跑（判版或执行） */
 bool ota_sched_busy(void);
 
+/**
+ * @brief 是否允许发现模块继续做轻量 mDNS 快探
+ *
+ * 发送/判版阶段返回 false（避免抢设备 httpd 和带宽）；全部设备发完、进入
+ * 复核等待/复核阶段返回 true —— 此时设备可能整机重启并换 IP，必须让发现
+ * 模块继续收 mDNS 应答更新设备表，否则复核按 MAC 永远追不到新 IP，只能
+ * 干等预算超时（2026-12-23 WAC Home 现场复现）。
+ */
+bool ota_sched_discovery_allowed(void);
+
+/**
+ * @brief 当前正在推送的固件（升级页左下角状态行标注用）
+ *
+ * 任取一台正在发送的槽位（并发送时有几台在发就报其中一台），
+ * 返回固件文件名（下发文件的 basename，如 IOTM-01-04-0196.bin；
+ * 取不到路径时退回模块显示名）、设备名和当前这颗已发字节百分比（0~100）。
+ * 判版 / 等重启 / 复核中返回 false。
+ */
+bool ota_sched_push_info(char *fw, size_t fw_cap,
+                         char *dev, size_t dev_cap, int *pct);
+
 /** @brief 读整体状态 */
 void ota_sched_status(ota_sched_status_t *out);
 
@@ -110,8 +142,25 @@ bool ota_sched_at(int i, ota_plan_status_t *out);
  */
 bool ota_sched_by_ip(uint32_t ip, ota_plan_status_t *out);
 
-/** @brief 取一台设备的轻量摘要（左卡徽标用） */
+/** @brief 取一台设备的轻量摘要（升级页每行用）
+ *
+ * 先按稳定身份（MAC/UID）在本轮批量槽里找这台设备的计划；已在本轮结束后
+ * 拔下/仍在场的设备，返回本次升级页会话里记下的结论。同 IP 换了新设备时
+ * 旧计划不会套到新设备上（继续返回 false，界面据此自动开新一轮）。 */
 bool ota_sched_brief(uint32_t ip, ota_sched_brief_t *out);
+
+/**
+ * @brief 开一次新的升级页会话：清空累计完成/失败与设备结论台账。
+ * @note  进升级页且当前没有任务在跑时调用；不会打断正在运行的任务。
+ */
+void ota_sched_session_reset(void);
+
+/**
+ * @brief 重试前调用：把会话里未成功的结论（失败/未知/缺固件/待升级）
+ *        从台账里清掉并扣回失败累计，让下一轮自动判版重新带上这些设备。
+ *        已成功的设备保留台账，不会重复升级。
+ */
+void ota_sched_retry_failed(void);
 
 #ifdef __cplusplus
 }

@@ -1,13 +1,24 @@
 # ESP32-P4 Ethernet OTA 工具 —— 固件工程
 
-**版本 v1.4**（唯一来源：`main/app_info.h` 的 `APP_VERSION`，界面关于页、设备网页、
+**版本 v1.5**（唯一来源：`main/app_info.h` 的 `APP_VERSION`，界面关于页、设备网页、
 产物文件名三处都从这里派生）
 
 一台带 1024×600 MIPI 屏的掌上工具：以太网做 **DHCP Client**（与设备同挂在路由器下），
 自动发现同局域网里的 ColorScaping / WAC Home / Ventrix 设备（mDNS 为主、IP Scan 回退），
 按产品模块表从 TF 卡挑包、逐个 Basic OTA 下发，并用 **回读版本**确认真升级成功了才报成功。
 
-v1.4 已实现：
+v1.5 相比 v1.4 的改进：
+
+- **所有模块统一等 120 s 真实 `result`**：`POST /ota` 发完 body 后等 HTTP 200 `{"result":"..."}`
+  再派下一颗，不再按模块分短/长窗口；发完无响应时打 WARN「镜像已发完但设备没回响应，待复核确认」，
+  不再误报 `设备回 result=0`；复核仍以设备实际版本为准
+- **特殊版本模式切换确认框**：切向 special 时弹 4 条须知（不限版本高低、固件来自 SD 卡 special 目录、
+  每模块目录只放一个固件、可在文件页查看 SD 卡文件），确认后才切换
+- **Ventrix 升级顺序改为 DMX → SCM → IOTM**；读不到 DMX 地址时标「已跳过」，不阻塞也不算失败
+- **升级进度条改为每颗固件等分、段内千分比真实字节进度**：发完等 `result` 时停在段尾 99.9%，
+  收到 `result` 才进入下一段，避免整条进度大跨度跳变
+
+v1.5 已实现：
 
 | 能力 | 入口 |
 |---|---|
@@ -255,7 +266,7 @@ C6 上跑的是 esp_hosted 2.3.2 的 slave 固件（host 侧组件 3.0.10，版�
    `http://192.168.4.1`；
 4. 页面右上角可切中英文，选 `.bin`，点「Upload and install / 上传并升级」；
    选中后虚线框会变成实线框，里面直接显示**文件名 + 大小**，再点一次可换文件；
-   **文件名必须是 `<工程名>_v<主>.<次>[.<修订>].bin`**（如 `esp32p4_otatool_v1.4.bin`），
+   **文件名必须是 `<工程名>_v<主>.<次>[.<修订>].bin`**（如 `esp32p4_otatool_v1.5.bin`），
    不合规会弹窗说明并清空选择，按钮保持禁用；
    选中的固件**版本与当前相同或更旧**时会再弹一次确认框（可取消，也可「仍要升级」，
    继续后框体变橙色并标注版本差）；
@@ -295,7 +306,7 @@ C6 上跑的是 esp_hosted 2.3.2 的 slave 固件（host 侧组件 3.0.10，版�
 
 ```bash
 # 上传 build/ 下带版本号的那份（版本号取自 main/app_info.h 的 APP_VERSION）
-curl --data-binary @build/esp32p4_otatool_v1.4.bin http://192.168.4.1/upload
+curl --data-binary @build/esp32p4_otatool_v1.5.bin http://192.168.4.1/upload
 ```
 
 `idf.py build` 会同时产出两份内容相同的 app 镜像：`build/esp32p4_otatool.bin`
@@ -352,7 +363,7 @@ mDNS 查 _easylink._tcp.local（PTR/SRV/TXT/A，3 s 收集窗口）
   直连设备时以太网拿不到新 DNS，就会出现 WiFi 已连接但域名解析 EAI_FAIL（固件更新失败）。
   `net_wifi.c` 在 STA GOT_IP 时缓存路由器下发的 DNS，`net_eth.c` 在 ETH START / CONNECTED /
   GOT_IP 及 IP Scan 进入/退出前后写回，`fw_sync.c` 解析前再兜底恢复一次并打印 DNS 诊断。
-- 已识别设备 8 s 重读一次 `/device` 当心跳（`APP_REST_POLL_MS`）；另有每 2 s 一次的轻量 TCP 80 判活（`APP_REST_ALIVE_MS`）专门抓拔线，2 次失败即判离线（`APP_DEV_OFFLINE_MISS=2`，约 4 s 判灰），离线超过 3 s（`APP_DEV_OFFLINE_TTL_MS=3000`）由 `dev_table_expire()` 清槽（复探间隔 `APP_OFFLINE_PROBE_MS=2000`，3 s 内可救回一次）。
+- 已识别设备 8 s 重读一次 `/device` 当心跳（`APP_REST_POLL_MS`）；另有每 1.2 s 一次的轻量 TCP 80 判活（`APP_REST_ALIVE_MS`）专门抓拔线，2 次失败即判离线（`APP_DEV_OFFLINE_MISS=2`，约 2.5 s 判灰），离线超过 2.5 s（`APP_DEV_OFFLINE_TTL_MS=2500`）由 `dev_table_expire()` 清槽（复探间隔 `APP_OFFLINE_PROBE_MS=2000`，2.5 s 内可救回一次）。
 - 切换发现方式不依赖重启：`disc_apply_task` 独立任务完成网卡重配/落盘后调 `dev_rest_on_mode_change()`——清 IP Scan 60 s 判空缓存、置 20 s 宽限期（期间探测失败不写缓存），立刻整轮重扫；`net_eth_get_ip_info()/net_eth_has_dhcp_ip()` 在事件缓存未刷新时直接向 esp_netif 查当前 IPv4；DHCP 租约事件只调 `dev_rest_lease_kick()` 续宽限期（由 `probe_unknown` 直接识别），不再触发整 /24 重扫。
 - 升级期间（`fw_batch_busy()` / `ota_sched_busy()`）暂停扫描与心跳，避免和 OTA 抢 httpd。
 - **`query` 必须发布尔 `true`**（`{"query":1}` 真机会回 `result=-100`）。
@@ -530,8 +541,8 @@ I (xxx) dev_disc: 设备表：1 台
 I (xxx) dev_disc:   [0] 10.77.0.200 54:ee:75:a3:47:aa DG0431     ONLINE  model='P4-COLOR-4CH' hw=1.2 fw=1.0.3.12 4096KB
 ```
 
-拔掉设备后约 2–3 s（轻量 TCP 判活失败，`APP_DEV_OFFLINE_MISS=1`）出现 `设备离线：...`，
-之后每 3 s 复探一次（`APP_OFFLINE_PROBE_MS`）；判离线满 5 s
+拔掉设备后约 2.5–3 s（轻量 TCP 判活每 1.2 s 一次、连续失败 2 次，`APP_DEV_OFFLINE_MISS=2`）出现 `设备离线：...`，
+之后每 2 s 复探一次（`APP_OFFLINE_PROBE_MS`）；判离线满 2.5 s
 （`APP_DEV_OFFLINE_TTL_MS`）直接从设备表移除，设备页上不再显示这台 ——
 表只有 16 槽，挂着已关机的设备只会误导人。移除不影响复活：设备再上电时
 DHCP 租约 / mDNS / ANNOUNCE 都会让它重新进表；mDNS + Auto Scan 下快速探测
@@ -612,7 +623,7 @@ I (10342) app: link=UP 100M/full | ip=10.77.0.1 | dhcps=STARTED | lease=1 | heap
 | `APP_IDENTIFY_SLOW_MS` | 10000 | 未识别设备慢探间隔（PC/非 OTA 设备走这档） |
 | `APP_POLL_INTERVAL_MS` | 5000 | UDP 心跳间隔 |
 | `APP_REST_POLL_MS` | 8000 | REST `/device` 轮询间隔（OTA 期间整体挂起） |
-| `APP_REST_ALIVE_MS` | 2000 | 轻量 TCP 80 判活周期（拔线快速检测，不读 /device） |
+| `APP_REST_ALIVE_MS` | 1200 | 轻量 TCP 80 判活周期（拔线快速检测，不读 /device） |
 | `APP_REST_SCAN_MS` | 30000 | mDNS 完整扫描周期 |
 | `APP_DISC_MDNS_FAST_MS` / `APP_DISC_MDNS_FAST_TIMEOUT_MS` | 200 / 500 | mDNS 快速探测周期与短窗口（加速拔插后重新识别；500 ms 覆盖 Avahi/WAC Home 的共享记录随机延迟） |
 | `APP_REST_HTTP_TIMEOUT_MS` | 3000 | REST 单次请求超时 |
@@ -620,7 +631,7 @@ I (10342) app: link=UP 100M/full | ip=10.77.0.1 | dhcps=STARTED | lease=1 | heap
 | `APP_HTTP_SLOW_GRACE_MS` | 8000 | `/device` 超时（TCP 可达、HTTP 慢）后的宽限：期间 TCP 判活失败不判离线，避免慢设备反复掉线 |
 | `APP_DEV_OFFLINE_MISS` | 2 | 连续几次 REST/TCP 判活失败判离线 |
 | `APP_OFFLINE_PROBE_MS` | 2000 | 判离线后的降级复探间隔（复活通道） |
-| `APP_DEV_OFFLINE_TTL_MS` | 3000 | 判离线后移出设备表的超时（3 s，原先 4 s） |
+| `APP_DEV_OFFLINE_TTL_MS` | 2500 | 判离线后移出设备表的超时（2.5 s） |
 | `APP_SHELL_TASK_STACK` | 24576 | 串口任务栈（`tinfl_decompressor` 占 11 KB，必须给足） |
 
 OTA 相关的超时不在这个文件：发送单次读写超时在 `fw_ota.h` 的 `FW_OTA_HTTP_TIMEOUT_MS`，
@@ -712,7 +723,7 @@ fw_batch: 批次结束：成功 1，已最新 0，失败 0，取消 0（共 1）
    池里写 100~150（51 个地址）也不会让你同时挂 51 台。
    已在 `sdkconfig.defaults` 调到 16，需要更多就继续调大。
 
-## v1.4 已知边界
+## v1.5 已知边界
 
 这几个都是**有意的取舍**，不是待修 bug：
 

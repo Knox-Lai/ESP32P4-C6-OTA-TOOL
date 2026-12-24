@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -23,6 +24,19 @@ static const char *TAG = "fw_ota";
 static bool aborted(const fw_ota_req_t *r)
 {
     return (r->abort != NULL) && (*r->abort);
+}
+
+/* 用户取消时强制 RST 断开 TCP：普通 esp_http_client_close() 走温和 FIN，
+ * lwIP 会把 TCP 发送缓冲里已排入的字节继续发完再关，抓包/设备端看就是
+ * 「点了取消还在继续 POST」。SO_LINGER(1,0) 直接丢弃未发数据并发 RST，
+ * 设备端立刻收到连接复位、停止接收半包。 */
+static void force_reset_socket(esp_http_client_handle_t c)
+{
+    const int fd = esp_http_client_get_socket(c);
+    if (fd >= 0) {
+        struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+        (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    }
 }
 
 /* uint32（网络字节序，与 dev_entry_t.ip 同口径）→ "a.b.c.d" */
@@ -138,18 +152,12 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
     /* 三个头缺一不可，设备会按 Module 决定写到哪个分区，
      * 值不认识就直接 400 —— 宁可在这里被拒，也不要发到错的分区。
      *
-     * IOTM / SCM / DCM 是文档 §4.2 明确列出的值，真机验证过。
-     * DMX / ELV / PANEL 这三颗外挂模组：版本能从 `/batchOTA {"action":0}`
-     * 的 imageVersion（dmxVer / ELV_VER / panelVer）读到，但**升级用哪套头
-     * 还没在真机上确认** —— 文档里 /batchOTA action 1 把 dmx/panel/elv
-     * 都归在 "module": DCM 下面用 sub-type 区分，也就是说它们可能是
-     * `/updateImage` + Module=DCM + Subtype=N 而不是 Module=DMX。
-     * 现在先按 `Module: <名字>` 发，被拒会回 result 码，不会写错分区；
-     * 真机一旦确认，把这里换成分支即可。 */
-    /* Module 头：DMX / ELV / PANEL 都发 DCM（它们是 DCM 家族的芯片），
-     * 具体是哪一颗由 Address 头决定 —— 地址表见 fw_ota.h 的 FW_ADDR_*。
-     * 外接灯具（FW_MOD_DCM）的地址由调用方从 /fixture 里选，走 req->address。
-     * 产品配置可以通过 req->ota_hdr 覆盖（不同产品的模块映射见 prod_cfg）。 */
+     * 报文里只有 IOTM / SCM / DCM 三种 Module 值（文档 §4.2，真机验证过）：
+     * WAC Home 的 HOST（sls_gateway_host）走 Module=SCM，不是 "HOST"；
+     * DMX / ELV / PANEL 都发 DCM，具体哪一颗由 Address 头决定：
+     * ColorScaping 用 fw_ota.h 里的固定 FW_ADDR_*，Ventrix 的 DMX 用
+     * /dmx action 6 现场读到的动态地址。产品配置可通过 req->ota_hdr 覆盖
+     * （不同产品的模块映射见 prod_cfg.c）。 */
     const char *hdr_mod = (req->ota_hdr != NULL) ? req->ota_hdr
                                                  : fw_module_ota_header(req->module);
     if (hdr_mod == NULL || hdr_mod[0] == '\0') {
@@ -162,8 +170,12 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
         res->err = FW_OTA_ERR_ARG;
         return ESP_ERR_INVALID_ARG;
     }
+    /* 地址优先用调用方显式给的值：外接灯具走 req->address，Ventrix 的 DMX
+     * 地址不固定（由 /dmx action 6 现场读到后经 ota_plan 传下来）；
+     * 调用方没给时才回退到 fw_module_ota_addr() 的产品默认固定地址
+     * （ColorScaping 的 DMX/ELV/PANEL 就走这套）。 */
     uint32_t    addr    = fw_module_ota_addr(req->module);
-    if (req->module == FW_MOD_DCM) {
+    if (req->address != 0) {
         addr = req->address;
     }
 
@@ -184,6 +196,13 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
                  hdr_mod, (unsigned)(res->total / 1024u), url);
     }
 
+    if (aborted(req)) {
+        esp_http_client_cleanup(c);
+        fclose(f);
+        res->err = FW_OTA_ERR_ABORT;
+        return ESP_FAIL;
+    }
+
     esp_err_t err = esp_http_client_open(c, (int)res->total);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "%s 连接失败：%s", ipstr, esp_err_to_name(err));
@@ -193,8 +212,15 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
         return err;
     }
 
-    /* ---- 发送镜像：一次 fopen 流式读完，不在内存里缓存整包 ---- */
-    uint8_t *buf = malloc(FW_OTA_CHUNK);
+    /* ---- 发送镜像：一次 fopen 流式读完，不在内存里缓存整包 ----
+     * 8 KB/路 × 4 路并发 = 32 KB 常驻内部 RAM 的峰值。这里只是 fread 的
+     * 目的地 + esp_http_client_write 的源（lwIP 会自己拷进 pbuf），
+     * 既不喂 DMA 也不直接给 spi_flash，放 PSRAM 不影响正确性。 */
+    uint8_t *buf = heap_caps_malloc(FW_OTA_CHUNK,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = malloc(FW_OTA_CHUNK);
+    }
     if (buf == NULL) {
         esp_http_client_close(c);
         esp_http_client_cleanup(c);
@@ -224,23 +250,34 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
             break;
         }
 
-        int off = 0;
-        while ((uint32_t)off < want) {
-            int w = esp_http_client_write(c, (const char *)buf + off, (int)(want - (uint32_t)off));
+        /* 按 FW_OTA_CHUNK 整块写（不拆小包）：设备端 SCM 的 OTA 接收对
+         * 1 KB 连续小包会卡死，见 fw_ota.h 的 FW_OTA_ABORT_CHUNK 说明。
+         * 每块前后都查取消，取消时由 force_reset_socket() 立即 RST 断连。 */
+        uint32_t off = 0;
+        while (off < want) {
+            if (aborted(req)) {
+                fail = FW_OTA_ERR_ABORT;
+                break;
+            }
+            uint32_t step = want - off;
+            if (step > FW_OTA_ABORT_CHUNK) {
+                step = FW_OTA_ABORT_CHUNK;
+            }
+            int w = esp_http_client_write(c, (const char *)buf + off, (int)step);
             if (w <= 0) {
                 ESP_LOGE(TAG, "%s 写入中断（已发 %u/%u B）", ipstr,
                          (unsigned)sent, (unsigned)res->total);
                 fail = FW_OTA_ERR_CONNECT;
                 break;
             }
-            off += w;
+            off += (uint32_t)w;
+            sent += (uint32_t)w;
+            res->sent = sent;
         }
         if (fail != FW_OTA_OK) {
             break;
         }
 
-        sent += want;
-        res->sent = sent;
         if (req->prog != NULL) {
             req->prog(req->ud, sent, res->total);
         }
@@ -251,27 +288,51 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
 
     if (fail != FW_OTA_OK) {
         /* 中断 / 读盘失败都要把连接拆掉：半包留在设备那头，
-         * 让它按自己的超时收尾，我们这边不再等响应。 */
+         * 让它按自己的超时收尾，我们这边不再等响应。
+         * 用户取消额外强制 RST，防止内核继续把发送缓冲里的残余字节 POST 出去。 */
+        if (fail == FW_OTA_ERR_ABORT) {
+            force_reset_socket(c);
+        }
         esp_http_client_close(c);
         esp_http_client_cleanup(c);
         res->err = fail;
         res->ms  = (uint32_t)((esp_timer_get_time() / 1000) - t0);
-        ESP_LOGW(TAG, "中止：%s（已发 %u/%u B）", fw_ota_err_str(fail),
-                 (unsigned)sent, (unsigned)res->total);
+        ESP_LOGW(TAG, "中止：%s（已发 %u/%u B）%s", fw_ota_err_str(fail),
+                 (unsigned)sent, (unsigned)res->total,
+                 fail == FW_OTA_ERR_ABORT ? "，已强制断开连接" : "");
         return ESP_FAIL;
     }
 
     /* ---- 读响应 ---- */
     /* 从这里开始是"设备在写 flash、准备重启"，跟发镜像的节奏完全不同：
      * 发的时候慢是设备在给目标芯片限速，回的时候慢是它在擦写/复位。
-     * 单独放宽到 FW_OTA_RESP_TIMEOUT_MS（timeout_ms 是每次 transport 读写现取的，
-     * 发完再改对后续 read/fetch_headers 立刻生效）。 */
-    (void)esp_http_client_set_timeout_ms(c, FW_OTA_RESP_TIMEOUT_MS);
+     * 三款设备所有模块统一等 FW_OTA_RESP_TIMEOUT_MS（120 s）拿真实 result
+     * 再往下发下一颗：ELV/DMX/PANEL 这类 DCM 外挂也会回 result=0，只是慢
+     * （2026-12-24 现场 ELV 21 KB 70.5 s 才回），不能按模块分短窗口提前走。
+     * timeout_ms 是每次 transport 读写现取的，发完再改对后续
+     * read/fetch_headers 立刻生效。 */
+    if (aborted(req)) {
+        force_reset_socket(c);
+        esp_http_client_close(c);
+        esp_http_client_cleanup(c);
+        res->err = FW_OTA_ERR_ABORT;
+        res->ms  = (uint32_t)((esp_timer_get_time() / 1000) - t0);
+        ESP_LOGW(TAG, "中止：用户取消（已发 %u/%u B，已强制断开连接）",
+                 (unsigned)sent, (unsigned)res->total);
+        return ESP_FAIL;
+    }
+
+    const uint32_t resp_timeout = FW_OTA_RESP_TIMEOUT_MS;
+    (void)esp_http_client_set_timeout_ms(c, resp_timeout);
     int hdr = esp_http_client_fetch_headers(c);
     if (hdr < 0) {
         esp_http_client_close(c);
         esp_http_client_cleanup(c);
         res->err = FW_OTA_ERR_TIMEOUT;
+        res->ms  = (uint32_t)((esp_timer_get_time() / 1000) - t0);
+        ESP_LOGW(TAG, "%s 等响应超时（%u s，已发完 %u/%u KB），未收到 result，转复核确认",
+                 ipstr, (unsigned)(resp_timeout / 1000u),
+                 (unsigned)(res->sent / 1024u), (unsigned)(res->total / 1024u));
         return ESP_FAIL;
     }
     res->http_status = esp_http_client_get_status_code(c);
@@ -279,6 +340,16 @@ esp_err_t fw_ota_run(const fw_ota_req_t *req, fw_ota_res_t *res)
     char body[FW_OTA_RESP_MAX];
     int  off = 0;
     while (off < (int)sizeof(body) - 1) {
+        if (aborted(req)) {
+            force_reset_socket(c);
+            esp_http_client_close(c);
+            esp_http_client_cleanup(c);
+            res->err = FW_OTA_ERR_ABORT;
+            res->ms  = (uint32_t)((esp_timer_get_time() / 1000) - t0);
+            ESP_LOGW(TAG, "中止：用户取消（已发 %u/%u B，已强制断开连接）",
+                     (unsigned)sent, (unsigned)res->total);
+            return ESP_FAIL;
+        }
         int n = esp_http_client_read(c, body + off, (int)sizeof(body) - 1 - off);
         if (n <= 0) {
             break;

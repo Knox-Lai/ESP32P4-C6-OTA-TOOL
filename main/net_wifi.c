@@ -33,6 +33,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "esp_attr.h"      /* EXT_RAM_BSS_ATTR：扫描/已保存网络缓存放 PSRAM */
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -173,8 +174,8 @@ static volatile bool   s_retry_stop = false;
 /* 连过的网络（SSID + 密码）。下标越小越旧，满了淘汰 [0]。
  * 只有 wifi 任务 / 串口命令 / UI 的一次性任务会改它，且都在 NVS 写之前，
  * 读方（列表标记）只做 strncmp，不需要额外加锁。 */
-static char s_sv_ssid[NET_WIFI_SAVED_MAX][NET_WIFI_SSID_MAX];
-static char s_sv_pass[NET_WIFI_SAVED_MAX][NET_WIFI_PASS_MAX];
+EXT_RAM_BSS_ATTR static char s_sv_ssid[NET_WIFI_SAVED_MAX][NET_WIFI_SSID_MAX];
+EXT_RAM_BSS_ATTR static char s_sv_pass[NET_WIFI_SAVED_MAX][NET_WIFI_PASS_MAX];
 static int  s_sv_n     = 0;
 static bool s_sv_dirty = false;     /* 表变过才写 NVS，避免每次开机都擦写 */
 
@@ -185,7 +186,7 @@ static net_wifi_cb_t  s_cb    = NULL;
  * 两边都是整型赋值/整块 memcpy，条目最多 SCAN_MAX 条，不加锁也不会读到半条记录；
  * 唯一要防的是"写到一半被读"，发布顺序固定为"先填 s_aps 再写 s_ap_n"，
  * 读方先拿 s_ap_n 再 memcpy，最多读到上一代完整结果，不会越界。 */
-static net_wifi_ap_t s_aps[SCAN_MAX];
+EXT_RAM_BSS_ATTR static net_wifi_ap_t s_aps[SCAN_MAX];
 static volatile int  s_ap_n     = 0;
 static volatile bool s_scanning = false;
 /* 本轮扫描的 SCAN_DONE 是否已经处理过。

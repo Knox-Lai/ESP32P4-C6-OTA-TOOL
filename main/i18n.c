@@ -102,6 +102,8 @@ static const char *const k_str[][2] = {
 /* I_PSRAM           */ { "PSRAM",                                    "PSRAM" },
 /* I_PSRAM_FMT       */ { "used %u MB / %u MB",                       "已用 %u MB / 共 %u MB" },
 /* I_FLASH           */ { "FLASH",                                    "闪存容量" },
+/* I_SDCARD          */ { "TF CARD",                                  "TF 卡" },
+/* I_SDCARD_FMT      */ { "used %u.%u / %u.%u GB",                   "已用 %u.%u / 共 %u.%u GB" },
 /* I_MIN_HEAP        */ { "LOWEST FREE RAM",                          "历史最低空闲" },
 /* I_UPTIME          */ { "UPTIME",                                   "运行时间" },
 /* I_DEVICES         */ { "DEVICES",                                  "设备数" },
@@ -382,6 +384,40 @@ static const char *const k_str[][2] = {
 /* FW_CHK_RUNNING    */ { "Checking...",                               "检查中…" },
 /* FW_CHK_AVAIL_FMT  */ { "%d update(s) available",                    "有 %d 个可更新" },
 /* FW_CHK_LATEST     */ { "Up to date",                                "已是最新" },
+
+/* 升级页：左下角正在推送的固件 + 升级中返回/取消的二次确认 */
+/* U_PUSH_FMT        */ { "Pushing %s %d%%  %s",                        "正在推送 %s %d%% · %s" },  /* %s=固件文件名 %d=百分比 %s=设备名 */
+/* U_CANCEL_TITLE    */ { "Cancel upgrade?",                            "取消升级？" },
+/* U_CANCEL_MSG      */ { "Upgrade in progress. Cancelling will stop the current task.",
+                                                                        "正在升级中，取消会中断当前任务。" },
+/* U_KEEP_UPG        */ { "Keep upgrading",                             "继续升级" },
+/* U_CANCEL_UPG      */ { "Cancel upgrade",                             "取消升级" },
+
+/* 设置 → 文件（特殊版本模式下的 TF 卡目录浏览器） */
+/* SET_FILES         */ { "Files",                                      "文件" },
+/* FL_PARENT         */ { "..",                                         ".." },
+/* FL_UPPER          */ { "UP",                                         "上层" },
+/* FL_EMPTY          */ { "Empty folder",                               "空目录" },
+/* FL_NO_SD          */ { "No TF card detected",                        "未检测到 TF 卡" },
+/* FL_HINT           */ { "Read-only browsing. Card files are not modified.",
+                                                                        "只读浏览，不改动卡上文件" },
+/* FL_COUNT_FMT      */ { "%d items",                                   "%d 项" },
+
+/* 设置 → 时区 */
+/* SET_TIMEZONE      */ { "TIME ZONE",                                  "时区" },
+/* TZ_HINT           */ { "Takes effect at once; saved to RTC and NVS.",
+                                                                        "切换后立即生效，并保存到 RTC" },
+
+/* 切换到特殊版本时的四条须知确认框 */
+/* MODE_SPECIAL_TITLE */ { "Switch to Special version?",                "切换到特殊版本？" },
+/* MODE_SPECIAL_TIP1  */ { "1. Upgrade allowed regardless of version in Special mode",
+                                                                        "1. 特殊版本下不论版本高低都可以进行升级" },
+/* MODE_SPECIAL_TIP2  */ { "2. Firmware comes from the special folder on the SD card",
+                                                                        "2. 切换为 special，固件将来自 SD 卡的 special 目录" },
+/* MODE_SPECIAL_TIP3  */ { "3. Put only one firmware file in each module folder",
+                                                                        "3. 对应模块的文件夹下只能放一个固件" },
+/* MODE_SPECIAL_TIP4  */ { "4. In Special mode, view SD card files under Files",
+                                                                        "4. 切换到 special 版本，可在文件下查看 SD 卡文件" },
 };
 /* clang-format on */
 

@@ -14,19 +14,18 @@ static const char *TAG = "disc_cfg";
 
 #define DISC_NS       "disc"
 #define DISC_KEY_MODE "mode"
-#define DISC_KEY_AUTO "auto"
 #define DISC_KEY_IP   "ip"
 
 #define DISC_ADDR_MAX 16
 
 static volatile uint8_t s_mode = DISC_MODE_MDNS;
-static volatile uint8_t s_auto = 1;
+/* 自动扫描恒定开启：设置页的开关已去掉，不再存 NVS、也不再读旧值。
+ * 发现完全交给后台（周期重扫 + 快速探测），扫描按钮也已从设备页移除。 */
 static char s_ipscan_addr[DISC_ADDR_MAX];      /* 默认 DISC_IPSCAN_ADDR_DEFAULT */
 
 void disc_cfg_init(void)
 {
     s_mode = DISC_MODE_MDNS;
-    s_auto = 1;
     memcpy(s_ipscan_addr, DISC_IPSCAN_ADDR_DEFAULT, sizeof(DISC_IPSCAN_ADDR_DEFAULT));
 
     nvs_handle_t h;
@@ -38,9 +37,6 @@ void disc_cfg_init(void)
     uint8_t v = 0;
     if (nvs_get_u8(h, DISC_KEY_MODE, &v) == ESP_OK && v < DISC_MODE_MAX) {
         s_mode = v;
-    }
-    if (nvs_get_u8(h, DISC_KEY_AUTO, &v) == ESP_OK) {
-        s_auto = v ? 1 : 0;
     }
     char ip[DISC_ADDR_MAX] = {0};
     size_t ip_len = sizeof(ip);
@@ -56,8 +52,8 @@ void disc_cfg_init(void)
     }
     nvs_close(h);
 
-    ESP_LOGI(TAG, "发现配置：mode=%s auto=%s ipscan=%s",
-             disc_cfg_mode_str((disc_mode_t)s_mode), s_auto ? "on" : "off",
+    ESP_LOGI(TAG, "发现配置：mode=%s auto=on ipscan=%s",
+             disc_cfg_mode_str((disc_mode_t)s_mode),
              s_ipscan_addr[0] ? s_ipscan_addr : "auto");
 }
 
@@ -69,7 +65,7 @@ disc_mode_t disc_cfg_mode(void)
 
 bool disc_cfg_auto_scan(void)
 {
-    return s_auto != 0;
+    return true;   /* 恒定开启：设置页开关已去掉 */
 }
 
 void disc_cfg_set_mode_mem(disc_mode_t mode)
@@ -81,7 +77,7 @@ void disc_cfg_set_mode_mem(disc_mode_t mode)
 
 void disc_cfg_set_auto_mem(bool on)
 {
-    s_auto = on ? 1 : 0;
+    (void)on;   /* 保留接口兼容：自动扫描已恒定开启，设置页开关已移除 */
 }
 
 esp_err_t disc_cfg_save(void)
@@ -94,9 +90,6 @@ esp_err_t disc_cfg_save(void)
     }
 
     err = nvs_set_u8(h, DISC_KEY_MODE, (uint8_t)disc_cfg_mode());
-    if (err == ESP_OK) {
-        err = nvs_set_u8(h, DISC_KEY_AUTO, disc_cfg_auto_scan() ? 1 : 0);
-    }
     if (err == ESP_OK) {
         err = nvs_set_str(h, DISC_KEY_IP, s_ipscan_addr);
     }

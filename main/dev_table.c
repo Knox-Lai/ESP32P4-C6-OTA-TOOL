@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "esp_attr.h"      /* EXT_RAM_BSS_ATTR：设备表放 PSRAM */
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -16,7 +17,7 @@
 
 static const char *TAG = "dev_table";
 
-static dev_entry_t s_table[APP_DEV_MAX];
+EXT_RAM_BSS_ATTR static dev_entry_t s_table[APP_DEV_MAX];
 static SemaphoreHandle_t s_lock = NULL;
 static volatile uint32_t s_gen = 1;
 
@@ -277,6 +278,32 @@ int dev_table_offline_count(void)
     return n;
 }
 
+void dev_table_stable_id(const dev_entry_t *e, uint8_t out[6])
+{
+    if (out == NULL) {
+        return;
+    }
+    memset(out, 0, 6);
+    if (e == NULL) {
+        return;
+    }
+    static const uint8_t zero_tail[DEV_UID_LEN - 6] = {0};
+    static const uint8_t zero6[6] = {0};
+    if (e->identified &&
+        memcmp(e->id.uid + 6, zero_tail, sizeof(zero_tail)) == 0 &&
+        memcmp(e->id.uid, zero6, 6) != 0) {
+        memcpy(out, e->id.uid, 6);       /* REST：staMac 在 uid 前 6 字节 */
+        return;
+    }
+    if (memcmp(e->mac, zero6, 6) != 0) {
+        memcpy(out, e->mac, 6);
+        return;
+    }
+    if (e->identified) {
+        memcpy(out, e->id.uid, 6);
+    }
+}
+
 dev_entry_t *dev_table_find_mac(const uint8_t mac[6])
 {
     lock();
@@ -299,6 +326,37 @@ dev_entry_t *dev_table_find_uid(const uint8_t uid[DEV_UID_LEN])
     dev_entry_t *e = find_uid_locked(uid);
     unlock();
     return e;
+}
+
+dev_entry_t *dev_table_find_stable_id(const uint8_t sid[6])
+{
+    static const uint8_t zero[6] = {0};
+    if (sid == NULL || memcmp(sid, zero, 6) == 0) {
+        return NULL;
+    }
+    lock();
+    dev_entry_t *found = NULL;
+    for (int i = 0; i < APP_DEV_MAX; i++) {
+        dev_entry_t *e = &s_table[i];
+        if (!e->used) {
+            continue;
+        }
+        uint8_t this_sid[6];
+        dev_table_stable_id(e, this_sid);
+        if (memcmp(this_sid, sid, 6) == 0) {
+            /* 设备重启换 IP 时，旧 IP 条目可能还没过期，表里会同时有两条
+             * 同身份记录。优先取在线且 last_seen 最新的那条，避免复核追到
+             * 已经不通的旧地址（2026-12-23 WAC Home 现场复现）。 */
+            if (found == NULL ||
+                (e->online && !found->online) ||
+                (e->online == found->online &&
+                 e->last_seen_ms > found->last_seen_ms)) {
+                found = e;
+            }
+        }
+    }
+    unlock();
+    return found;
 }
 
 dev_entry_t *dev_table_upsert_lease(const uint8_t mac[6], uint32_t ip_net, const char *hostname)
@@ -522,6 +580,9 @@ void dev_table_apply_mod_ver(dev_entry_t *e, const dev_mod_ver_t *v)
         strncpy(e->mod_panel, v->panel, sizeof(e->mod_panel) - 1);
         e->mod_panel[sizeof(e->mod_panel) - 1] = '\0';
     }
+    if (v->dmx_addr != 0) {
+        e->dmx_addr = v->dmx_addr;
+    }
     s_gen++;
     unlock();
 }
@@ -575,6 +636,7 @@ void dev_table_invalidate_mod_ver(dev_entry_t *e)
     e->mod_dmx[0]   = '\0';
     e->mod_elv[0]   = '\0';
     e->mod_panel[0] = '\0';
+    e->dmx_addr     = 0;
     unlock();
 }
 
@@ -706,7 +768,7 @@ int dev_table_expire(uint32_t now_ms)
 
 /* ---- 快照排序：产品分组 → IPv4 地址升序 ---------------------------- */
 /*
- * 分组顺序与 prod_cfg.c 的产品表一致：ColorScaping → WAC Home → Ventrix，
+ * 分组顺序：ColorScaping → Ventrix → WAC Home，
  * 未识别条目（以及白名单外型号）排最后。组内按 IP 的 a.b.c.d 数值升序。
  * 只在快照里排，不动 s_table 槽位：设备表的查找/复用逻辑全按槽位，
  * 排序放到表里会打乱 alloc 回收等行为的稳定预期。
@@ -718,8 +780,8 @@ static int entry_rank(const dev_entry_t *e)
     }
     switch (e->model_id) {
     case FW_MODEL_CS_XFMR: return 0;   /* ColorScaping */
-    case FW_MODEL_WAC_GW:  return 1;   /* WAC Home */
-    case FW_MODEL_VENTRIX: return 2;   /* Ventrix */
+    case FW_MODEL_VENTRIX: return 1;   /* Ventrix */
+    case FW_MODEL_WAC_GW:  return 2;   /* WAC Home */
     default:               return 3;   /* UNKNOWN / 白名单外型号 */
     }
 }

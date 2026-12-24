@@ -1,6 +1,6 @@
 @font-face {
   font-family: "iconfont"; /* Project id  */
-  src: url('iconfont.ttf?t=1797556784843') format('truetype');
+  src: url('iconfont.ttf?t=1798007897052') format('truetype');
 }
 
 .iconfont {
@@ -103,6 +103,10 @@
   content: "\e612";
 }
 
+.icon-shiquguanli:before {
+  content: "\e501";
+}
+
 .icon-setting:before {
   content: "\e6f0";
 }
@@ -113,6 +117,10 @@
 
 .icon-DHCP:before {
   content: "\e694";
+}
+
+.icon-shuaxin:before {
+  content: "\e655";
 }
 
 .icon-faxianshebei:before {

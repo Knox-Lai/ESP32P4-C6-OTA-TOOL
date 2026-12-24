@@ -77,7 +77,7 @@
 /* 连续多少次无应答判离线。
  * 单次 TCP 判活受 IP Scan 扫描后 ARP 表抖动、设备 httpd 忙/会话回收影响，
  * 取 1 次会在设备刚被识别后立刻判离线；取 2 次即可压掉偶发失败，同时配合
- * 2 s 判活节拍约 4 s 判灰，比原来 3 次×3 s 快一截。 */
+ * 1.2 s 判活节拍约 2.4~3 s 判灰，比原来 3 次×3 s 快一截。 */
 #define APP_DEV_OFFLINE_MISS        2
 
 /* ---------------- 发现通道选择 ----------------
@@ -129,9 +129,10 @@
 #define APP_REST_POLL_MS            8000
 
 /* 轻量在线判活周期：只对已识别设备做 TCP 80 判活，不读 /device。
- * 2 s 一拍 + APP_DEV_OFFLINE_MISS=2 → 约 4 s 判灰；判活成功会清零 miss，
- * 偶发一次失败不会再被累加放大。已离线设备按 APP_OFFLINE_PROBE_MS 复探。 */
-#define APP_REST_ALIVE_MS           2000
+ * 1.2 s 一拍 + APP_DEV_OFFLINE_MISS=2 → 约 2.4~3 s 判灰（原来 2 s 一拍约 4 s）；
+ * 判活成功会清零 miss，偶发一次失败不会再被累加放大。已离线设备按
+ * APP_OFFLINE_PROBE_MS 复探。 */
+#define APP_REST_ALIVE_MS           1200
 
 /* 兜底直探（mDNS 收不到组播时，如 WiFi/C6 路径、交换机 IGMP snooping）：
  * 对表内"有 IP 但未识别"的槽直接 POST /device，只试 80 端口。
@@ -170,7 +171,7 @@
 /* 判离线后的复探间隔：留一条"复活"通道，设备重新上电/恢复后能自己回到 ONLINE。
  *
  * 与 APP_REST_ALIVE_MS / APP_DEV_OFFLINE_TTL_MS 配合：判离线后 2 s 复探一次，
- * 3 s TTL 内还有 1 次机会，短暂 HTTP 繁忙/ARP 抖动恢复后可直接救回来。 */
+ * 2.5 s TTL 内还有 1 次机会，短暂 HTTP 繁忙/ARP 抖动恢复后可直接救回来。 */
 #define APP_OFFLINE_PROBE_MS        2000
 
 /* 判离线后多久从设备表里删掉。
@@ -179,14 +180,14 @@
  * 出现在设备页上 —— 用户看到的是一台早就拔了电的设备，还占掉了新设备的名额。
  * 删掉不影响复活：设备再上电时 DHCP 租约 / mDNS / 兜底直探都会让它重新进表。
  *
- * 留 3 s 补救窗口（判灰后 APP_OFFLINE_PROBE_MS 2 s 复探一次，可救回一次），
+ * 留 2.5 s 补救窗口（判灰后 APP_OFFLINE_PROBE_MS 2 s 复探一次，可救回一次），
  * 既不会再像 600 ms 那样把短暂抖动放大成上下线，也不会让拔掉的设备在列表里
- * 挂太久：离线约 4 s 判灰、再过 3 s 移出。时钟从**判离线那一刻**起算
+ * 挂太久：离线约 2.5~3 s 判灰、再过 2.5 s 移出。时钟从**判离线那一刻**起算
  * （dev_entry_t.offline_since_ms），不是最后一次应答。
  *
- * 代价：设备断线后约 7 s 从列表消失；本工具发起的升级不受影响：
+ * 代价：设备断线后约 5 s 从列表消失；本工具发起的升级不受影响：
  * ota_busy 期间跳过了心跳，不会判离线。 */
-#define APP_DEV_OFFLINE_TTL_MS      3000u
+#define APP_DEV_OFFLINE_TTL_MS      1500u
 
 /* ---------------- 固件升级 ---------------- */
 /* 走 IoT_Interface 文档的 Basic OTA：POST http://<ip>/ota，

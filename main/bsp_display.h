@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "driver/i2c_master.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,6 +42,15 @@ extern "C" {
 /* DSI PHY 的内部 LDO 通道与电压 */
 #define BSP_DSI_LDO_CHAN        3
 #define BSP_DSI_LDO_MV          2500
+
+/**
+ * @brief 创建/取得 I2C0 主总线（GPIO7/8），供触摸与 RTC 共用。
+ *
+ * 必须在 sys_clock_init() 之前调用：RTC 要从总线上读时间做系统时钟初值，
+ * 而显示初始化排在启动流程后面。重复调用只会返回同一个句柄。
+ * 触摸初始化也会调它，保证两条外设共用一条总线、不重复创建。
+ */
+i2c_master_bus_handle_t bsp_i2c_bus_init(void);
 
 /* GT911 上报的原始坐标范围。BSP 注释里写明这块屏的 GT911 固件配的是 800x480，
  * 需要线性映射到 1024x600，否则右下角一大片区域点不到。

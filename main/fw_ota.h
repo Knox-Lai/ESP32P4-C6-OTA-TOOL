@@ -29,25 +29,38 @@ extern "C" {
 #define FW_OTA_PORT          80
 #define FW_OTA_HTTP_TIMEOUT_MS  20000   /* 单次读写超时；大文件靠连续写，不是靠调大它 */
 /* 发完之后等设备回 200 的单独上限（用 esp_http_client_set_timeout_ms 在发完那一刻切换）。
- * 为什么不能和上面共用一个值：DCM 那一路（Module=DCM + Address）设备要先把镜像写进
- * 目标芯片才回响应，17 KB 实测能拖到 20 s 以上；用 20 s 会把"正在写 flash"误判成失败。
- * 也不能无限等：设备收完直接重启的话根本不会回话，最后还是要靠回读确认兜底。 */
-#define FW_OTA_RESP_TIMEOUT_MS  30000
-#define FW_OTA_CHUNK         8192       /* 读盘/发送块大小，也是进度回调的粒度 */
+ * 三款设备（ColorScaping / Ventrix / WAC Home）的每一颗模块都统一等真实 result
+ * 再往下发下一颗，不按模块分短长窗口：2026-12-24 现场实测 DCM 外挂 ELV 21 KB
+ * 要 70.5 s 才回 {"result":"0"}，SCM 59.7 s、IOTM 12.5~107.6 s、HOST 111.9 s，
+ * 旧 60 s 上限对 ELV 已经很紧。放宽到 120 s（仍小于 WAC Home 复核总预算 360 s），
+ * 覆盖所有模块；若设备确实重启不回话，到点后仍走"发完无响应 → 复核确认"兜底，
+ * 不算发送失败。 */
+#define FW_OTA_RESP_TIMEOUT_MS  120000
+/* 兼容别名：慢响应模块也用同一上限（IOTM / HOST / SCM / DCM 家族全等真实 result）。 */
+#define FW_OTA_RESP_TIMEOUT_SLOW_MS  FW_OTA_RESP_TIMEOUT_MS
+#define FW_OTA_CHUNK         8192       /* 读盘块大小，也是进度回调的粒度 */
+/* 取消检查粒度：每次 esp_http_client_write 最多写这么多字节。
+ * 必须保持与 FW_OTA_CHUNK 一致（整块一次写）：2026-12-23 实测把发送拆成
+ * 1 KB 子块后，WAC ColorScaping 的 SCM 升级在累计 9216 B 处 TCP 发送窗口
+ * 卡死 20 s（transport_base: Poll timeout，errno=EINPROGRESS）导致失败，
+ * 恢复 8 KB 整块写入后正常。取消的即时性改由发送各阶段 abort 检查 +
+ * 取消时 SO_LINGER(1,0) 强制 RST 断连保证，不能靠拆小 TCP 写块换取。 */
+#define FW_OTA_ABORT_CHUNK   FW_OTA_CHUNK
 #define FW_OTA_RESP_MAX      512        /* result 响应体上限，正常只有几十字节 */
 
-/* 三颗外挂芯片在设备端 RS485 总线上的固定地址（现场实测值，2026-12-09 确认）。
+/* ColorScaping 三颗外挂芯片在设备端 RS485 总线上的固定升级地址（实测 2026-12-09）。
  * 升级时 Module 头都是 DCM，只有 Address 不同。
  *
  * 注意这两套地址**不能混用**：
- *   - 这里的是**升级**用的，放在 `Address` 头里；
+ *   - 这里的是 ColorScaping **升级**用的，放在 `Address` 头里；
  *   - **读版本**走另一套入口，不用地址表：
  *       ELV / PANEL → POST /fixture {"action":3,"addr":<这里对应值>}
  *       DMX         → POST /dmx     {"action":6}          （不带地址）
  *     见 dev_rest_probe_controller_ver()。
  *
- * 如果以后不同批次的控制器地址会变，就把这三个常量改成从 /fixture 或配置读。 */
-#define FW_ADDR_DMX          117741713u     /* 0x07049891 */
+ * Ventrix 的 DMX 地址**不固定**：由 /dmx action 6 读出（dev_entry_t.dmx_addr），
+ * 经 fw_ota_req_t.address 覆盖这里的默认值；ColorScaping 保持固定 FW_ADDR_DMX。 */
+#define FW_ADDR_DMX          117741713u     /* 0x07049891（仅 ColorScaping） */
 #define FW_ADDR_ELV          167772157u     /* 0x09FFFFFD */
 #define FW_ADDR_PANEL        134217729u     /* 0x08000001 */
 
@@ -66,7 +79,8 @@ extern "C" {
  * 版本则从 `/batchOTA {"action":0}` 的 imageVersion 里读。
  *
  * 所以这个枚举表达的是"要升哪颗芯片"（UI 与挑包用），不是报文里的 Module 值：
- * 想拿 header 值用 fw_module_ota_header()，想拿地址用 fw_module_ota_addr()。
+ * 想拿 header 值用 fw_module_ota_header()（产品配置可用 req->ota_hdr 覆盖），
+ * 想拿地址用 fw_module_ota_addr()（req->address 非 0 时覆盖，供 Ventrix 动态 DMX 用）。
  */
 typedef enum {
     FW_MOD_IOTM  = 0,
@@ -114,7 +128,8 @@ typedef void (*fw_ota_prog_cb_t)(void *ud, uint32_t sent, uint32_t total);
 typedef struct {
     uint32_t         ip;        /* 网络字节序，与 dev_entry_t.ip 同一口径 */
     fw_module_t      module;
-    uint32_t         address;   /* 仅 DCM 使用；其他模块忽略 */
+    uint32_t         address;   /* 显式指定 Address 头（非 0 时覆盖产品默认地址）；
+                                 * 外接灯具、以及 Ventrix 动态 DMX 地址走这里 */
     /**
      * 产品配置给出的 Module 头覆盖值（prod_mod_t.ota_hdr）；NULL = 按
      * fw_module_ota_header(module) 推。三款产品的模块映射不同，由 ota_plan

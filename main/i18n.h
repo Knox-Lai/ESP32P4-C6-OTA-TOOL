@@ -113,6 +113,8 @@ typedef enum {
     I_PSRAM,
     I_PSRAM_FMT,          /* "已用 %u MB / 共 %u MB"：与 INTERNAL RAM 同为已用口径 */
     I_FLASH,              /* 本机 SPI Flash 容量 */
+    I_SDCARD,             /* TF(microSD) 卡容量行标签 */
+    I_SDCARD_FMT,         /* "used %u.%u / %u.%u GB"：已用 / 共，GB 保留一位小数 */
     I_MIN_HEAP,
     I_UPTIME,
     I_DEVICES,
@@ -409,6 +411,35 @@ typedef enum {
     FW_CHK_AVAIL_FMT,     /* "有 %d 个可更新" */
     FW_CHK_LATEST,        /* "已是最新" */
 
+    /* 升级页：左下角正在推送的固件 + 升级中返回/取消的二次确认（追加在末尾） */
+    U_PUSH_FMT,           /* "正在推送 %s %d%% · %s"（固件文件名、百分比、设备名） */
+    U_CANCEL_TITLE,       /* "取消升级？" */
+    U_CANCEL_MSG,         /* "正在升级中，取消会中断当前任务。" */
+    U_KEEP_UPG,           /* "继续升级"（确认框左键） */
+    U_CANCEL_UPG,         /* "取消升级"（确认框右键） */
+
+    /* 设置 → 文件（特殊版本模式下的 TF 卡目录浏览器，追加在末尾避免枚举移位）。
+     * 只用现有字库里已有的汉字：文件 / 目录 / 上层 / 空 / 未检测到 / 只读 等。 */
+    SET_FILES,            /* 设置页行标题 / 子页标题："文件" */
+    FL_PARENT,            /* ".."（返回上一层） */
+    FL_UPPER,             /* "上层" 徽标（列表首行） */
+    FL_EMPTY,             /* "空目录" */
+    FL_NO_SD,             /* "未检测到 TF 卡" */
+    FL_HINT,              /* 子页说明："只读浏览，不改动卡上文件" */
+    FL_COUNT_FMT,         /* "%d 项" */
+
+    /* 设置 → 时区（追加在末尾避免枚举移位）。显示名 "UTC+8" 等是 ASCII，
+     * 只用现有字库里已有的汉字：时区 / 选择 / 本机 / 立即生效 等。 */
+    SET_TIMEZONE,         /* 设置页行标题 / 子页标题："时区" */
+    TZ_HINT,              /* 子页说明：切换后立即写回 RTC 并保存 */
+
+    /* 切换到特殊版本时的四条须知确认框（追加在末尾避免枚举移位） */
+    MODE_SPECIAL_TITLE,   /* "切换到特殊版本？" */
+    MODE_SPECIAL_TIP1,    /* "特殊版本下不论版本高低都可以进行升级" */
+    MODE_SPECIAL_TIP2,    /* "固件将来自 SD 卡的 special 目录" */
+    MODE_SPECIAL_TIP3,    /* "对应模块的文件夹下只能放一个固件" */
+    MODE_SPECIAL_TIP4,    /* "可在文件下查看 SD 卡文件" */
+
     I18N_STR_MAX
 } i18n_str_t;
 
@@ -467,12 +498,15 @@ typedef enum {
 #define ICO_INFO        "\xEE\x9A\x9E"   /* e69e information */
 #define ICO_SETTINGS    "\xEE\xAE\x8D"   /* eb8d 设置        */
 #define ICO_LANG        "\xEE\x99\x94"   /* e654 多语言（设置里的"语言"行） */
+#define ICO_REFRESH     "\xEE\x99\x95"   /* e655 刷新（设备详情页右上角，强制重读版本） */
 #define ICO_LANG_EN     "\xEE\xAF\xA0"   /* ebe0 英文        */
 #define ICO_LANG_ZH     "\xEE\xAF\xA2"   /* ebe2 中文        */
 #define ICO_BRIGHT      "\xEE\x9A\x9B"   /* e69b brightness1（太阳左半填充，24 px 下比空心的 e698 更有分量） */
 #define ICO_WIFI        "\xEE\x9F\xA0"   /* e7e0 wifi（状态栏 / 设置里的 WiFi 行） */
 #define ICO_MDNS        "\xEE\x9A\x97"   /* e697 buy-webhosting-step1-dns（设备发现 mDNS 方式） */
 #define ICO_FIND        "\xEE\x98\x8B"   /* e60b faxianshebei（设置页“设备发现”行） */
+#define ICO_FILE        "\xEE\x98\x8E"   /* e60e 文件（设置页“文件”行；design/icon/iconfont.css 的 icon-weibiaoti--） */
+#define ICO_TZ          "\xEE\x94\x81"   /* e501 时区管理（iconfont 的 icon-shiquguanli，专用于设置页“时区”行） */
 #define ICO_DHCP        "\xEE\x9A\x94"   /* e694 DHCP（IP Scan 单选行 / IP Scan 地址行） */
 #define ICO_LOCK        "\xF3\xB0\x83\x89"   /* f00c9 suoding（锁定，加密网络标记）
                                               * 注意是 4 字节 UTF-8：这个码位在**补充私有区**

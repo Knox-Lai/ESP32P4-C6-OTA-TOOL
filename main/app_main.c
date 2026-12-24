@@ -15,8 +15,10 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"   /* xTaskCreateWithCaps：常驻监控任务栈放 PSRAM */
 #include "freertos/task.h"
 
+#include "esp_heap_caps.h"  /* MALLOC_CAP_SPIRAM */
 #include "esp_log.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -41,6 +43,7 @@
 #include "ota_shell.h"
 #include "bsp_display.h"
 #include "bsp_sdcard.h"
+#include "err_log.h"
 #include "fw_store.h"
 #include "sys_clock.h"
 #include "ui_app.h"
@@ -272,13 +275,21 @@ void app_main(void)
      *      必须在 dev_rest_start 之前读出来。 */
     disc_cfg_init();
 
-    /* 0) 系统时钟：无 RTC / 无网络，用编译时间做初值，串口 time set 校正。
+    /* 0) I2C0 总线：触摸 GT911 与 RTC RX8025 共用，必须先建好，
+     *    时钟初始化才能从 RTC 读时间。重复调用返回同一句柄。 */
+    bsp_i2c_bus_init();
+
+    /* 0) 系统时钟：优先读 RTC；无电池/未对过时退回编译时间。
      *    必须在 UI 之前，状态栏一建出来就要有值。 */
     sys_clock_init();
 
     /* 0.5) TF 卡：后台任务异步挂载，不阻塞启动。
      *      放这里是为了让桌面第一帧就有机会读到卡状态（没插就显示"未插入"）。 */
     bsp_sdcard_init();
+
+    /* 0.55) 升级失败日志：后台异步写 /sdcard/log/YYYY-MM-DD.txt，保留 3 个月。
+     *      不碰 UI；依赖上面的 sys_clock（本地时间）与 bsp_sdcard（挂载状态）。 */
+    ESP_ERROR_CHECK(err_log_init());
 
     /* 0.6) 固件仓库：挂内部 storage 分区（FAT+WL）并起后台扫描。
      *      首次挂载会格式化 8 MB 分区，耗时放在自己的任务里，不拖启动。 */
@@ -348,8 +359,9 @@ void app_main(void)
         xTaskCreate(disc_boot_task, "disc_boot", 4096, NULL, tskIDLE_PRIORITY + 2, NULL);
     }
 
-    xTaskCreate(monitor_task, "eth_monitor", 4096, NULL,
-                tskIDLE_PRIORITY + 3, NULL);
+    /* 常驻监控任务：只做链路/内存读数与日志，不写 Flash，栈放 PSRAM */
+    xTaskCreateWithCaps(monitor_task, "eth_monitor", 4096, NULL,
+                        tskIDLE_PRIORITY + 3, NULL, MALLOC_CAP_SPIRAM);
 
     /* 9) 确认这次启动的固件是好的（CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE）。
      *

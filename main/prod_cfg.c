@@ -22,43 +22,55 @@ static const prod_mod_t k_cs_mods[] = {
 /* ---------------- WAC Home（WAC SLS） ----------------
  * 线上清单对应外层 key 是 sls，只取两张网关固件（其余模块不属于本工具范围，
  * 在 fw_catalog / fw_dl 里按本模块表过滤掉）：
- *   sls_gateway_linux  → 界面上的 IOTM（与 /device 的 iotmVer 对应）
  *   sls_gateway_host   → 界面上的 HOST（与 /device 的 hostVer 对应）
- * 顺序与详情页一致：IOTM → HOST。OTA 通道确认后再填 ota_hdr。 */
+ *   sls_gateway_linux  → 界面上的 IOTM（与 /device 的 iotmVer 对应）
+ * 自动升级顺序（现场确认）：HOST → linux。
+ * Basic OTA 报文同 Ventrix：POST /ota + Content-Type: application/ota-stream，
+ * 但 Module 头 ≠ 界面名 —— HOST 芯片实际走 SCM 通道（现场实测确认），
+ * linux 走 IOTM；千万别按界面名发 "HOST"，设备不认这个 Module 值。 */
+/* 固件更新页展示顺序：IOTM / HOST；plan_seq 仍是 HOST(1) → linux(2)，与展示顺序无关 */
 static const prod_mod_t k_wachome_mods[] = {
-    { FW_MOD_SLS_LINUX, "sls_gateway_linux", "IOTM", NULL, 0, 1, PROD_VS_IOTM },
-    { FW_MOD_SLS_HOST,  "sls_gateway_host",  "HOST", NULL, 0, 2, PROD_VS_HOST },
+    { FW_MOD_SLS_LINUX, "sls_gateway_linux", "IOTM", "IOTM", 0, 2, PROD_VS_IOTM },
+    { FW_MOD_SLS_HOST,  "sls_gateway_host",  "HOST", "SCM",  0, 1, PROD_VS_HOST  },
 };
 
 /* WAC Home / WAC SLS 详情页只显示两颗软件版本：IOTM（iotmVer，对应清单
- * sls_gateway_linux）和 HOST（hostVer，对应清单 sls_gateway_host）。详情页
- * 表与固件更新页的 k_wachome_mods 分开：这里只负责显示这两项。 */
+ * sls_gateway_linux）和 HOST（hostVer，对应清单 sls_gateway_host）。HOST 芯片
+ * 的 Basic OTA 实际走 Module=SCM（见 k_wachome_mods 的 ota_hdr），但详情页
+ * 显示名仍为 HOST，取值是 PROD_VS_HOST（/device 的 hostVer）。
+ * 详情页表与固件更新页的 k_wachome_mods 分开：这里只负责显示这两项。 */
 static const prod_mod_t k_wachome_detail[] = {
     { FW_MOD_IOTM, "iotm", "IOTM", NULL, 0, 1, PROD_VS_IOTM },
-    { FW_MOD_HOST,  "host", "HOST", NULL, 0, 0, PROD_VS_HOST },
+    { FW_MOD_HOST, "host", "HOST", NULL, 0, 0, PROD_VS_HOST },
 };
 
 /* ---------------- Ventrix ----------------
  * 清单 ventrix 有 10 个模块，本工具固件更新页/详情页只支持 dmx / iotm / scm
- * 三张固件，其余模块在清单过滤阶段裁掉。plan_seq 沿用先外围 → 主控；
- * DMX 的 Basic OTA 接口及版本回读仍未确认（§9 Q11），ota_hdr 留空 = 固定
- * 标"待适配"，不会误发。 */
+ * 三张固件，其余模块在清单过滤阶段裁掉。
+ * 自动升级顺序：DMX(1) → SCM(2) → IOTM(3)（2026-12-24 现场确认）。
+ * Basic OTA 报文：POST /ota、Content-Type: application/ota-stream、
+ * Module: DCM / SCM / IOTM（DMX 走 DCM 家族），与 ColorScaping 同一套。
+ * 关键区别：ColorScaping 的 DMX 升级地址固定（FW_ADDR_DMX）；Ventrix 的 DMX
+ * 地址不固定，由 /dmx action 6 现场读出（dev_entry_t.dmx_addr）后填进 Address 头；
+ * 读不到地址就跳过 DMX 这一颗，绝不拿 ColorScaping 的固定地址去刷 Ventrix。 */
 /* Ventrix（Strut）详情页只显示 IOTM / SCM / DMX 三项软件版本
- * （IOTM、SCM 来自 /device，DMX 来自 /dmx action 6）。其余 DCM2 / CCT /
- * SENSOR / MOTOR 等暂未确认回读链路，不上详情页。 */
+ * （IOTM、SCM 来自 /device，DMX 来自 /dmx action 6，同时读回 addr）。其余
+ * DCM2 / CCT / SENSOR / MOTOR 等暂未确认回读链路，不上详情页。 */
 static const prod_mod_t k_ventrix_detail[] = {
     { FW_MOD_IOTM, "iotm", "IOTM", "IOTM", 0, 10, PROD_VS_IOTM },
     { FW_MOD_SCM,  "scm",  "SCM",  "SCM",  0,  9, PROD_VS_SCM  },
-    { FW_MOD_DMX,  "dmx",  "DMX",  NULL,   0,  1, PROD_VS_DMX  },
+    { FW_MOD_DMX,  "dmx",  "DMX",  "DCM",  0,  1, PROD_VS_DMX  },
 };
 
 static const prod_mod_t k_ventrix_mods[] = {
-    /* 固件更新页只支持下载/核对这三张清单固件（与详情页一致）。
-     * plan_seq 必须从 1 连续编号：prod_plan_order 按 1..nmods 捞，沿用
-     * 原 10 模块表的 10/9 会漏掉 IOTM/SCM。 */
-    { FW_MOD_DMX,  "dmx",  "DMX",  NULL,   0, 1, PROD_VS_DMX  },
-    { FW_MOD_IOTM, "iotm", "IOTM", "IOTM", 0, 2, PROD_VS_IOTM },
-    { FW_MOD_SCM,  "scm",  "SCM",  "SCM",  0, 3, PROD_VS_SCM  },
+    /* 固件更新页展示顺序：IOTM / SCM / DMX（仍是这三张固件）。
+     * plan_seq = 自动升级顺序：DMX(1) → SCM(2) → IOTM(3)。
+     * DMX 的 ota_addr=0 表示地址动态：由 ota_plan 从 /dmx action 6 读到的
+     * dev_entry_t.dmx_addr 填入；读不到就跳过这颗（不算受阻/失败），绝不拿
+     * ColorScaping 的固定地址去刷 Ventrix。 */
+    { FW_MOD_IOTM, "iotm", "IOTM", "IOTM", 0, 3, PROD_VS_IOTM },
+    { FW_MOD_SCM,  "scm",  "SCM",  "SCM",  0, 2, PROD_VS_SCM  },
+    { FW_MOD_DMX,  "dmx",  "DMX",  "DCM",  0, 1, PROD_VS_DMX  },
 };
 
 static const prod_info_t k_prods[PROD_ID_COUNT] = {
@@ -73,32 +85,33 @@ static const prod_info_t k_prods[PROD_ID_COUNT] = {
         .nmods = (int)(sizeof(k_cs_mods) / sizeof(k_cs_mods[0])),
     },
     {
-        .id = PROD_ID_WACHOME,
-        .key = "wachome",
-        .name = "WAC Home",
-        .manifest_key = "sls",
-        .single_fw = false,
-        .ota_ready = false,
-        .mods = k_wachome_mods,
-        .nmods = (int)(sizeof(k_wachome_mods) / sizeof(k_wachome_mods[0])),
-    },
-    {
         .id = PROD_ID_VENTRIX,
         .key = "ventrix",
         .name = "Ventrix",
         .manifest_key = "ventrix",
         .single_fw = false,
-        .ota_ready = false,
+        .ota_ready = true,     /* SCM → IOTM 的 Basic OTA 报文已现场确认 */
         .mods = k_ventrix_mods,
         .nmods = (int)(sizeof(k_ventrix_mods) / sizeof(k_ventrix_mods[0])),
     },
+    {
+        .id = PROD_ID_WACHOME,
+        .key = "wachome",
+        .name = "WAC Home",
+        .manifest_key = "sls",
+        .single_fw = false,
+        .ota_ready = true,     /* HOST(SCM) → linux(IOTM) 的 Basic OTA 报文已现场确认 */
+        .mods = k_wachome_mods,
+        .nmods = (int)(sizeof(k_wachome_mods) / sizeof(k_wachome_mods[0])),
+    },
 };
 
-/* 清单解析白名单：外层 JSON key（WAC Home 对应 sls，不是 wachome） */
+/* 清单解析白名单：外层 JSON key（WAC Home 对应 sls，不是 wachome）
+ * 顺序与 prod_id_t / k_prods 一一对应 */
 static const char *const k_manifest_keys[PROD_ID_COUNT] = {
     "colorscaping",
-    "sls",
     "ventrix",
+    "sls",
 };
 
 int prod_count(void)
@@ -208,6 +221,17 @@ const prod_mod_t *prod_find_mod(const prod_info_t *p, fw_module_t m)
     for (int i = 0; i < p->nmods; i++) {
         if (p->mods[i].mod == m) {
             return &p->mods[i];
+        }
+    }
+    return NULL;
+}
+
+const char *prod_default_ota_hdr(fw_module_t m)
+{
+    for (int i = 0; i < PROD_ID_COUNT; i++) {
+        const prod_mod_t *mc = prod_find_mod(&k_prods[i], m);
+        if (mc != NULL && mc->ota_hdr != NULL && mc->ota_hdr[0] != '\0') {
+            return mc->ota_hdr;
         }
     }
     return NULL;

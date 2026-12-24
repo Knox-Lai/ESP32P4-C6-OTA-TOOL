@@ -10,6 +10,7 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "prod_cfg.h"   /* 清单外层 key → 工具产品 key（gen3fan → wachome 等） */
@@ -448,7 +449,12 @@ esp_err_t fw_manifest_load_filter(const char *path, fw_mf_item_t *out, int max, 
     /* 按实际大小堆分配：这份清单会随产品增加而变大，用固定静态缓冲要么浪费
      * 几十 KB 常驻 RAM，要么哪天超了就直接失败。只在刷新时短暂占用。 */
     const size_t want = (size_t)st.st_size;
-    char *buf = malloc(want + 1);
+    /* 清单最大 32 KB，只在解析这一瞬间活着；fread + JSON 解析都是纯拷贝，
+     * 不喂 DMA，放 PSRAM 把内部 RAM 留给 UI / 网络缓冲。 */
+    char *buf = heap_caps_malloc(want + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        buf = malloc(want + 1);
+    }
     if (buf == NULL) {
         fclose(f);
         ESP_LOGE(TAG, "清单 %u 字节，内存不够", (unsigned)want);

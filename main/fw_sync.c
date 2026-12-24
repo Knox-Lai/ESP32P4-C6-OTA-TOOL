@@ -445,8 +445,14 @@ esp_err_t fw_sync_manifest(fw_sync_res_t *res)
         return ESP_ERR_NOT_FOUND;
     }
 
-    /* 4) 下载。压缩态最多 32 KB；解压缓冲等确认是 gzip 再申请 */
-    uint8_t *raw = malloc(FW_SYNC_MAX_BYTES);
+    /* 4) 下载。压缩态最多 32 KB；解压缓冲等确认是 gzip 再申请。
+     * 这两块只在"拉清单"期间短暂存在，且全程是纯 memcpy/fread/fwrite/tinfl，
+     * 不喂 DMA、不直接给 spi_flash 写，放 PSRAM 省下内部 RAM。 */
+    uint8_t *raw = heap_caps_malloc(FW_SYNC_MAX_BYTES,
+                                    MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (raw == NULL) {
+        raw = malloc(FW_SYNC_MAX_BYTES);   /* PSRAM 不可用时退回内部 */
+    }
     if (raw == NULL) {
         res->err = FW_SYNC_ERR_NOMEM;
         snprintf(res->detail, sizeof(res->detail), "申请 %u 字节失败",
@@ -521,7 +527,11 @@ esp_err_t fw_sync_manifest(fw_sync_res_t *res)
     int body_len = (int)ctx.len;
 
     if (gz) {
-        plain = malloc(FW_SYNC_MAX_BYTES);
+        plain = heap_caps_malloc(FW_SYNC_MAX_BYTES,
+                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (plain == NULL) {
+            plain = malloc(FW_SYNC_MAX_BYTES);
+        }
         if (plain == NULL) {
             free(raw);
             res->err = FW_SYNC_ERR_NOMEM;

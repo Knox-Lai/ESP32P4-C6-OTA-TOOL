@@ -65,7 +65,7 @@ const char *ota_plan_task_str(ota_task_st_t st)
     case OTA_T_PAUSED:              return "已暂停";
     case OTA_T_CANCELLED:           return "已取消";
     case OTA_T_BLOCKED_NOT_ADAPTED: return "待适配";
-    case OTA_T_SKIPPED_NO_PACKAGE:  return "卡上无包，跳过";
+    case OTA_T_SKIPPED_NO_PACKAGE:  return "已跳过";
     default:                        return "?";
     }
 }
@@ -381,9 +381,19 @@ static void ota_plan_special_build(ota_plan_status_t *st, const dev_entry_t *e,
     for (int i = 0; i < nmod; i++) {
         const prod_mod_t *m = order[i];
         ota_task_t *t = &st->task[i];
+        const bool vt_dmx = (pi->id == PROD_ID_VENTRIX && m->mod == FW_MOD_DMX);
         t->module  = m->mod;
-        t->address = (m->ota_addr != 0) ? m->ota_addr : fw_module_ota_addr(m->mod);
+        t->address = vt_dmx ? e->dmx_addr
+                            : ((m->ota_addr != 0) ? m->ota_addr
+                                                  : fw_module_ota_addr(m->mod));
 
+        /* Ventrix 没读到动态 DMX 地址：这颗直接跳过，不影响 SCM / IOTM */
+        if (vt_dmx && t->address == 0) {
+            t->st = OTA_T_SKIPPED_NO_PACKAGE;
+            copy_str(t->note, sizeof(t->note), "设备没报 DMX 地址，跳过");
+            ESP_LOGI(TAG, "特殊版本：设备没报 Ventrix DMX 地址，跳过该模块");
+            continue;
+        }
         if (!adapted || m->ota_hdr == NULL || m->ota_hdr[0] == '\0') {
             t->st = OTA_T_SKIPPED_NO_PACKAGE;
             copy_str(t->note, sizeof(t->note), "特殊版本只支持已适配产品/模块，跳过");
@@ -471,7 +481,7 @@ esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *produc
         return ESP_ERR_INVALID_STATE;
     }
 
-    memcpy(st.mac, e->mac, sizeof(st.mac));
+    dev_table_stable_id(e, st.mac);
     const char *prod = product_of(e, product);
     copy_str(st.product, sizeof(st.product), prod);
     copy_str(st.dev_name, sizeof(st.dev_name), e->hostname);
@@ -487,7 +497,13 @@ esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *produc
      * 只读接口，不发任何 OTA 命令（§5.9）。 */
     if (e->identified) {
         (void)dev_rest_probe_device(ip, 0);
-        if (e->mod_dmx[0] == '\0' || e->mod_elv[0] == '\0' || e->mod_panel[0] == '\0') {
+        const bool need_cs = (e->model_id == FW_MODEL_CS_XFMR) &&
+                             (e->mod_dmx[0] == '\0' || e->mod_elv[0] == '\0' ||
+                              e->mod_panel[0] == '\0');
+        /* Ventrix 只敲 /dmx action 6：读 DMX 版本 + 动态 addr（没插模块时读不到） */
+        const bool need_vt = (e->model_id == FW_MODEL_VENTRIX) &&
+                             (e->mod_dmx[0] == '\0' || e->dmx_addr == 0);
+        if (need_cs || need_vt) {
             (void)dev_rest_probe_controller_ver(ip);
         }
     }
@@ -540,8 +556,14 @@ esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *produc
         const prod_mod_t *m = order[i];
         ota_task_t *t = &st.task[i];
         const char *key = m->key;
+        /* Ventrix 的 DMX 地址不固定（ColorScaping 是固定 FW_ADDR_DMX）：
+         * 只用 /dmx action 6 读回的 dev_entry_t.dmx_addr，读不到就跳过这颗
+         * （不计受阻/失败），绝不拿 ColorScaping 的固定地址去刷 Ventrix。 */
+        const bool vt_dmx = (pi->id == PROD_ID_VENTRIX && m->mod == FW_MOD_DMX);
         t->module  = m->mod;
-        t->address = (m->ota_addr != 0) ? m->ota_addr : fw_module_ota_addr(m->mod);
+        t->address = vt_dmx ? e->dmx_addr
+                            : ((m->ota_addr != 0) ? m->ota_addr
+                                                  : fw_module_ota_addr(m->mod));
 
         /* ① 目标版本：清单里的最新版本（在线清单或卡上缓存，二者都算"已知最新"） */
         const bool tgt_ok = fw_catalog_latest_ver(prod, key,
@@ -553,8 +575,15 @@ esp_err_t ota_plan_build(ota_plan_status_t *out, uint32_t ip, const char *produc
             copy_str(t->ver_run, sizeof(t->ver_run), rv);
         }
 
-        /* 该产品或该模块的 OTA 通道还没确认（文档 §9）：只展示版本，固定标
-         * "待适配" 并以 blocked 收尾，绝不进 PENDING（不会误发）。 */
+        /* Ventrix 没读到 DMX 地址：只跳过这一颗，不进 PENDING、不计入 blocked，
+         * 也不写失败日志，其余模块照常升级；通道未确认（文档 §9）仍标待适配。 */
+        const bool no_vt_addr = vt_dmx && (t->address == 0);
+        if (no_vt_addr) {
+            t->st = OTA_T_SKIPPED_NO_PACKAGE;
+            copy_str(t->note, sizeof(t->note), "设备没报 DMX 地址，跳过");
+            ESP_LOGI(TAG, "设备没报 Ventrix DMX 地址，跳过该模块");
+            continue;
+        }
         if (!pi->ota_ready || m->ota_hdr == NULL || m->ota_hdr[0] == '\0') {
             t->st = OTA_T_BLOCKED_NOT_ADAPTED;
             copy_str(t->note, sizeof(t->note),
@@ -732,7 +761,7 @@ void ota_plan_send(const ota_send_req_t *r, fw_ota_res_t *res)
 ota_post_t ota_plan_classify(const fw_ota_res_t *res)
 {
     if (res->err == FW_OTA_OK) {
-        return OTA_POST_OK;             /* 设备回 result=0 */
+        return OTA_POST_OK;             /* 设备真的回了 result=0 */
     }
     if (res->err == FW_OTA_ERR_ABORT) {
         return OTA_POST_CANCELLED;
@@ -742,7 +771,8 @@ ota_post_t ota_plan_classify(const fw_ota_res_t *res)
     }
     if (res->err == FW_OTA_ERR_TIMEOUT && res->sent >= res->total && res->total > 0) {
         /* Body 已完整发出，只是没等到响应：DCM 家族收完就写目标芯片并重启，
-         * 根本不回话。不能判失败，按"已下发"处理，交给回读给结论（§5.4-6）。 */
+         * IOTM 也可能在擦写/切分区/整机重启时不回话。不能判失败，按"已下发"
+         * 处理，交给回读给结论（§5.4-6）；注意这不等于设备回过 result=0。 */
         return OTA_POST_OK;
     }
     return OTA_POST_FAILED;

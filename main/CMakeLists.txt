@@ -2,12 +2,14 @@ idf_component_register(
     # 源文件按字母序，避免同一文件重复登记（CMake 会静默去重，但列表会越来越乱）
     SRCS "app_main.c"
          "bsp_display.c"
+         "bsp_rtc.c"        # RX8025 RTC（I2C0，与 GT911 共用）
          "bsp_sdcard.c"
          "disc_cfg.c"
          "dev_discovery.c"
          "dev_model.c"
          "dev_rest.c"
          "dev_table.c"
+         "err_log.c"        # 升级失败日志：/sdcard/log/YYYY-MM-DD.txt，按天分文件保留 3 个月
          "fw_batch.c"
          "fw_catalog.c"
          "fw_md5.c"

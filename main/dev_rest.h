@@ -40,6 +40,19 @@ esp_err_t dev_rest_start(void);
 void dev_rest_scan_now(void);
 
 /**
+ * @brief 强制重读一台设备的全部版本（详情页右上角"刷新"按钮）
+ *
+ * 跨任务只置标志，由 rest_task 串行执行，不阻塞调用方（LVGL 事件回调）：
+ *   1) `POST /device` 重读 IOTM / SCM / HOST / restVer 并落表；
+ *   2) 清 `mod_ver_asked`，让 ColorScaping 的三颗外挂模组（ELV / DMX / PANEL）
+ *      立刻走 /fixture + /dmx 重读，而不是等 8 s 心跳或下一次重启/升级。
+ * 只升部分模块、设备不重启时，心跳不会清模组标记，界面可能一直显示旧版本，
+ * 这个入口用来手动纠偏。升级进行中（ota_busy）会暂存请求，等发完再执行，
+ * 避免敲正忙于收 ota-stream 的设备 httpd。
+ */
+void dev_rest_refresh_ver(uint32_t ip_net);
+
+/**
  * @brief 发现方式切换（mDNS ↔ IP Scan）或地址变更后调用：
  *        清掉旧模式遗留的扫描状态与 IP Scan 判空缓存，立刻按当前模式重扫，
  *        并给一段"新网段宽限期"（期间的探测失败不进 60 s 判空缓存），
@@ -100,7 +113,8 @@ esp_err_t dev_rest_probe_mod_ver(uint32_t ip_net, int dump);
  *
  * 两个入口，和真机实测一致：
  *   - ELV / PANEL：`POST /fixture {"action":3,"addr":N}` → `detail.fwVer`
- *   - DMX        ：`POST /dmx {"action":6}`                → `fwVer` / `dmxVer`
+ *   - DMX        ：`POST /dmx {"action":6}`                → `fwVer` / `dmxVer` / `addr`
+ *                  （ColorScaping 与 Ventrix 都读；Ventrix 另存动态 addr 供 OTA 用）
  *
  * @note  升级后回读确认（fw_batch）走的就是这条路径，与设备详情页同一份数据；
  *        三个请求串行，最坏 3 × APP_REST_HTTP_TIMEOUT_MS。

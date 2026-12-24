@@ -33,7 +33,7 @@ void disc_cfg_init(void);
 /** @brief 当前发现方式 */
 disc_mode_t disc_cfg_mode(void);
 
-/** @brief 是否启用自动周期扫描 */
+/** @brief 是否启用自动周期扫描（恒定 true：设置页开关已去掉，自动扫描常开） */
 bool disc_cfg_auto_scan(void);
 
 /** @brief 只改内存值，立即对其他任务可见（不写 NVS） */

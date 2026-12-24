@@ -11,12 +11,16 @@
  *
  * 当前确认程度（文档 §2.1 / §9）：
  *   ColorScaping  ota_ready = true   五颗 controller 芯片的 Basic OTA 报文已真机确认
- *   WAC Home      ota_ready = false  线上清单对应 sls，只取 sls_gateway_linux
- *                                    （IOTM，对应 iotmVer）与 sls_gateway_host
- *                                    （HOST，对应 hostVer）两张网关固件；
- *                                    OTA 通道确认前不自动下发
- *   Ventrix       ota_ready = false  线上清单只取 dmx / iotm / scm 三张固件；
- *                                    OTA 通道与版本回读待现场确认（§9 Q11），确认前只提示不自动下发
+ *   WAC Home      ota_ready = true   线上清单对应 sls，只取 sls_gateway_host
+ *                                    （HOST，对应 hostVer）与 sls_gateway_linux
+ *                                    （IOTM，对应 iotmVer）两张网关固件；
+ *                                    自动升级顺序 HOST → linux，Module 头分别为
+ *                                    SCM / IOTM（HOST 芯片实际走 SCM 通道）；
+ *                                    整机重启约 60 s，复核预算单独放宽到 100 s
+ *   Ventrix       ota_ready = true   线上清单只取 dmx / iotm / scm 三张固件；
+ *                                    自动升级顺序 SCM → IOTM（Module: SCM / IOTM，
+ *                                    POST /ota + application/ota-stream），版本回读
+ *                                    走 /device 的 scmVer / iotmVer；DMX 暂不升级
  *
  * 适配规则：
  *   - 新产品 / 新模块只改 prod_cfg.c 的表；fw_store / fw_catalog / fw_dl / ota_plan
@@ -43,8 +47,8 @@ extern "C" {
 
 typedef enum {
     PROD_ID_COLORSCAPING = 0,
-    PROD_ID_WACHOME,
     PROD_ID_VENTRIX,
+    PROD_ID_WACHOME,
     PROD_ID_COUNT
 } prod_id_t;
 
@@ -56,7 +60,7 @@ typedef enum {
     PROD_VS_DMX,        /* POST /dmx {"action":6} 的 fwVer */
     PROD_VS_ELV,        /* POST /fixture {"action":3,"addr":...} 的 fwVer */
     PROD_VS_PANEL,      /* 同上，PANEL 地址 */
-    PROD_VS_HOST,       /* /device 的 hostVer（WAC SLS 的 HOST 侧固件） */
+    PROD_VS_HOST,       /* /device 的 hostVer（WAC SLS 的 HOST 侧固件，详情页标 HOST） */
 } prod_ver_src_t;
 
 typedef struct {
@@ -68,7 +72,11 @@ typedef struct {
      * 还没确认，自动升级计划里标"待适配"，绝不进 PENDING。
      */
     const char *ota_hdr;
-    uint32_t    ota_addr;   /* Address 头（DCM 家族固定地址）；0 = 不带 */
+    /**
+     * Address 头：DCM 家族用固定地址（FW_ADDR_*）；0 = 不带，或由设备现场读出
+     * （Ventrix 的 DMX 地址不固定，从 /dmx action 6 读，见 dev_entry_t.dmx_addr）。
+     */
+    uint32_t    ota_addr;
     uint8_t     plan_seq;   /* 自动升级顺序 1..n；0 = 不进自动升级（如外接灯具 RGBWW） */
     uint8_t     ver_src;    /* prod_ver_src_t：运行版本来源 */
 } prod_mod_t;
@@ -84,7 +92,7 @@ typedef struct {
     int           nmods;
 } prod_info_t;
 
-/** @brief 产品总数 / 按下标取（0 .. prod_count()-1，顺序：ColorScaping / WAC Home / Ventrix） */
+/** @brief 产品总数 / 按下标取（0 .. prod_count()-1，顺序：ColorScaping / Ventrix / WAC Home） */
 int prod_count(void);
 const prod_info_t *prod_at(int idx);
 
@@ -118,6 +126,9 @@ const prod_mod_t *prod_find_mod_key(const prod_info_t *p, const char *key);
 /** @brief 在产品的模块表里按模块枚举找（返回第一条） */
 const prod_mod_t *prod_find_mod(const prod_info_t *p, fw_module_t m);
 
+/** @brief 按模块枚举查已确认的 Basic OTA Module 头（跨产品，NULL = 未确认） */
+const char *prod_default_ota_hdr(fw_module_t m);
+
 /**
  * @brief 取自动升级任务的模块顺序（plan_seq 1..n 升序）
  * @param out/max  输出模块条目指针
@@ -129,9 +140,10 @@ int prod_plan_order(const prod_info_t *p, const prod_mod_t **out, int max);
  * @brief 详情页 5 格固件槽要显示的模块（按槽位顺序）
  * @return 槽位数（<= max），没填的槽为 NULL
  * @note  ColorScaping = IOTM / SCM / DMX / ELV / PANEL（去掉外接灯具 RGBWW）；
- *        WAC Home（含 WAC SLS）= IOTM / HOST；Ventrix = IOTM / SCM / DMX。
+ *        WAC Home（含 WAC SLS）= IOTM / HOST（hostVer，OTA 时 Module=SCM）；
+ *        Ventrix = IOTM / SCM / DMX。
  *        固件更新页按产品 mods 表展示/下载（WAC Home = IOTM(sls_gateway_linux) /
- *        HOST(sls_gateway_host)，Ventrix = DMX/IOTM/SCM）。
+ *        HOST(sls_gateway_host)，Ventrix = IOTM/SCM/DMX）。
  */
 int prod_detail_slots(const prod_info_t *p, const prod_mod_t **out, int max);
 

@@ -167,6 +167,13 @@
       "unicode_decimal": 58898
     },
     {
+      "icon_id": "12788071",
+      "name": "时区管理",
+      "font_class": "shiquguanli",
+      "unicode": "e501",
+      "unicode_decimal": 58625
+    },
+    {
       "icon_id": "12865693",
       "name": "setting",
       "font_class": "setting",
@@ -186,6 +193,13 @@
       "font_class": "DHCP",
       "unicode": "e694",
       "unicode_decimal": 59028
+    },
+    {
+      "icon_id": "28689905",
+      "name": "刷新",
+      "font_class": "shuaxin",
+      "unicode": "e655",
+      "unicode_decimal": 58965
     },
     {
       "icon_id": "42976297",

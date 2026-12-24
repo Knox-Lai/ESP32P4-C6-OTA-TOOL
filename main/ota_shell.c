@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>           /* time set 写回 RTC：localtime_r */
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -37,10 +38,12 @@
 
 #include "app_config.h"
 #include "bsp_display.h"
+#include "bsp_rtc.h"
 #include "bsp_sdcard.h"
 #include "dev_model.h"
 #include "dev_table.h"
 #include "dev_rest.h"
+#include "err_log.h"
 #include "lwip/etharp.h"
 #include "lwip/netif.h"
 #include "fw_store.h"
@@ -130,6 +133,7 @@ static void print_help(void)
            "                  回到编译期默认时序\r\n"
            "  bl dc on|off    背光脱离 PWM 恒亮 / 恢复调光\r\n"
            "  sd              TF 卡状态与容量（顺带探测一次，插卡后敲它即可识别）\r\n"
+           "  elog [行数]     查看当天升级失败日志（/sdcard/log/YYYY-MM-DD.txt，保留3个月）\r\n"
            "  wifi            WiFi 状态（开关 / 状态 / SSID / IP / 信号）\r\n"
            "  wifi on|off     开 / 关 WiFi\r\n"
            "  wifi scan       扫描并列出周边网络\r\n"
@@ -591,8 +595,8 @@ static void cmd_time(int argc, char **argv)
 
     if (argc == 0) {
         sys_clock_full_str(buf, sizeof(buf));
-        printf("\r\n[时间] %s（CST-8，无 RTC，重启会回到编译时间）\r\n", buf);
-        printf("  校正：time set 2026-11-05 16:30\r\n\r\n");
+        printf("\r\n[时间] %s（CST-8，开机读 RTC，有 WiFi 自动 SNTP 对时）\r\n", buf);
+        printf("  校正：time set 2026-11-05 16:30（同时写回 RTC）\r\n\r\n");
         return;
     }
 
@@ -616,6 +620,18 @@ static void cmd_time(int argc, char **argv)
     if (!sys_clock_set(y, mo, d, h, mi, se)) {
         printf("\r\n设置失败：参数超出范围（年份 2020~2099）\r\n\r\n");
         return;
+    }
+
+    /* 同步写回 RTC，断电后（装了电池）也能保持 */
+    if (bsp_rtc_present()) {
+        time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        const bsp_rtc_time_t rt = {
+            .year = tm.tm_year + 1900, .mon = tm.tm_mon + 1, .day = tm.tm_mday,
+            .hour = tm.tm_hour, .min = tm.tm_min, .sec = tm.tm_sec, .wday = tm.tm_wday,
+        };
+        bsp_rtc_write(&rt);
     }
 
     sys_clock_full_str(buf, sizeof(buf));
@@ -1963,6 +1979,8 @@ static void handle_line(char *line)
         cmd_disp(argc, argv);
     } else if (strcmp(cmd, "sd") == 0) {
         cmd_sd(argc, argv);
+    } else if (strcmp(cmd, "elog") == 0) {
+        err_log_dump(argc >= 1 ? atoi(argv[0]) : 20);
     } else if (strcmp(cmd, "wifi") == 0) {
         cmd_wifi(argc, argv);
     } else if (strcmp(cmd, "bl") == 0) {

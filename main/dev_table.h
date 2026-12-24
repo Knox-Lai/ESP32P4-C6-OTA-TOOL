@@ -116,7 +116,9 @@ typedef struct {
      *
      *   ELV        <- POST /fixture {"action":3,"addr":167772157}  → detail.fwVer
      *   PANEL      <- POST /fixture {"action":3,"addr":134217729}  → detail.fwVer
-     *   DMX        <- POST /dmx     {"action":6}                   → fwVer / dmxVer
+     *   DMX        <- POST /dmx     {"action":6}                   → fwVer / dmxVer，另读 addr
+     *                  （Ventrix 的 DMX 地址不固定，存进 dmx_addr 供升级用；
+     *                   ColorScaping 的 DMX 地址固定，见 FW_ADDR_DMX）
      *
      * /device 只给 iotmVer 和 scmVer，这三项拿不到；由 dev_rest 的
      * read_controller_ver() 在设备识别后读一次并写入。
@@ -130,6 +132,13 @@ typedef struct {
     char     mod_dmx[16];
     char     mod_elv[16];
     char     mod_panel[16];
+    /**
+     * Ventrix 的 DMX 模组地址（POST /ota 的 Address 头），取自
+     * `POST /dmx {"action":6}` 响应里的 addr 字段。Ventrix 每块 DMX 模组的
+     * 地址不固定，升级时必须用现场读到的值；ColorScaping 用 prod_cfg 里的
+     * 固定 FW_ADDR_DMX，忽略这个字段。0 = 没读到 / 没插模块。
+     */
+    uint32_t dmx_addr;
     /** 已经问过一次 controller 模组版本。不问第二次，避免每轮多打三次请求。 */
     bool     mod_ver_asked;
     /** 问过几轮。读到值 → 一轮就够；读不到（刚重启、模组还没握手完）→ 允许
@@ -185,6 +194,26 @@ int dev_table_offline_count(void);
 dev_entry_t *dev_table_find_mac(const uint8_t mac[6]);
 dev_entry_t *dev_table_find_ip(uint32_t ip_net);
 dev_entry_t *dev_table_find_uid(const uint8_t uid[DEV_UID_LEN]);
+
+/**
+ * @brief 按稳定身份（dev_table_stable_id 的口径）查设备，用于跨 IP 追踪同一台。
+ *
+ * 设备重启换 IP 后，旧条目会被移出、以新 IP 重建；此时按旧 IP 查不到，
+ * 而 e->mac 可能未填（静态 IP 设备）或与 stable id 不同。本函数遍历设备表，
+ * 逐条算 stable_id 与 sid 比较，是"是不是同一台设备"的统一判定口径。
+ * 返回静态数组内指针，生命周期 = 程序运行期；字段值可能被其它任务改。
+ */
+dev_entry_t *dev_table_find_stable_id(const uint8_t sid[6]);
+
+/**
+ * @brief 取设备的稳定身份（6 字节），用于跨 IP 复用判断"是不是同一台设备"。
+ *
+ * 取值优先级：REST 的 staMac（存在 id.uid 前 6 字节且后 10 字节为 0）→
+ * 设备表里的 MAC（DHCP 租约）→ id.uid 前 6 字节。都没有时输出全 0。
+ * 升级页长期停留、拔插换新设备时，DHCP 会把旧 IP 马上分给新设备；
+ * 调度器/界面比对计划必须用这份身份，不能只看 IP。
+ */
+void dev_table_stable_id(const dev_entry_t *e, uint8_t out[6]);
 
 /**
  * @brief DHCP 租约事件入口：按 MAC 匹配，没有则按 IP 匹配，再没有则占新槽。
@@ -256,6 +285,7 @@ typedef struct {
     const char *dmx;
     const char *elv;
     const char *panel;
+    uint32_t    dmx_addr;   /* Ventrix /dmx action 6 读到的动态地址；0 = 保持原值 */
 } dev_mod_ver_t;
 
 void dev_table_apply_mod_ver(dev_entry_t *e, const dev_mod_ver_t *v);
@@ -323,7 +353,7 @@ void dev_table_poll_pass(uint32_t now_ms, dev_poll_cb_t cb);
 void dev_table_refresh_online(uint32_t now_ms);
 
 /**
- * @brief 淘汰离线超过 APP_DEV_OFFLINE_TTL_MS（3 s）的条目。
+ * @brief 淘汰离线超过 APP_DEV_OFFLINE_TTL_MS（2.5 s）的条目。
  * @return 本次删掉的个数；0 = 表没动（不会递增 s_gen，UI 不白重建）
  *
  * @note  REST 真机路径下 APP_DISC_LEGACY=0，poll_pass 不编译，要靠 REST 的
@@ -334,7 +364,7 @@ int dev_table_expire(uint32_t now_ms);
 
 /**
  * @brief 拷贝一份快照，供打印/UI 使用（避免持锁渲染）。
- * @note  顺序已排好：先按产品分组（ColorScaping → WAC Home → Ventrix →
+ * @note  顺序已排好：先按产品分组（ColorScaping → Ventrix → WAC Home →
  *        未知/未识别），组内按 IPv4 地址升序（a.b.c.d）。
  */
 int dev_table_snapshot(dev_entry_t *out, int max);

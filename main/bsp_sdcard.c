@@ -27,9 +27,11 @@
 #include <sys/stat.h>
 
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"   /* xTaskCreateWithCaps：sd_card 栈放 PSRAM */
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+#include "esp_heap_caps.h"  /* MALLOC_CAP_SPIRAM */
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 
@@ -319,8 +321,11 @@ esp_err_t bsp_sdcard_init(void)
 
     quiet_sd_logs();
 
-    /* 栈 5 KB：SD 初始化链路（sdmmc_init_*）与 FATFS 挂载都在这个任务里跑 */
-    if (xTaskCreate(sd_task, "sd_card", 5120, NULL, tskIDLE_PRIORITY + 1, &s_task) != pdPASS) {
+    /* 栈 5 KB：SD 初始化链路（sdmmc_init_*）与 FATFS 挂载都在这个任务里跑。
+     * 常驻任务、不在中断上下文取栈内存，栈放 PSRAM 省内部 RAM。 */
+    if (xTaskCreateWithCaps(sd_task, "sd_card", 5120, NULL,
+                            tskIDLE_PRIORITY + 1, &s_task,
+                            MALLOC_CAP_SPIRAM) != pdPASS) {
         s_task = NULL;
         ESP_LOGW(TAG, "TF 卡任务创建失败");
         return ESP_ERR_NO_MEM;

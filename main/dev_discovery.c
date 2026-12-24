@@ -18,6 +18,7 @@
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 
+#include "esp_attr.h"      /* EXT_RAM_BSS_ATTR：发送缓冲放 PSRAM */
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_event.h"
@@ -50,7 +51,7 @@ static SemaphoreHandle_t s_tx_lock = NULL;
 
 /* 复用静态缓冲避免 1 KB 栈占用 */
 static ota_frame_t s_tx_frame;
-static uint8_t     s_tx_buf[OTA_FRAME_MAX];
+EXT_RAM_BSS_ATTR static uint8_t s_tx_buf[OTA_FRAME_MAX];
 
 static inline uint32_t now_ms(void)
 {
