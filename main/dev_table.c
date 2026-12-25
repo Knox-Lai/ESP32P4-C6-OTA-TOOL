@@ -117,8 +117,8 @@ static dev_entry_t *alloc_locked(void)
 /* 淘汰离线超过 TTL 的槽。返回删掉的个数（=0 表示表没动）。
  *
  * 时钟从 offline_since_ms（判离线那一刻）起算，不是 last_seen_ms：
- * 后者是"最后一次成功应答"，拿它算会把判灰前的那一轮心跳也吃进 20 s 里，
- * 界面上灰色只剩十来秒。
+ * 后者是"最后一次成功应答"，拿它算会把判灰前的那一轮心跳也吃进 1.5 s TTL 里，
+ * 界面上灰色时间会被进一步压缩。
  *
  * 只在 !online 时考虑：在线条目绝不删，判定依据仍是 miss 计数，
  * 与"掉线"语义完全一致。 */
@@ -250,7 +250,7 @@ int dev_table_online_count(void)
      *
      * 表里还有两类条目不能算进来：
      *   ① 拿到 DHCP 租约但从不响应发现协议的主机（PC / 手机 / 打印机）——
-     *      它们 3 s 后就会 online=false，但条目会一直留着（10 s 慢探一次）；
+     *      它们 18 s 宽限期过后就会 online=false，再过 1.5 s 达到 TTL 被淘汰；
      *   ② 真设备掉线后的旧记录。
      * 之前这里只判 online，结果"共 N 台"恒大于实际台数，用户看不懂。 */
     int n = 0;
@@ -650,13 +650,13 @@ static void note_miss_locked(dev_entry_t *e, uint32_t now_ms)
     /* 未识别条目刚进表（15 s 内）第一次失败先不算：
      * 真设备的 DHCP 租约一到就会触发一次立刻探测，而那一刻 httpd 可能还没起来
      * （尤其刚重启时）。APP_DEV_OFFLINE_MISS=1 之下，这一次失败就会判离线、
-     * 20 s 后删条目 —— 设备页会"闪一下又回来"。
+     * 1.5 s 后删条目 —— 设备页会"闪一下又回来"。
      * PC 不受影响：它也会被立即探一次，但每次失败都记 miss，宽限期一过就
-     * 置离线，20 s 后照样被淘汰。 */
+     * 置离线，1.5 s 后照样被淘汰。 */
     /* 两段宽限，都只在"设备刚出现、httpd 还没就绪"的窗口内生效：
      *   - 未识别条目：进表 APP_IDENTIFY_GRACE_MS 内不判离线；
      *   - mDNS 兜底识别的条目：mDNS 先响应、httpd 晚几秒才起（真机实测 10 s+），
-     *     宽限期内 probe_alive 的 TCP 单次失败不转离线，否则会被 5 s TTL
+     *     宽限期内 probe_alive 的 TCP 单次失败不转离线，否则会被 1.5 s TTL
      *     移出表再被 mDNS 加回来，界面反复掉线。 */
     const bool unid_grace = !e->identified &&
                             (uint32_t)(now_ms - e->last_seen_ms) < APP_IDENTIFY_GRACE_MS;
@@ -710,7 +710,7 @@ void dev_table_note_identify_miss(dev_entry_t *e, uint32_t now_ms)
     lock();
     note_miss_locked(e, now_ms);
     /* 重探排期（见头文件注释）。宽限期内 miss 虽在涨但 online 仍为 true，
-     * 所以按 miss 档位走快慢档；判离线后一律 8 s 等复活。 */
+     * 所以按 miss 档位走快慢档；判离线后一律按 APP_OFFLINE_PROBE_MS（2 s）等复活。 */
     const uint32_t iv = e->online
         ? ((e->miss < APP_IDENTIFY_FAST_TRIES) ? APP_IDENTIFY_RETRY_MS
                                                : APP_IDENTIFY_SLOW_MS)

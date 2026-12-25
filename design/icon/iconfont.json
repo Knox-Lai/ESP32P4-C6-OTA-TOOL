@@ -160,6 +160,13 @@
       "unicode_decimal": 59038
     },
     {
+      "icon_id": "12705539",
+      "name": "下拉箭头",
+      "font_class": "xialajiantou",
+      "unicode": "e60c",
+      "unicode_decimal": 58892
+    },
+    {
       "icon_id": "12711585",
       "name": "双模式切换",
       "font_class": "shuangmoshiqiehuan",

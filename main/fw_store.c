@@ -5,6 +5,7 @@
 #include "fw_store.h"
 
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,7 @@ static int        s_count = 0;
 static SemaphoreHandle_t s_scan_mtx  = NULL;
 
 static volatile bool s_dirty  = true;
+static char          s_int_prod[FW_STORE_PROD_LEN] = ""; /* 内部存储当前存的产品，缓存供 UI 只读 */
 static bool          s_sd_was = false;
 static volatile uint32_t s_gen = 0;      /* 每次扫描完成 +1，UI 靠它判断要不要重建列表 */
 static bool          s_special = false;  /* true = 只扫 /sdcard/special（特殊版本模式） */
@@ -160,8 +162,9 @@ static int scan_dir(const char *dir, const scan_tag_t *tag,
         it->size = (uint32_t)st.st_size;
         it->mtime = (st.st_mtime > 0) ? (uint32_t)st.st_mtime : 0;
         memcpy(it->path, path, strlen(path) + 1);
-        /* 文件名只留 basename，列表里不显示目录 */
-        snprintf(it->name, sizeof(it->name), "%s", de->d_name);
+        /* 文件名只留 basename，列表里不显示目录；d_name 是 256 B，按运行时精度截断 */
+        snprintf(it->name, sizeof(it->name), "%.*s",
+                 (int)sizeof(it->name) - 1, de->d_name);
         if (tag->product != NULL && tag->product[0] != '\0') {
             snprintf(it->product, sizeof(it->product), "%s", tag->product);
         }
@@ -327,6 +330,8 @@ static int scan_flat_tagged_dirs(const char *parent, fw_item_t *out, int cap, in
     return n;
 }
 
+static void detect_int_product(void);
+
 /* 排序与同名去重规则在 fw_store_pick.c（纯函数，宿主机可测） */
 int fw_store_scan(void)
 {
@@ -378,7 +383,23 @@ int fw_store_scan(void)
         /* 3) 旧目录与卡根：多数人早期直接把 .bin 丢在这两处，不能"看不见" */
         n = scan_dir(FW_STORE_SD_DIR, &flat, tmp, FW_STORE_MAX, n);
         n = scan_dir(BSP_SD_MOUNT_POINT, &flat, tmp, FW_STORE_MAX, n);
-        /* 4) 内部仓库 */
+        /* 4) 内部仓库：8 MB 只放一款产品，和 SD 卡一样按 <product>/[module/] 摆，
+         *    带上产品归属，避免不同产品的同名 IOTM/DMX 包互相认领；
+         *    旧平铺 /storage/fw 下的 .bin 放最后只读兼容。 */
+        for (int i = 0; i < prod_count(); i++) {
+            const prod_info_t *pc = prod_at(i);
+            if (pc == NULL) {
+                continue;
+            }
+            char dir[FW_STORE_PATH_LEN];
+            if (snprintf(dir, sizeof(dir), "%s/%s", FW_STORE_INT_DIR, pc->key) >=
+                (int)sizeof(dir)) {
+                continue;
+            }
+            const scan_tag_t tag = { .src = FW_SRC_FLASH, .product = pc->key, .module = NULL };
+            n = scan_dir(dir, &tag, tmp, FW_STORE_MAX, n);
+            n = scan_module_dirs(dir, FW_SRC_FLASH, pc->key, tmp, FW_STORE_MAX, n);
+        }
         const scan_tag_t flash = { .src = FW_SRC_FLASH, .product = NULL, .module = NULL };
         n = scan_dir(FW_STORE_INT_DIR, &flash, tmp, FW_STORE_MAX, n);
     }
@@ -394,6 +415,7 @@ int fw_store_scan(void)
     }
     free(tmp);
 
+    detect_int_product();
     s_dirty = false;
     s_gen++;
 
@@ -657,6 +679,181 @@ esp_err_t fw_store_remove(int idx)
     if (unlink(it.path) != 0) {
         return ESP_FAIL;
     }
+    fw_store_request_scan();
+    return ESP_OK;
+}
+
+/* ---------------- 内部存储单产品约束（无 SD 卡升级） ---------------- */
+
+static bool path_is_dir(const char *path)
+{
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+/* 递归删掉一个产品目录里的固件文件（不碰非固件文件），删空后由调用方 rmdir */
+static void clear_bin_tree(const char *dir, int *removed, uint32_t *bytes)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        char full[FW_STORE_PATH_LEN];
+        if (snprintf(full, sizeof(full), "%s/%s", dir, de->d_name) >=
+            (int)sizeof(full)) {
+            continue;
+        }
+        struct stat st;
+        if (stat(full, &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            clear_bin_tree(full, removed, bytes);
+            (void)rmdir(full);       /* 非空时失败，忽略 */
+        } else if (S_ISREG(st.st_mode) && has_bin_suffix(de->d_name)) {
+            if (unlink(full) == 0) {
+                if (removed != NULL) {
+                    (*removed)++;
+                }
+                if (bytes != NULL) {
+                    *bytes += (uint32_t)st.st_size;
+                }
+            } else {
+                ESP_LOGW(TAG, "内部存储删不掉 %s（errno=%d）", full, errno);
+            }
+        }
+    }
+    closedir(d);
+}
+
+/* 扫 /storage/fw 找当前存放的产品，结果缓存到 s_int_prod，UI 只读缓存不做磁盘 IO */
+static void detect_int_product(void)
+{
+    s_int_prod[0] = '\0';
+    if (!s_int_mounted) {
+        return;
+    }
+    DIR *d = opendir(FW_STORE_INT_DIR);
+    if (d == NULL) {
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        for (int i = 0; i < prod_count(); i++) {
+            const prod_info_t *pc = prod_at(i);
+            if (pc == NULL || strcasecmp(de->d_name, pc->key) != 0) {
+                continue;
+            }
+            char sub[FW_STORE_PATH_LEN];
+            if (snprintf(sub, sizeof(sub), "%s/%s", FW_STORE_INT_DIR, de->d_name) <
+                    (int)sizeof(sub) && path_is_dir(sub)) {
+                snprintf(s_int_prod, sizeof(s_int_prod), "%s", pc->key);
+                closedir(d);
+                return;
+            }
+        }
+    }
+    closedir(d);
+}
+
+const char *fw_store_int_product(void)
+{
+    return s_int_prod;
+}
+
+esp_err_t fw_store_int_clear_other(const char *keep_product,
+                                   int *removed, uint32_t *bytes,
+                                   char *old_product, size_t old_cap)
+{
+    if (removed != NULL) {
+        *removed = 0;
+    }
+    if (bytes != NULL) {
+        *bytes = 0;
+    }
+    if (old_product != NULL && old_cap > 0) {
+        old_product[0] = '\0';
+    }
+    if (!s_int_mounted) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    DIR *d = opendir(FW_STORE_INT_DIR);
+    if (d == NULL) {
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') {
+            continue;
+        }
+        const bool is_keep = (keep_product != NULL && keep_product[0] != '\0' &&
+                              strcasecmp(de->d_name, keep_product) == 0);
+        char full[FW_STORE_PATH_LEN];
+        if (snprintf(full, sizeof(full), "%s/%s", FW_STORE_INT_DIR, de->d_name) >=
+            (int)sizeof(full)) {
+            continue;
+        }
+        struct stat st;
+        if (stat(full, &st) != 0) {
+            continue;
+        }
+
+        if (S_ISDIR(st.st_mode)) {
+            if (is_keep) {
+                continue;
+            }
+            /* 只动已知的产品目录，避免误删用户自己建的其他目录 */
+            bool known = false;
+            for (int i = 0; i < prod_count(); i++) {
+                const prod_info_t *pc = prod_at(i);
+                if (pc != NULL && strcasecmp(de->d_name, pc->key) == 0) {
+                    known = true;
+                    if (old_product != NULL && old_cap > 0) {
+                        snprintf(old_product, old_cap, "%s", pc->key);
+                    }
+                    break;
+                }
+            }
+            if (!known) {
+                continue;
+            }
+            int r = 0;
+            uint32_t b = 0;
+            clear_bin_tree(full, &r, &b);
+            if (removed != NULL) {
+                *removed += r;
+            }
+            if (bytes != NULL) {
+                *bytes += b;
+            }
+            (void)rmdir(full);
+        } else if (S_ISREG(st.st_mode) && has_bin_suffix(de->d_name)) {
+            /* 旧平铺布局的固件没有产品归属，换产品时一并清掉防串味 */
+            if (unlink(full) == 0) {
+                if (removed != NULL) {
+                    (*removed)++;
+                }
+                if (bytes != NULL) {
+                    *bytes += (uint32_t)st.st_size;
+                }
+                if (old_product != NULL && old_cap > 0 && old_product[0] == '\0') {
+                    snprintf(old_product, old_cap, "old");
+                }
+            }
+        }
+    }
+    closedir(d);
+    detect_int_product();       /* 立即刷新缓存，UI 不用等后台重扫 */
     fw_store_request_scan();
     return ESP_OK;
 }

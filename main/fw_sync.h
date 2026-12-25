@@ -14,12 +14,13 @@
  *     见 fw_sync_err_str() 与 fw_sync_err_hint()。
  *
  * 三层来源（优先级从高到低）：
- *   1. `/sdcard/firmware/manifest.url`  一行 URL，现场换源用（不改代码）；
- *   2. `/sdcard/firmware/manifest.json` 里如果只写了一行 URL（有人就这么放），
+ *   1. `/sdcard/manifest.url`  一行 URL，现场换源用（不改代码）；
+ *   2. `/sdcard/manifest.json` 里如果只写了一行 URL（有人就这么放），
  *      当成换源指令，同时转存进 manifest.url，免得下次被缓存内容覆盖掉；
  *   3. 编译期默认地址 FW_SYNC_MANIFEST_URL。
  *
  * 落盘规则（和文档 §3.4 对固件的要求一致）：
+ *   清单缓存固定放 TF 卡根目录 `/sdcard/manifest.json`，不写进 firmware/；
  *   先写 `manifest.json.tmp`，HTTP 200 + 内容像 JSON 才 rename 覆盖正式文件；
  *   任何一步失败都删掉 tmp，**旧缓存原样保留**。
  *   没插 TF 卡时缓存写到内部 storage（`/storage/manifest.json`），
@@ -40,9 +41,11 @@ extern "C" {
 #define FW_SYNC_MANIFEST_URL \
     "https://strut-firmware.s3.us-east-2.amazonaws.com/firmwareDetails/prod/unifiedfirmwares.json"
 
-#define FW_SYNC_CACHE_PATH   "/sdcard/firmware/manifest.json"
+#define FW_SYNC_CACHE_PATH   "/sdcard/manifest.json"
 #define FW_SYNC_CACHE_ALT    "/storage/manifest.json"   /* 没插卡时的缓存位置 */
-#define FW_SYNC_URL_PATH     "/sdcard/firmware/manifest.url"
+#define FW_SYNC_URL_PATH     "/sdcard/manifest.url"
+/* 旧版换源指针位置，只读兼容（不再写入） */
+#define FW_SYNC_URL_PATH_OLD "/sdcard/firmware/manifest.url"
 /* 实测：压缩 2003 B / 明文 8316 B；上限给 32 KB，够清单再扩到三四十个产品 */
 #define FW_SYNC_MAX_BYTES    (32u * 1024u)
 #define FW_SYNC_TIMEOUT_MS   15000

@@ -1,8 +1,10 @@
 /**
  * @file  fw_dl.h
- * @brief 从清单下载固件到 TF 卡（"卡里没有就自己拉"）
+ * @brief 从清单下载固件（"本地没有就自己拉"）
  *
- * 文档 §3.1/§3.4 的那半截：清单能拉了，但 BIN 还得靠电脑拷 —— 这里补上。
+ * 落盘介质随 SD 卡在不在切换：插卡 → `/sdcard/firmware/<product>/<module>/`；
+ * 没插卡 → 内部 8 MB `/storage/fw/<product>/<module>/`，且只留一款产品，
+ * 下载别的产品前先删掉当前产品固件并把结果记在 status.purged 里给 UI 提示。
  *
  * 流程（每条固件）：
  *   清单里的 link → 补 https:// → 流式写 `<name>.tmp`（边写边算 MD5）
@@ -47,6 +49,9 @@ typedef struct {
     int      ok;                            /* 下载 + MD5 校验通过 */
     int      skip;                          /* 本地已有同名文件，跳过 */
     int      fail;
+    int      purged;                        /* 为腾空间清掉的内部存储旧固件数 */
+    uint32_t purged_bytes;                  /* 清除释放的字节数 */
+    char     purged_product[FW_STORE_PROD_LEN]; /* 被清掉的产品 key */
     char     last_err[96];                  /* 最近一次失败的原因 */
 } fw_dl_status_t;
 

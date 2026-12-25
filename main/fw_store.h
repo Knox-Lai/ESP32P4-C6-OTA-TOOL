@@ -8,7 +8,9 @@
  *   `/sdcard/firmware/`                     直接摊在 firmware/ 下的 .bin
  *   `/sdcard/fw/`                           旧目录（fw_store 第一版用的）
  *   `/sdcard/`                              卡根，多数人直接丢这里
- *   `/storage/fw/`                          内部 8 MB storage 分区，FAT + 磨损均衡
+ *   `/storage/fw/<product>/[module/]`        内部 8 MB storage 分区，FAT + 磨损均衡
+ *                                            （无 SD 卡时唯一固件来源，只容一款产品）
+ *   `/storage/fw/`                          旧平铺布局，仍只读兼容
  *
  * 同名文件在多个目录里都有时只保留一条，优先级：
  *   TF 卡 > 内部仓库，且 文档产品目录 > 平铺/旧目录 > 卡根。
@@ -128,6 +130,26 @@ bool fw_store_space(fw_src_t src, uint64_t *free_b);
 
 /** @brief 内部仓库是否挂载成功 */
 bool fw_store_int_mounted(void);
+
+/**
+ * @brief 内部存储当前存放的产品 key（空串 = 只有旧平铺文件或空）
+ * @note  返回静态缓冲，只读、读后即用；内部 8 MB 只放一款产品的全部固件。
+ */
+const char *fw_store_int_product(void);
+
+/**
+ * @brief 清除内部存储中除 keep_product 之外的所有固件，为下载另一产品腾空间
+ *
+ * 只动内部 storage：非 keep_product 的已知产品目录（含其模块子目录）以及
+ * 旧平铺布局下无产品归属的 .bin/.jffs2 一并删除；TF 卡一概不碰。
+ *
+ * @param removed/bytes    输出删除文件数与释放字节数，可为 NULL
+ * @param old_product/cap  输出被清掉的产品 key，可为 NULL
+ * @return ESP_OK 扫完；内部存储未挂载返回 ESP_ERR_INVALID_STATE
+ */
+esp_err_t fw_store_int_clear_other(const char *keep_product,
+                                   int *removed, uint32_t *bytes,
+                                   char *old_product, size_t old_cap);
 
 /** @brief "SD" / "FLASH" */
 const char *fw_src_str(fw_src_t s);

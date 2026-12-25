@@ -65,10 +65,11 @@
 #define APP_IDENTIFY_SLOW_MS        10000
 
 /* 未识别槽的"刚进表"宽限期：快探窗口内即使连续失败也不判离线，
- * 避免设备还在启动时被标灰、20 s 后被移出表。略大于快探总时长。 */
+ * 避免设备还在启动时被标灰、随后 1.5 s 内被移出表。18 s 略大于
+ * 1 s × 15 次快探总时长。 */
 #define APP_IDENTIFY_GRACE_MS       18000u
 
-/* 已识别设备的心跳间隔（连续 3 次无应答判离线，约 15 s） */
+/* 已识别设备的心跳间隔（判离线由更快的 TCP 判活 probe_alive 负责） */
 #define APP_POLL_INTERVAL_MS        5000
 
 /* 轮询任务的唤醒粒度：决定 DHCP 事件到首次 QUERY_INFO 的延迟上限 */
@@ -77,7 +78,7 @@
 /* 连续多少次无应答判离线。
  * 单次 TCP 判活受 IP Scan 扫描后 ARP 表抖动、设备 httpd 忙/会话回收影响，
  * 取 1 次会在设备刚被识别后立刻判离线；取 2 次即可压掉偶发失败，同时配合
- * 1.2 s 判活节拍约 2.4~3 s 判灰，比原来 3 次×3 s 快一截。 */
+ * 0.8 s 判活节拍约 1.6~2 s 判灰，比原来 3 次×3 s 快一截。 */
 #define APP_DEV_OFFLINE_MISS        2
 
 /* ---------------- 发现通道选择 ----------------
@@ -105,12 +106,13 @@
 
 /* 快速 mDNS 探测（仅用于加速"设备拔插/重新上线"的识别）：
  * 设备接入网络后会响应 mDNS 查询，但完整扫描要等满 3 s 窗口收齐所有应答。
- * Auto Scan 打开时约每 450 ms 做一次短窗口查询（只更新设备表，不碰
- * UI 的扫描状态/统计）。LAN 内 ESP 设备的 mDNS 应答通常几十毫秒内到齐，
- * 250 ms 够用；但 Linux 网关（WAC Home）上的 Avahi 对 PTR 这类共享记录有
- * 20~120 ms 随机延迟，启动忙时还会更久，250 ms 窗口会反复错过它，表现就是
- * "WAC Home 上线很慢，要等 30 s 一轮的完整扫描才出现"。放宽到 500 ms：
- * 插上设备到识别仍约 1 s，同时覆盖共享记录延迟与慢应答方。 */
+ * Auto Scan 打开时，两轮快探的间隔阈值 APP_DISC_MDNS_FAST_MS = 200 ms，
+ * 每次查询窗口 APP_DISC_MDNS_FAST_TIMEOUT_MS = 500 ms，加上主循环末尾的
+ * 200 ms 休眠，实际约每 700 ms 一轮（只更新设备表，不碰 UI 的扫描状态/统计）。
+ * LAN 内 ESP 设备的 mDNS 应答通常几十毫秒内到齐，250 ms 够用；但 Linux 网关
+ * （WAC Home）上的 Avahi 对 PTR 这类共享记录有 20~120 ms 随机延迟，启动忙时
+ * 还会更久，250 ms 窗口会反复错过它，表现就是 "WAC Home 上线很慢，要等 30 s
+ * 一轮的完整扫描才出现"。放宽到 500 ms 窗口，同时覆盖共享记录延迟与慢应答方。 */
 #define APP_DISC_MDNS_FAST_MS          200
 #define APP_DISC_MDNS_FAST_TIMEOUT_MS  500
 
@@ -129,10 +131,10 @@
 #define APP_REST_POLL_MS            8000
 
 /* 轻量在线判活周期：只对已识别设备做 TCP 80 判活，不读 /device。
- * 1.2 s 一拍 + APP_DEV_OFFLINE_MISS=2 → 约 2.4~3 s 判灰（原来 2 s 一拍约 4 s）；
+ * 0.8 s 一拍 + APP_DEV_OFFLINE_MISS=2 → 约 1.6~2 s 判灰（原来 2 s 一拍约 4 s）；
  * 判活成功会清零 miss，偶发一次失败不会再被累加放大。已离线设备按
  * APP_OFFLINE_PROBE_MS 复探。 */
-#define APP_REST_ALIVE_MS           1200
+#define APP_REST_ALIVE_MS           800
 
 /* 兜底直探（mDNS 收不到组播时，如 WiFi/C6 路径、交换机 IGMP snooping）：
  * 对表内"有 IP 但未识别"的槽直接 POST /device，只试 80 端口。
@@ -151,14 +153,14 @@
 /* mDNS 快速探测里对新设备/未补全设备的 /device 短超时。
  * 快速轮每 ~700 ms 跑一次，一次 POST 若卡满 3 s 会把整条发现循环（拔线判活、
  * 淘汰、下一轮快探）一起堵住；刚启动的 Linux 网关（WAC Home）httpd 晚就绪时
- * 恰好容易卡在这里。1.2 s 内没回就先按 mDNS 兜底入表（立刻显示在线），
+ * 恰好容易卡在这里。1 s 内没回就先按 mDNS 兜底入表（立刻显示在线），
  * 完整身份由 8 s 心跳或下一轮快速轮补全。 */
-#define APP_REST_QUICK_HTTP_TIMEOUT_MS  1200
+#define APP_REST_QUICK_HTTP_TIMEOUT_MS  1000
 
 /* /device 超时后的"HTTP 忙"宽限（ms）。
  * 设备 TCP 80 能连上、只是 /device 响应超过 3 s 时（Ventrix 偶发如此），
- * 说明设备本身在线，只是 httpd 被上一次请求占住；紧跟着的 2 s 轻量 TCP
- * 判活会连吃两次失败，被 APP_DEV_OFFLINE_MISS=2 判成离线 → 3 s 后移出表
+ * 说明设备本身在线，只是 httpd 被上一次请求占住；紧跟着的 0.8 s 轻量 TCP
+ * 判活会连吃两次失败，被 APP_DEV_OFFLINE_MISS=2 判成离线 → 1.5 s 后移出表
  * → 下一轮 mDNS 又加回来，界面反复掉线。这里从超时那一刻给一段宽限：
  * 宽限期内 TCP 判活失败只记 miss 不转离线，等设备缓过来或被 mDNS/心跳
  * 正常刷新；宽限到期后仍连续失败才判离线（真拔线只多等这一小段）。 */
@@ -170,8 +172,9 @@
 
 /* 判离线后的复探间隔：留一条"复活"通道，设备重新上电/恢复后能自己回到 ONLINE。
  *
- * 与 APP_REST_ALIVE_MS / APP_DEV_OFFLINE_TTL_MS 配合：判离线后 2 s 复探一次，
- * 2.5 s TTL 内还有 1 次机会，短暂 HTTP 繁忙/ARP 抖动恢复后可直接救回来。 */
+ * 与 APP_REST_ALIVE_MS（0.8 s）/ APP_DEV_OFFLINE_TTL_MS（1.5 s）配合：
+ * 判离线 2 s 后才复探，已晚于 1.5 s 的淘汰 TTL；TTL 内要救回得靠
+ * mDNS 应答、DHCP 租约或心跳把 online 拉回，复探只在条目尚未淘汰时生效。 */
 #define APP_OFFLINE_PROBE_MS        2000
 
 /* 判离线后多久从设备表里删掉。
@@ -180,14 +183,15 @@
  * 出现在设备页上 —— 用户看到的是一台早就拔了电的设备，还占掉了新设备的名额。
  * 删掉不影响复活：设备再上电时 DHCP 租约 / mDNS / 兜底直探都会让它重新进表。
  *
- * 留 2.5 s 补救窗口（判灰后 APP_OFFLINE_PROBE_MS 2 s 复探一次，可救回一次），
+ * 留 1.5 s 补救窗口（mDNS 应答、DHCP 租约或心跳在此期间恢复即可救回；
+ * APP_OFFLINE_PROBE_MS = 2 s 晚于本窗口，见上文），
  * 既不会再像 600 ms 那样把短暂抖动放大成上下线，也不会让拔掉的设备在列表里
- * 挂太久：离线约 2.5~3 s 判灰、再过 2.5 s 移出。时钟从**判离线那一刻**起算
+ * 挂太久：离线约 1.6~2 s 判灰、再过 1.5 s 移出。时钟从**判离线那一刻**起算
  * （dev_entry_t.offline_since_ms），不是最后一次应答。
  *
- * 代价：设备断线后约 5 s 从列表消失；本工具发起的升级不受影响：
- * ota_busy 期间跳过了心跳，不会判离线。 */
-#define APP_DEV_OFFLINE_TTL_MS      1500u
+ * 代价：设备断线后约 3~3.5 s 从列表消失；本工具发起的升级不受影响：
+ * ota_busy 期间跳过了心跳与判活，不会判离线。 */
+#define APP_DEV_OFFLINE_TTL_MS      2500u
 
 /* ---------------- 固件升级 ---------------- */
 /* 走 IoT_Interface 文档的 Basic OTA：POST http://<ip>/ota，

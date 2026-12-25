@@ -4,7 +4,7 @@
  *
  * 清单**不是**本地固定文件，而是这个地址上的内容（有人维护、随时更新）：
  *   https://strut-firmware.s3.us-east-2.amazonaws.com/firmwareDetails/prod/unifiedfirmwares.json
- * TF 卡上的 `/sdcard/firmware/manifest.json` 只是它的缓存，由 fw_sync.c 负责拉取。
+ * TF 卡根目录的 `/sdcard/manifest.json` 只是它的缓存，由 fw_sync.c 负责拉取。
  *
  * 结构（真实文件，比文档 §2.2 的示例大得多 —— 顶层有 11 个产品，
  * 我们只用其中 colorscaping / ventrix 等受支持的产品）：
@@ -87,7 +87,7 @@ esp_err_t fw_manifest_parse_filter(const char *json, fw_mf_item_t *out, int max,
                                    const char *const *products, int nprod);
 
 /**
- * @brief 从文件读并解析（通常是 /sdcard/firmware/manifest.json 缓存）
+ * @brief 从文件读并解析（通常是 /sdcard/manifest.json 缓存）
  * @note  文件上限 32 KB（真实清单约 9 KB，且会随产品增加而变大）；按实际大小堆分配。
  */
 esp_err_t fw_manifest_load(const char *path, fw_mf_item_t *out, int max, int *n);

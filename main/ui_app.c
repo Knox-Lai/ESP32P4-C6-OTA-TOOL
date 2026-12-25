@@ -115,7 +115,7 @@ typedef enum {
     APP_ABOUT,         /* 设置 → 关于（设备信息 + 本机固件升级） */
     APP_FW,            /* 设置 → 固件更新（拉清单/下载新固件/删旧固件） */
     APP_DISC,          /* 设置 → 设备发现（mDNS / IP Scan + Auto Scan） */
-    APP_FILES,         /* 设置 → 文件（仅特殊版本模式：TF 卡目录树只读浏览） */
+    APP_FILES,         /* 设置 → 文件（TF 卡目录树只读浏览，两种模式常驻） */
     APP_TZ,            /* 设置 → 时区（子页，单选 UTC 偏移） */
     APP_COUNT,
 } app_id_t;
@@ -150,7 +150,7 @@ static bool      s_dev_have_sig  = false;
 static bool      s_dev_last_link = false;   /* 链路断/通时空态文案不同，需要重建 */
 
 /* 设备详情：认 IP，不认下标。
- * 离线超过 APP_DEV_OFFLINE_TTL_MS（20 s）的条目会被设备表删掉，后面的槽整体前移 ——
+ * 离线超过 APP_DEV_OFFLINE_TTL_MS（1.5 s）的条目会被设备表删掉，后面的槽整体前移 ——
  * 按刷新时的下标取快照会把隔壁那台的版本画上来，用户再点"升级这台"就刷错了。 */
 static uint32_t  s_detail_ip  = 0;
 
@@ -207,6 +207,7 @@ static bool        s_special_mode = false;
  * 所以五行模块队列、左右双卡、版本号全部撤掉，进度改用**每行的底色宽度**
  * （按这台需要升级的模块数等分），颜色即结论。细节仍然在串口 plan 与日志里。
  */
+static lv_obj_t *s_upg_src     = NULL;   /* 统计栏：固件来源（SD firmware / SD special / 内部存储） */
 static lv_obj_t *s_upg_sb_dev  = NULL;   /* 状态栏：接入 N 台 */
 static lv_obj_t *s_upg_sb_done = NULL;   /* 状态栏：完成 N */
 static lv_obj_t *s_upg_sb_todo = NULL;   /* 状态栏：待升级 N */
@@ -217,7 +218,9 @@ static lv_obj_t *s_upg_btn     = NULL;   /* 取消：只在真的在干活时出
 static lv_obj_t *s_upg_btn_lbl = NULL;
 
 /* 每行四件套：底色进度层 / 在线点 / 设备名 / 右侧一句话状态。
- * 底色层建在最底下（文字之后建才能压在上面），宽度 = 需升级模块的完成度。 */
+ * 底色层建在最底下（文字之后建才能压在上面），宽度 = 需升级模块的完成度。
+ * s_upg_row_card 存整行卡片，供状态变化时只挪 y 位置重排，不重建控件。 */
+static lv_obj_t *s_upg_row_card[APP_DEV_MAX];
 static lv_obj_t *s_upg_row_bg[APP_DEV_MAX];
 static lv_obj_t *s_upg_row_dot[APP_DEV_MAX];
 static lv_obj_t *s_upg_row_st[APP_DEV_MAX];
@@ -264,6 +267,9 @@ static bool     s_upg_single   = false;  /* 本次停留锁定单台模式（重
  * 记下挂牌时的扫描代次，代次变了才允许自动起步。正常版本恒 true。 */
 static bool     s_upg_store_ready = true;
 static uint32_t s_upg_scan_gen    = 0;
+/* 无卡内部存储下载前的确认弹窗（挂 lv_layer_top，和升级确认框同一套做法） */
+static lv_obj_t *s_fwp_int_modal  = NULL;
+
 /* 升级中"返回/取消"的二次确认框（挂 lv_layer_top，和密码浮层同一套做法） */
 static lv_obj_t *s_upg_modal      = NULL;
 static bool     s_upg_modal_back  = false;  /* 确认后是否顺带退出升级页 */
@@ -363,6 +369,8 @@ typedef enum {
     FWP_FAIL,         /* 出错：s_fwp_err = 文案 key */
 } fw_page_st_t;
 
+static lv_obj_t *s_fwp_hint    = NULL;   /* 说明卡文字：插卡/无卡各一套 */
+static lv_obj_t *s_fwp_c_card_hdr = NULL;/* 对比表第 3 列头：卡上 / 内部 */
 static lv_obj_t *s_fwp_status  = NULL;   /* 大字结论 */
 static lv_obj_t *s_fwp_detail  = NULL;   /* 清单时间 / 结果明细 */
 static lv_obj_t *s_fwp_bar     = NULL;   /* 下载进度条 */
@@ -381,6 +389,9 @@ static bool     s_fwp_cancel_req = false;/* 用户点了取消下载 */
 static int      s_fwp_btn_kind = -1;     /* 判重：0 隐藏 1 下载 2 重试 3 取消 */
 static int      s_fwp_bar_shown = -1;    /* 进度条显隐判重 */
 static int      s_fwp_bar_pct  = -1;
+static int64_t  s_fwp_prog_us  = 0;      /* 进度文字节流：上次写入时间 */
+static int      s_fwp_prog_pct = -1;     /* 上次写入时的整批百分比 */
+static int      s_fwp_prog_cur = -2;     /* 上次写入时的文件序号 */
 static uint32_t s_fwp_col_shown = 0xFFFFFFFFu;
 
 /* 线上 vs 卡上版本对比表：行数上限 = 单产品最多模块数（当前 ColorScaping 5 /
@@ -898,7 +909,7 @@ static void upg_on_enter(void);      /* 定义在升级页那一节 */
 static void upg_confirm_cancel(bool back);  /* 升级中返回/取消确认框 */
 static void upg_confirm_close(void);
 static void fw_on_enter(void);       /* 定义在设置 → 固件更新那一节 */
-static void fl_on_enter(void);       /* 定义在设置 → 文件那一节（特殊版本模式） */
+static void fl_on_enter(void);       /* 定义在设置 → 文件那一节 */
 
 static void page_show(app_id_t id, bool animate)
 {
@@ -1799,11 +1810,21 @@ static esp_err_t upg_run_start(void)
     return err;
 }
 
-/* 用本地固件自动起步一次；失败原因留给状态行（不弹窗）。 */
+/* 当前固件来源文案 key：特殊模式 > SD 卡 firmware > 内部存储 */
+static i18n_str_t fw_src_label(void)
+{
+    if (s_special_mode) {
+        return SRC_SD_SPECIAL;
+    }
+    return bsp_sdcard_mounted() ? SRC_SD_FW : SRC_INT;
+}
+
+/* 用本地固件自动起步一次；失败原因留给状态行（不弹窗）。
+ * 没插 SD 卡时只要内部 8 MB 仓库已挂载就照常升级，固件来自 /storage/fw。 */
 static void upg_auto_start(void)
 {
-    if (!bsp_sdcard_mounted() && bsp_sdcard_mount_now() != ESP_OK) {
-        s_upg_block_key = U_ERR_NO_SD;
+    if (!bsp_sdcard_mounted() && (s_special_mode || !fw_store_int_mounted())) {
+        s_upg_block_key = U_ERR_NO_SD;   /* special 模式只认 SD special，无卡不降级 */
         return;
     }
     if (upg_run_start() != ESP_OK) {
@@ -2035,6 +2056,7 @@ static void build_upg_list(void)
         lv_label_set_long_mode(st, LV_LABEL_LONG_CLIP);
         lv_obj_align(st, LV_ALIGN_RIGHT_MID, -16, 0);
 
+        s_upg_row_card[r] = c;
         s_upg_row_bg[r]   = bg;
         s_upg_row_dot[r]  = dot;
         s_upg_row_st[r]   = st;
@@ -2110,6 +2132,7 @@ static void build_upg_list(void)
             lv_label_set_long_mode(st, LV_LABEL_LONG_CLIP);
             lv_obj_align(st, LV_ALIGN_RIGHT_MID, -16, 0);
 
+            s_upg_row_card[r]  = c;
             s_upg_row_bg[r]    = bg;
             s_upg_row_dot[r]   = dot;
             s_upg_row_st[r]    = st;
@@ -2282,6 +2305,23 @@ static void row_sep(lv_obj_t *parent, int y, int w, int x0);
  *   y=160  设备卡 424   （行区 336 + 状态行 + 取消；行高 68 / 步进 76，4 台满屏）
  *   底边留 16
  */
+static uint32_t s_upg_src_col = 0xFFFFFFFFu;
+
+/* 统计栏中部标注当前固件来源，三类：SD 卡 firmware / SD 卡 special / 内部存储 */
+static void upg_render_src(void)
+{
+    if (s_upg_src == NULL) {
+        return;
+    }
+    const i18n_str_t key = fw_src_label();
+    set_txt(s_upg_src, i18n_t(key));
+    const uint32_t col = (key == SRC_SD_SPECIAL) ? C_ORANGE : C_BLUE;
+    if (col != s_upg_src_col) {
+        s_upg_src_col = col;
+        lv_obj_set_style_text_color(s_upg_src, lv_color_hex(col), LV_PART_MAIN);
+    }
+}
+
 static void build_upgrade(lv_obj_t *page)
 {
     /* 唯一的大卡片：统计栏 + 灰线 + 设备列表 + 底部状态行/按钮都装在里面。
@@ -2294,9 +2334,14 @@ static void build_upgrade(lv_obj_t *page)
     lv_obj_set_size(sb, 984, 56);
 
     s_upg_sb_dev = text(sb, "-", UI_F_SMALL, C_TXT, 24, 0);
-    lv_obj_set_width(s_upg_sb_dev, 240);
+    lv_obj_set_width(s_upg_sb_dev, 200);
     lv_label_set_long_mode(s_upg_sb_dev, LV_LABEL_LONG_CLIP);
     lv_obj_align(s_upg_sb_dev, LV_ALIGN_LEFT_MID, 24, 0);
+
+    s_upg_src = text(sb, "", UI_F_SMALL, C_BLUE, 240, 0);
+    lv_obj_set_width(s_upg_src, 232);   /* "File source: Internal storage" 英文约 210 px；478 起是统计项 */
+    lv_label_set_long_mode(s_upg_src, LV_LABEL_LONG_CLIP);
+    lv_obj_align(s_upg_src, LV_ALIGN_LEFT_MID, 240, 0);
 
     s_upg_sb_done = sb_item(sb, -356, C_GREEN);
     s_upg_sb_todo = sb_item(sb, -190, C_ORANGE);
@@ -2348,22 +2393,33 @@ static void build_upgrade(lv_obj_t *page)
 
     /* 页面一建好就填一次，别让用户看到半秒的空列表 */
     build_upg_list();
+    upg_render_src();
 }
 
-/* 当前在线且已识别的设备里，有没有哪台在最近一轮调度里查不到计划？
- * 用于"自动全升"页面停留期间又插入新设备时，自动再起一轮，无需点重试。 */
-static bool upg_has_unplanned(void)
+/* 收集当前在线已识别、但最近一轮调度里查不到计划的设备 IP。
+ * 页面停留期间又插入新设备时，只把这些新设备交给下一轮，不重跑已出结论的
+ * 设备；退出升级页再进来时会话台账已清，首次起步仍走全量自动检测。 */
+static int upg_collect_unplanned(uint32_t *ips, int cap)
 {
+    int n = 0;
     for (int i = 0; i < s_upg_row_n && i < APP_DEV_MAX; i++) {
         if (!s_upg_row_ready[i] || s_upg_row_ip[i] == 0) {
             continue;
         }
         ota_sched_brief_t br;
         if (!ota_sched_brief(s_upg_row_ip[i], &br) || !br.has) {
-            return true;
+            if (ips != NULL && n < cap) {
+                ips[n] = s_upg_row_ip[i];
+            }
+            n++;
         }
     }
-    return false;
+    return n;
+}
+
+static bool upg_has_unplanned(void)
+{
+    return upg_collect_unplanned(NULL, 0) > 0;
 }
 
 /* 当前接入里还没出终态结论（无计划/准备中/升级中/缺固件待补）的台数。
@@ -2427,16 +2483,26 @@ static void upg_page_fill(void)
     }
 
     /* 自动模式：上一轮已结束，但页面停留期间又接入了新设备（它不在上一轮
-     * 任务列表里，ota_sched_brief 查不到计划）→ 自动再起一轮把它带上。
-     * 中途接入而本轮还在跑的设备由 ota_sched 的自动补录直接加进当前批，
+     * 任务列表里，ota_sched_brief 查不到计划）→ 只对这些新设备起一轮定向升级，
+     * 不重新判版/下发已出结论的设备，避免绿色"升级完成"被重判成灰色"已最新"。
+     * 退出升级页再进来时 upg_on_enter() 清会话台账，首次自动起步仍全量重检。
+     * 中途接入且本轮还在跑的设备由 ota_sched 的自动补录加进当前批；
      * 走到这里的是"批已收尾后才识别出来"的情况。 */
     if (!sched_run && s_auto_stage == AUTO_IDLE && s_upg_entered &&
         !s_upg_single &&
         ss.st == OTA_SCHED_DONE && s_upg_block_key == 0 &&
-        !dl_run && !s_sync_busy && !s_fwp_post_busy &&
-        upg_has_unplanned()) {
-        ESP_LOGI(TAG, "发现新接入设备，自动开始新一轮升级");
-        upg_auto_start();
+        !dl_run && !s_sync_busy && !s_fwp_post_busy) {
+        uint32_t new_ips[APP_DEV_MAX];
+        const int new_n = upg_collect_unplanned(new_ips, APP_DEV_MAX);
+        if (new_n > 0) {
+            ESP_LOGI(TAG, "发现 %d 台新接入设备，仅对新设备开始升级", new_n);
+            if (ota_sched_start(new_ips, new_n) == ESP_OK) {
+                s_auto_stage = AUTO_STARTED;
+            } else {
+                ESP_LOGE(TAG, "新设备升级起不来（有任务在跑？）");
+                s_upg_block_key = U_AUTO_WAIT;
+            }
+        }
     }
 
     /* ---- 状态栏：接入 / 完成 / 待升级 / 失败 ---- */
@@ -2461,35 +2527,61 @@ static void upg_page_fill(void)
         set_txt(s_upg_sb_fail, b);
     }
 
-    /* ---- 每行：底色宽度 + 一句话结论 ---- */
-    for (int i = 0; i < s_upg_row_n && i < APP_DEV_MAX; i++) {
-        upg_row_vm_t vm;
-        upg_row_brief(s_upg_row_ip[i], &vm);
-
-        if (vm.pct != s_upg_row_pct[i]) {
-            s_upg_row_pct[i] = vm.pct;
-            if (vm.pct <= 0) {
-                lv_obj_add_flag(s_upg_row_bg[i], LV_OBJ_FLAG_HIDDEN);
-            } else {
-                int w = (934 * vm.pct) / 1000;
-                if (w < 6) {
-                    w = 6;
-                }
-                lv_obj_set_size(s_upg_row_bg[i], w, 66);
-                lv_obj_remove_flag(s_upg_row_bg[i], LV_OBJ_FLAG_HIDDEN);
+    /* ---- 每行：底色宽度 + 一句话结论 ----
+     * 还在升级/待处理的行（vm.pending）始终排在已出结论（升级完成 / 已最新 /
+     * 失败 / 已取消）之上，两组内部保持设备表原顺序。只挪卡片 y，不重建控件，
+     * 所以行状态变化时不会整表闪一下。 */
+    {
+        static upg_row_vm_t s_vm[APP_DEV_MAX];
+        static int          s_ord[APP_DEV_MAX];
+        const int n = (s_upg_row_n < APP_DEV_MAX) ? s_upg_row_n : APP_DEV_MAX;
+        for (int i = 0; i < n; i++) {
+            upg_row_brief(s_upg_row_ip[i], &s_vm[i]);
+        }
+        int top = 0, bot = n;
+        for (int i = n - 1; i >= 0; i--) {   /* 已出结论的从后往前填，保持原序 */
+            if (!s_vm[i].pending) {
+                s_ord[--bot] = i;
             }
         }
-
-        if (vm.bg != 0 && vm.bg != s_upg_row_bgcol[i]) {
-            s_upg_row_bgcol[i] = vm.bg;
-            lv_obj_set_style_bg_color(s_upg_row_bg[i], lv_color_hex(vm.bg), LV_PART_MAIN);
+        for (int i = 0; i < n; i++) {        /* 进行中的从前往后填，保持原序 */
+            if (s_vm[i].pending) {
+                s_ord[top++] = i;
+            }
         }
+        for (int slot = 0; slot < n; slot++) {
+            const int i = s_ord[slot];
+            upg_row_vm_t *vm = &s_vm[i];
+            lv_obj_t *card = s_upg_row_card[i];
+            if (card != NULL && lv_obj_get_y(card) != slot * 76) {
+                lv_obj_set_y(card, slot * 76);
+            }
 
-        set_txt(s_upg_row_st[i], vm.txt);
+            if (vm->pct != s_upg_row_pct[i]) {
+                s_upg_row_pct[i] = vm->pct;
+                if (vm->pct <= 0) {
+                    lv_obj_add_flag(s_upg_row_bg[i], LV_OBJ_FLAG_HIDDEN);
+                } else {
+                    int w = (934 * vm->pct) / 1000;
+                    if (w < 6) {
+                        w = 6;
+                    }
+                    lv_obj_set_size(s_upg_row_bg[i], w, 66);
+                    lv_obj_remove_flag(s_upg_row_bg[i], LV_OBJ_FLAG_HIDDEN);
+                }
+            }
 
-        if (vm.fg != s_upg_row_stcol[i]) {
-            s_upg_row_stcol[i] = vm.fg;
-            lv_obj_set_style_text_color(s_upg_row_st[i], lv_color_hex(vm.fg), LV_PART_MAIN);
+            if (vm->bg != 0 && vm->bg != s_upg_row_bgcol[i]) {
+                s_upg_row_bgcol[i] = vm->bg;
+                lv_obj_set_style_bg_color(s_upg_row_bg[i], lv_color_hex(vm->bg), LV_PART_MAIN);
+            }
+
+            set_txt(s_upg_row_st[i], vm->txt);
+
+            if (vm->fg != s_upg_row_stcol[i]) {
+                s_upg_row_stcol[i] = vm->fg;
+                lv_obj_set_style_text_color(s_upg_row_st[i], lv_color_hex(vm->fg), LV_PART_MAIN);
+            }
         }
     }
 
@@ -2797,7 +2889,7 @@ static void mode_special_confirm(void)
     text(c, i18n_t(MODE_SPECIAL_TITLE), UI_F_LARGE, C_TXT, 28, 20);
 
     static const i18n_str_t k_tips[] = {
-        MODE_SPECIAL_TIP1, MODE_SPECIAL_TIP2, MODE_SPECIAL_TIP3, MODE_SPECIAL_TIP4,
+        MODE_SPECIAL_TIP1, MODE_SPECIAL_TIP2, MODE_SPECIAL_TIP3,
     };
     for (int i = 0; i < (int)(sizeof(k_tips) / sizeof(k_tips[0])); i++) {
         lv_obj_t *l = text(c, i18n_t(k_tips[i]), UI_F_BASE, C_SUB, 28, 70 + i * 56);
@@ -2921,7 +3013,8 @@ static lv_obj_t *set_row_h(lv_obj_t *parent, int y, int w, int h, const char *ic
 
     int shift = 0;
     if (chevron) {
-        lv_obj_t *ar = text(r, ">", UI_F_SMALL, C_LINE, 0, 0);
+        /* 箭头用次主文字色而非分隔线色：C_LINE 在白卡片上几乎看不见 */
+        lv_obj_t *ar = text(r, ">", UI_F_SMALL, C_TXT2, 0, 0);
         lv_obj_align(ar, LV_ALIGN_RIGHT_MID, -4, 0);
         shift = 24;
     }
@@ -3115,7 +3208,7 @@ static void build_bright(lv_obj_t *page)
 static bool wifi_modal_open(void)
 {
     return s_pw_modal != NULL || s_cn_mask != NULL || s_disc_addr_modal != NULL ||
-           s_upg_modal != NULL;
+           s_upg_modal != NULL || s_fwp_int_modal != NULL;
 }
 
 /* 失败原因的一句话文案。
@@ -4087,7 +4180,7 @@ static void wifi_row_long_cb(lv_event_t *e)
 
 /* ---- 列表 ---- */
 
-/* 分组标题：全大写小字 + 灰色，尺寸对齐 iOS 的"Known Networks"那种分隔条。
+/* 分组标题：Sentence case 小字 + 灰色，尺寸对齐 iOS 的"Known networks"那种分隔条。
  * 高度由调用方按 WIFI_GROUP_H 记账。 */
 static void wifi_group_title(lv_obj_t *parent, int y, i18n_str_t s)
 {
@@ -4557,14 +4650,13 @@ static void build_settings(lv_obj_t *page)
                            disc_open_cb, NULL, true, 0);
     y += 124 + 8;
 
-    /* ---- 固件：固件更新 + 升级模式（6 + 56×2 + 6 = 124） ----
+    /* ---- 固件：固件更新 + 升级模式 + 文件（6 + 56×3 + 6 = 180） ----
      * 升级模式决定固件源/升级页形态，是"固件更新"的附属开关，跟在其下；
-     * 两行一起从"通用"里拆出来单独成组。
-     * 特殊版本模式下多一行"文件"（TF 卡目录浏览器），卡片加高到 180。 */
+     * "文件"（TF 卡目录浏览器）始终显示，两种模式都能只读查看卡上目录。 */
     text(body, i18n_t(SET_FIRMWARE), UI_F_SMALL, C_SUB, 32, y);
     y += 20;
 
-    const int fw_card_h = s_special_mode ? 180 : 124;
+    const int fw_card_h = 180;
     lv_obj_t *f = card(body, 20, y, 984, fw_card_h, 20);
 
     /* 固件更新行右侧不显示检查结果：在线清单只在点进子页后才拉。 */
@@ -4617,12 +4709,10 @@ static void build_settings(lv_obj_t *page)
         lv_obj_add_event_cb(s_mode_sw, mode_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
     }
 
-    /* 特殊版本模式：第三行"文件"——只读浏览 TF 卡目录树，确认特殊固件摆放位置 */
-    if (s_special_mode) {
-        row_sep(f, 6 + 2 * ROW_H, 894, 66);
-        set_row_h(f, 6 + 2 * ROW_H, 936, ROW_H, ICO_FILE, i18n_t(SET_FILES), "",
-                  files_open_cb, NULL, true, 0);
-    }
+    /* 第三行"文件"：只读浏览 TF 卡目录树，两种模式都常驻显示 */
+    row_sep(f, 6 + 2 * ROW_H, 894, 66);
+    set_row_h(f, 6 + 2 * ROW_H, 936, ROW_H, ICO_FILE, i18n_t(SET_FILES), "",
+              files_open_cb, NULL, true, 0);
     y += fw_card_h + 8;
 
     /* ---- 关于 ---- */
@@ -4648,7 +4738,7 @@ static void build_settings(lv_obj_t *page)
     lv_obj_t *vr = text(a, APP_VERSION, UI_F_SMALL, C_SUB, 0, 0);
     lv_obj_align(vr, LV_ALIGN_RIGHT_MID, -48, 0);
 
-    lv_obj_t *ar = text(a, ">", UI_F_SMALL, C_LINE, 0, 0);
+    lv_obj_t *ar = text(a, ">", UI_F_SMALL, C_TXT2, 0, 0);
     lv_obj_align(ar, LV_ALIGN_RIGHT_MID, -24, 0);
     y += 56;
 
@@ -5242,7 +5332,7 @@ static lv_obj_t *disc_addr_subrow(lv_obj_t *parent, int y, const char *label,
     lv_obj_t *ar = NULL;
     int shift = -4;
     if (editable) {
-        ar = text(r, ">", UI_F_SMALL, C_LINE, 0, 0);
+        ar = text(r, ">", UI_F_SMALL, C_TXT2, 0, 0);
         lv_obj_align(ar, LV_ALIGN_RIGHT_MID, -4, 0);
         shift = -24;
     }
@@ -5298,13 +5388,13 @@ static void build_disc(lv_obj_t *page)
     disc_refresh_ui();
 }
 
-/* ---------------- 设置 → 文件（特殊版本模式下的 TF 卡目录浏览器） ----------------
+/* ---------------- 设置 → 文件（TF 卡目录浏览器） ----------------
  *
- * 只在 s_special_mode 下从设置页进入。只读浏览 TF 卡目录树：从 /sdcard 起，
- * 目录行带箭头（收起 ">" / 展开 "v"），点一下在下方缩进列出子项，再点收起；
- * 文件行只读不操作（绝不改动卡上文件）。现场用来确认"特殊版本固件究竟摆在
- * 卡的哪个目录、文件名对不对"。FAT 系统目录（System Volume Information 等）
- * 自动过滤不显示。
+ * 设置页"文件"行常驻，正常/特殊两种模式都可进入。只读浏览 TF 卡目录树：
+ * 从 /sdcard 起，目录行带 iconfont 下拉箭头（收起 ▶ ICO_CARET_RIGHT /
+ * 展开 ▼ ICO_CARET_DOWN），点一下在下方缩进列出子项，再点收起；文件行只读
+ * 不操作（绝不改动卡上文件）。现场用来确认卡上固件摆在哪个目录、文件名对不对。
+ * FAT 系统目录（System Volume Information 等）自动过滤不显示。
  *
  * 目录遍历（opendir/readdir/stat）不进 LVGL 任务：起一次性后台任务扫目标层，
  * 结果先落全局 tmp[] 再插入扁平化的可见树 ent[]（按 depth 缩进），置 generation；
@@ -5357,6 +5447,9 @@ static lv_obj_t *s_fl_status   = NULL;
 static lv_obj_t *s_fl_list     = NULL;
 static lv_obj_t *s_fl_row[FL_ENTRY_MAX] = {NULL};
 static uint32_t  s_fl_drawn_gen = 0;   /* 已绘制代次判重 */
+/* 列表行字体 + iconfont fallback：目录行内嵌 e60c/e60d 箭头字形，
+ * 不额外预建 40 个图标对象。语言切换会整页重建，进 build_files 时重取一次。 */
+static lv_font_t s_fl_font;
 
 static void fl_scan_task(void *arg);
 
@@ -5655,6 +5748,11 @@ static void files_open_cb(lv_event_t *e)
 
 static void build_files(lv_obj_t *page)
 {
+    /* 拷一份当前语言的大字号字体头，挂 ui_icon_24 作缺字回退，
+     * 让行文本里的 U+E60C/E60D 走 iconfont 而不是显示方框 */
+    s_fl_font = *i18n_font(UI_TXT_LARGE);
+    s_fl_font.fallback = &ui_icon_24;
+
     /* 当前路径 + 条目数/错误 + 只读提示 */
     lv_obj_t *c = card(page, 20, CONTENT_Y, 984, 100, 20);
     s_fl_path_lbl = text(c, BSP_SD_MOUNT_POINT, UI_F_LARGE, C_TXT, 24, 6);
@@ -5694,6 +5792,7 @@ static void build_files(lv_obj_t *page)
         lv_obj_set_style_radius(r, 8, LV_STATE_PRESSED);
         lv_obj_add_flag(r, LV_OBJ_FLAG_HIDDEN);   /* 等第一次扫描结果按 n 显示 */
         s_fl_row[i] = text(r, "", UI_F_LARGE, C_TXT, 12, ty);
+        lv_obj_set_style_text_font(s_fl_row[i], &s_fl_font, LV_PART_MAIN);
         lv_obj_set_width(s_fl_row[i], 912);
         lv_label_set_long_mode(s_fl_row[i], LV_LABEL_LONG_DOT);
         if (i < FL_ENTRY_MAX - 1) {
@@ -5748,9 +5847,9 @@ static void fl_refresh_ui(void)
         indent[sp] = '\0';
 
         if (en->is_dir) {
-            /* 目录：箭头（收起 > / 展开 v）+ 名字，蓝色 */
+            /* 目录：iconfont 箭头（收起 ▶ / 展开 ▼）+ 名字，蓝色 */
             snprintf(line, sizeof(line), "%s%s %s", indent,
-                     en->expanded ? "v" : ">", en->name);
+                     en->expanded ? ICO_CARET_DOWN : ICO_CARET_RIGHT, en->name);
             lv_obj_set_style_text_color(lbl, lv_color_hex(C_BLUE), LV_PART_MAIN);
         } else {
             char sz[24];
@@ -5765,10 +5864,12 @@ static void fl_refresh_ui(void)
 /* ---------------- 设置 → 固件更新 ---------------- */
 
 /* 拉清单和清理旧固件各起独立任务：
- *   - fw_sync_manifest 是阻塞 HTTPS，需要 12 KB 栈（见 fw_sync.h）；
+ *   - fw_sync_manifest 是阻塞 HTTPS，gzip 路径的 tinfl_decompressor 占 11 KB 栈，
+ *     加上 TLS 握手要求调用方至少留 16 KB 空闲栈（见 fw_sync.h @warning）；
+ *     12 KB 会在拉清单时直接栈溢出重启，所以这里给 24 KB（与 shell 任务一致）；
  *   - 清理前的重扫/目录重建全在任务里做，避免卡住 LVGL 的 400 ms 节拍。
  * 页面侧只轮询状态（fwp_poll），后台任务用 volatile 标志交棒。 */
-#define FWP_SYNC_TASK_STACK  12288
+#define FWP_SYNC_TASK_STACK  24576
 #define FWP_POST_TASK_STACK  8192
 
 static void fw_open_cb(lv_event_t *e)
@@ -5786,16 +5887,10 @@ static void fw_on_enter(void)
     if (s_special_mode) {
         return;
     }
-    /* 先把已有的目录（缓存清单 + 卡上文件）建出来，进页面就能看到对比表；
-     * 随后检查任务再拉一次线上清单刷新它。已有目录时 ensure 只比一下 mtime。 */
-    if (fw_catalog_count() == 0) {
-        /* 卡可能还没挂载（刚开机直接点进来）：不先挂卡的话目录里只剩内部
-         * 仓库那份旧清单，卡上实际版本全显示不出来。 */
-        if (!bsp_sdcard_mounted()) {
-            (void)bsp_sdcard_mount_now();
-        }
-        (void)fw_catalog_ensure();
-    }
+    /* 不在 page_show 的滑入动画里同步挂卡 / 扫卡 / 解析清单：
+     * 这些都是几十到几百毫秒的阻塞活，卡住 LVGL 帧会让动画一顿一顿地闪。
+     * 目录已有缓存时直接显示，没有则由 fwp_sync_task 在后台挂卡并重建目录，
+     * 拉完清单再一次性刷新对比表。 */
     if (s_fwp_st == FWP_CHECK || s_fwp_st == FWP_DL || s_fwp_st == FWP_FINISH) {
         return;
     }
@@ -5898,7 +5993,7 @@ static void fwp_begin_check(void)
         s_fwp_st = FWP_CHECK;
         return;
     }
-    if (!bsp_sdcard_mounted() && bsp_sdcard_mount_now() != ESP_OK) {
+    if (!bsp_sdcard_mounted() && !fw_store_int_mounted()) {
         s_fwp_st  = FWP_FAIL;
         s_fwp_err = U_ERR_NO_SD;
         return;
@@ -5929,7 +6024,7 @@ static void fwp_start_dl(void)
         s_fwp_err = FW_BUSY_UPG;
         return;
     }
-    if (!bsp_sdcard_mounted() && bsp_sdcard_mount_now() != ESP_OK) {
+    if (!bsp_sdcard_mounted() && !fw_store_int_mounted()) {
         s_fwp_st  = FWP_FAIL;
         s_fwp_err = U_ERR_NO_SD;
         return;
@@ -5950,6 +6045,80 @@ static void fwp_start_dl(void)
     s_fwp_st = FWP_DL;
 }
 
+/* ---------------- 无卡内部存储下载确认弹窗 ----------------
+ * 没插 SD 卡时固件落在内部 8 MB storage，只放得下一款产品。
+ * 点"下载最新固件"先弹窗讲清规则，换产品时点名要删哪个，
+ * 免得底部一行小字被忽略、下载完才发现旧固件没了。 */
+static void int_dl_close(void)
+{
+    if (s_fwp_int_modal != NULL) {
+        lv_obj_delete(s_fwp_int_modal);
+        s_fwp_int_modal = NULL;
+    }
+}
+
+static void int_dl_cancel_cb(lv_event_t *e)
+{
+    (void)e;
+    int_dl_close();
+}
+
+static void int_dl_ok_cb(lv_event_t *e)
+{
+    (void)e;
+    int_dl_close();
+    fwp_start_dl();
+}
+
+static void int_dl_confirm(void)
+{
+    if (s_fwp_int_modal != NULL || fw_dl_busy() || ota_sched_busy()) {
+        return;
+    }
+    const char *in_prod = fw_store_int_product();
+    const bool switching = (in_prod[0] != '\0' &&
+                            strcasecmp(in_prod, s_fwp_prod) != 0);
+
+    lv_obj_t *modal = plain(lv_layer_top());
+    lv_obj_set_pos(modal, 0, 0);
+    lv_obj_set_size(modal, BSP_LCD_H_RES, BSP_LCD_V_RES);
+    lv_obj_set_style_bg_color(modal, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(modal, LV_OPA_40, LV_PART_MAIN);
+    lv_obj_add_flag(modal, LV_OBJ_FLAG_CLICKABLE);
+    s_fwp_int_modal = modal;
+
+    lv_obj_t *c = card(modal, (BSP_LCD_H_RES - 600) / 2,
+                       (BSP_LCD_V_RES - 420) / 2, 600, 420, 24);
+    text(c, i18n_t(FW_INT_DL_TITLE), UI_F_LARGE, C_TXT, 28, 20);
+
+    /* 三条规则分点列出，每条留 56 px（最多可容两行），视觉上比整段长句清楚 */
+    const i18n_str_t tips[3] = { FW_INT_TIP1, FW_INT_TIP2, FW_INT_TIP3 };
+    for (int i = 0; i < 3; i++) {
+        lv_obj_t *tip = text(c, i18n_t(tips[i]), UI_F_BASE, C_SUB,
+                             28, 66 + i * 56);
+        lv_obj_set_width(tip, 544);
+        lv_label_set_long_mode(tip, LV_LABEL_LONG_MODE_WRAP);
+    }
+
+    char impact[160];
+    if (switching) {
+        snprintf(impact, sizeof(impact), i18n_t(FW_INT_SWITCH_FMT),
+                 in_prod, s_fwp_prod);
+    } else {
+        snprintf(impact, sizeof(impact), i18n_t(FW_INT_TARGET_FMT), s_fwp_prod);
+    }
+    lv_obj_t *imp = text(c, impact, UI_F_BASE,
+                         switching ? C_ORANGE : C_BLUE, 28, 248);
+    lv_obj_set_width(imp, 544);
+    lv_label_set_long_mode(imp, LV_LABEL_LONG_MODE_WRAP);
+
+    upg_confirm_btn(c, 28, 336, 260, 56, i18n_t(W_CANCEL),
+                    0x8E8E93, 0x6E6E73, int_dl_cancel_cb);
+    upg_confirm_btn(c, 312, 336, 260, 56, i18n_t(FW_INT_CONFIRM),
+                    switching ? 0xD93025 : C_BLUE,
+                    switching ? 0xA51E15 : 0x0062CC, int_dl_ok_cb);
+}
+
 static void fwp_btn_cb(lv_event_t *e)
 {
     (void)e;
@@ -5962,7 +6131,11 @@ static void fwp_btn_cb(lv_event_t *e)
         return;
     }
     if (s_fwp_st == FWP_READY && s_fwp_need > 0) {
-        fwp_start_dl();
+        if (!bsp_sdcard_mounted()) {
+            int_dl_confirm();
+        } else {
+            fwp_start_dl();
+        }
         return;
     }
     if (s_fwp_st == FWP_FAIL) {
@@ -5995,6 +6168,7 @@ static bool fwp_mani_time_str(char *out, size_t cap)
     return true;
 }
 
+static void fwp_render_tabs(void);
 static void fwp_render_cmp(void);
 
 static void fwp_render(void)
@@ -6017,11 +6191,14 @@ static void fwp_render(void)
 
     char mtime[32];
     const bool has_mt = fwp_mani_time_str(mtime, sizeof(mtime));
+    char mfbuf[96];
     if (has_mt) {
-        snprintf(detbuf, sizeof(detbuf), i18n_t(U_MF_FMT), mtime);
+        snprintf(mfbuf, sizeof(mfbuf), i18n_t(U_MF_FMT), mtime);
     } else {
-        snprintf(detbuf, sizeof(detbuf), "%s", i18n_t(U_MF_NONE));
+        snprintf(mfbuf, sizeof(mfbuf), "%s", i18n_t(U_MF_NONE));
     }
+    /* 详情行始终带固件来源，明确这次是在和 SD 卡还是内部存储比对 */
+    snprintf(detbuf, sizeof(detbuf), "%s | %s", i18n_t(fw_src_label()), mfbuf);
     det_txt = detbuf;
 
     switch (s_fwp_st) {
@@ -6039,6 +6216,7 @@ static void fwp_render(void)
             btn     = 1;
             btn_lbl = i18n_t(FW_BTN_DL);
             btn_col = C_BLUE;
+            /* 无卡换产品会删旧固件的提示改在点击下载时弹窗确认，不挤在底部小字里 */
         } else {
             st_txt = i18n_t(U_FW_LATEST);
             st_col = C_GREEN;
@@ -6112,13 +6290,24 @@ static void fwp_render(void)
         pct      = 100;
         break;
 
-    case FWP_DONE:
+    case FWP_DONE: {
         st_txt = i18n_t(U_FW_LATEST);
         st_col = C_GREEN;
-        snprintf(detbuf, sizeof(detbuf), i18n_t(FW_DONE_FMT),
-                 s_fwp_ok, s_fwp_skip, s_fwp_pruned);
-        det_txt = detbuf;
-        break;
+        char purge[96] = "";
+        if (ds.purged > 0) {
+            snprintf(purge, sizeof(purge), i18n_t(FW_INT_PURGE_FMT),
+                     ds.purged_product[0] ? ds.purged_product : "-",
+                     ds.purged, (unsigned)(ds.purged_bytes / 1024u));
+        }
+        if (purge[0] != '\0') {
+            snprintf(progbuf, sizeof(progbuf), i18n_t(FW_DONE_INT_FMT),
+                     s_fwp_ok, s_fwp_skip, purge);
+        } else {
+            snprintf(progbuf, sizeof(progbuf), i18n_t(FW_DONE_FMT),
+                     s_fwp_ok, s_fwp_skip, s_fwp_pruned);
+        }
+        prog_txt = progbuf;
+        break; }
 
     case FWP_FAIL:
     default:
@@ -6128,6 +6317,12 @@ static void fwp_render(void)
         btn     = 2;
         btn_lbl = i18n_t(U_RETRY);
         btn_col = C_BLUE;
+        if (ds.purged > 0) {
+            snprintf(progbuf, sizeof(progbuf), i18n_t(FW_INT_PURGE_FMT),
+                     ds.purged_product[0] ? ds.purged_product : "-",
+                     ds.purged, (unsigned)(ds.purged_bytes / 1024u));
+            prog_txt = progbuf;
+        }
         break;
     }
 
@@ -6140,7 +6335,24 @@ static void fwp_render(void)
         }
     }
     set_txt(s_fwp_detail, det_txt);
-    set_txt(s_fwp_prog, prog_txt);
+    /* 进度文字节流：下载中的 KB 数字每 400 ms 都在变，936 px 宽标签每拍重绘
+     * 会加重单缓冲刷屏负担。只在换文件、整批进度跨 2% 或满 1 s 时写一次；
+     * 进度条本身仍按 1% 实时更新。 */
+    if (s_fwp_st == FWP_DL) {
+        const int64_t now = esp_timer_get_time();
+        if (s_fwp_prog_us == 0 || ds.cur != s_fwp_prog_cur ||
+            pct >= s_fwp_prog_pct + 2 || (now - s_fwp_prog_us) >= 1000000) {
+            set_txt(s_fwp_prog, prog_txt);
+            s_fwp_prog_us  = now;
+            s_fwp_prog_pct = pct;
+            s_fwp_prog_cur = ds.cur;
+        }
+    } else {
+        s_fwp_prog_us  = 0;
+        s_fwp_prog_pct = -1;
+        s_fwp_prog_cur = -2;
+        set_txt(s_fwp_prog, prog_txt);
+    }
 
     /* 进度条：只有下载/收尾阶段出现 */
     if (s_fwp_bar != NULL) {
@@ -6171,7 +6383,24 @@ static void fwp_render(void)
         }
     }
 
-    fwp_render_cmp();
+    /* 说明卡：无卡时的内部存储约束已在下载确认弹窗里说明，底部不再重复提示 */
+    if (s_fwp_hint != NULL) {
+        lv_obj_t *hint_card = lv_obj_get_parent(s_fwp_hint);
+        if (bsp_sdcard_mounted()) {
+            lv_obj_remove_flag(hint_card, LV_OBJ_FLAG_HIDDEN);
+            set_txt(s_fwp_hint, i18n_t(FW_HINT));
+        } else {
+            lv_obj_add_flag(hint_card, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    fwp_render_tabs();
+    /* 拉清单 / 下载期间冻结对比表：保持进页时的快照，等清单落地、目录重建
+     * 完成后一次性刷新。否则 400 ms 一拍里 s_sync_ok 与目录代次的变化会让
+     * 整张表跳变；下载期间表内容本就不变，白算只会拖慢刷新。 */
+    if (s_fwp_st != FWP_IDLE && s_fwp_st != FWP_CHECK && s_fwp_st != FWP_DL) {
+        fwp_render_cmp();
+    }
 }
 
 /* 切换固件更新页当前处理的产品。检查/下载/清理进行中不切：状态机按
@@ -6344,7 +6573,8 @@ static void fwp_render_cmp(void)
     char sig[512] = "";
     int  sig_n = 0;
 
-    fwp_render_tabs();
+    set_txt(s_fwp_c_card_hdr,
+            bsp_sdcard_mounted() ? i18n_t(FW_CMP_CARD) : i18n_t(FW_CMP_LOCAL));
 
     /* 没有网络或本次拉清单失败时，缓存清单里的"线上版本"不能当成最新值展示：
      * 线上列与状态统一显示 "-"（卡上版本仍照常显示，方便现场核对卡里有什么）。 */
@@ -6421,20 +6651,21 @@ static void fwp_render_cmp(void)
 
 static void build_fw(lv_obj_t *page)
 {
-    /* 状态卡（164）：结论 + 清单时间 + 进度条 + 文件进度 + 动作按钮 */
-    lv_obj_t *c = card(page, 20, CONTENT_Y, 984, 164, 20);
+    /* 状态卡（184）：结论 + 清单时间 + 进度条 + 文件进度 + 动作按钮。
+     * 上边距留 16 px，详情/进度行用基准字号，避免贴边和小字拥挤。 */
+    lv_obj_t *c = card(page, 20, CONTENT_Y, 984, 184, 20);
 
-    s_fwp_status = text(c, "-", UI_F_LARGE, C_SUB, 24, 6);
+    s_fwp_status = text(c, "-", UI_F_LARGE, C_SUB, 24, 16);
     lv_obj_set_width(s_fwp_status, 936);
     lv_label_set_long_mode(s_fwp_status, LV_LABEL_LONG_CLIP);
 
-    s_fwp_detail = text(c, "", UI_F_SMALL, C_SUB, 24, 42);
+    s_fwp_detail = text(c, "", UI_F_BASE, C_SUB, 24, 52);
     lv_obj_set_width(s_fwp_detail, 936);
     lv_label_set_long_mode(s_fwp_detail, LV_LABEL_LONG_CLIP);
 
     s_fwp_bar = lv_bar_create(c);
     lv_obj_remove_flag(s_fwp_bar, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_pos(s_fwp_bar, 24, 68);
+    lv_obj_set_pos(s_fwp_bar, 24, 84);
     lv_obj_set_size(s_fwp_bar, 936, 8);
     lv_bar_set_range(s_fwp_bar, 0, 100);
     lv_bar_set_value(s_fwp_bar, 0, LV_ANIM_OFF);
@@ -6443,11 +6674,11 @@ static void build_fw(lv_obj_t *page)
     lv_obj_set_style_radius(s_fwp_bar, 4, LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(s_fwp_bar, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
 
-    s_fwp_prog = text(c, "", UI_F_SMALL, C_TXT, 24, 82);
+    s_fwp_prog = text(c, "", UI_F_BASE, C_TXT, 24, 98);
     lv_obj_set_width(s_fwp_prog, 936);
     lv_label_set_long_mode(s_fwp_prog, LV_LABEL_LONG_CLIP);
 
-    s_fwp_btn = pw_button(c, 24, 108, 300, 44, i18n_t(FW_BTN_DL),
+    s_fwp_btn = pw_button(c, 24, 132, 300, 44, i18n_t(FW_BTN_DL),
                           C_BLUE, 0xFFFFFF, fwp_btn_cb);
     s_fwp_btn_lbl = lv_obj_get_child(s_fwp_btn, 0);
     if (s_fwp_btn_lbl != NULL) {
@@ -6456,15 +6687,18 @@ static void build_fw(lv_obj_t *page)
     s_fwp_btn_kind  = 0;
     s_fwp_bar_shown = 1;
     s_fwp_bar_pct   = 0;
+    s_fwp_prog_us   = 0;
+    s_fwp_prog_pct  = -1;
+    s_fwp_prog_cur  = -2;
     s_fwp_col_shown = 0xFFFFFFFFu;
     /* 初始：按钮和进度条都藏起来，由 fwp_render 按状态决定露谁 */
     lv_obj_add_flag(s_fwp_btn, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_fwp_bar, LV_OBJ_FLAG_HIDDEN);
 
-    /* 版本对比表（252）：产品切换条 + 表头 + 可滚动模块行（ColorScaping 5 /
+    /* 版本对比表（232）：产品切换条 + 表头 + 可滚动模块行（ColorScaping 5 /
      * WAC Home 2 / Ventrix 3 行）。超过 5 行时在表内纵向滚动，不动页面布局。
      * 列 = 模块 / 线上 / 卡上 / 状态。 */
-    lv_obj_t *t = card(page, 20, CONTENT_Y + 172, 984, 252, 20);
+    lv_obj_t *t = card(page, 20, CONTENT_Y + 192, 984, 232, 20);
 
     /* 产品切换条：三款支持产品各有各的模块表，点哪个看哪个（下载/清旧也按它） */
     for (int i = 0; i < FWP_TAB_N && i < prod_count(); i++) {
@@ -6490,39 +6724,39 @@ static void build_fw(lv_obj_t *page)
 
     text(t, i18n_t(FW_CMP_MODULE), UI_F_SMALL, C_SUB, 24, 54);
     text(t, i18n_t(FW_CMP_ONLINE), UI_F_SMALL, C_SUB, 190, 54);
-    text(t, i18n_t(FW_CMP_CARD),   UI_F_SMALL, C_SUB, 440, 54);
+    s_fwp_c_card_hdr = text(t, i18n_t(FW_CMP_CARD), UI_F_SMALL, C_SUB, 440, 54);
     text(t, i18n_t(FW_CMP_STATUS), UI_F_SMALL, C_SUB, 700, 54);
     row_sep(t, 78, 936, 24);
 
     lv_obj_t *rows = plain(t);
     lv_obj_set_pos(rows, 0, 84);
-    lv_obj_set_size(rows, 984, 158);
+    lv_obj_set_size(rows, 984, 140);
     lv_obj_add_flag(rows, LV_OBJ_FLAG_CLICKABLE);   /* 滚动判定要求可点 */
     lv_obj_add_flag(rows, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_scroll_dir(rows, LV_DIR_VER);
     lv_obj_set_scrollbar_mode(rows, LV_SCROLLBAR_MODE_AUTO);
 
     for (int i = 0; i < FWP_CMP_N; i++) {
-        const int y = i * 30;
+        const int y = i * 28;
         s_fwp_c_mod[i]    = text(rows, "", UI_F_BASE, C_TXT, 24, y);
         s_fwp_c_online[i] = text(rows, "-", UI_F_BASE, C_TXT, 190, y);
         s_fwp_c_card[i]   = text(rows, "-", UI_F_BASE, C_TXT, 440, y);
         s_fwp_c_st[i]     = text(rows, "-", UI_F_BASE, C_SUB, 700, y);
         s_fwp_c_col[i]    = 0xFFFFFFFFu;
         if (i < FWP_CMP_N - 1) {
-            row_sep(rows, y + 27, 936, 24);
+            row_sep(rows, y + 26, 936, 24);
         }
     }
 
     /* 说明卡（68：3 行小字 × 18 行高 = 54） */
     lv_obj_t *h = card(page, 20, CONTENT_Y + 432, 984, 68, 18);
-    lv_obj_t *ht = mk_label(h);
-    lv_label_set_text(ht, i18n_t(FW_HINT));
-    lv_obj_set_style_text_font(ht, UI_F_SMALL, LV_PART_MAIN);
-    lv_obj_set_style_text_color(ht, lv_color_hex(C_SUB), LV_PART_MAIN);
-    lv_obj_set_width(ht, 936);
-    lv_label_set_long_mode(ht, LV_LABEL_LONG_MODE_WRAP);
-    lv_obj_set_pos(ht, 24, 6);
+    s_fwp_hint = mk_label(h);
+    lv_label_set_text(s_fwp_hint, i18n_t(FW_HINT));
+    lv_obj_set_style_text_font(s_fwp_hint, UI_F_SMALL, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_fwp_hint, lv_color_hex(C_SUB), LV_PART_MAIN);
+    lv_obj_set_width(s_fwp_hint, 936);
+    lv_label_set_long_mode(s_fwp_hint, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_pos(s_fwp_hint, 24, 6);
 }
 
 /* ---------------- 刷新 ---------------- */
@@ -6600,10 +6834,13 @@ static void refresh_cb(lv_timer_t *t)
 
     /* ---- 公共数据 ---- */
     bool link = net_eth_link_up();
+    /* 信息页网络卡与发现/升级链路保持一致：以太网优先，WiFi STA 兜底。
+     * 只连 WiFi 到路由器时以太网没有 DHCP 地址，原来这里固定读 net_eth_netif()
+     * 会显示 0.0.0.0 / DOWN，而设备发现与升级实际已经在走 WiFi STA。 */
     esp_netif_ip_info_t ipinfo = {0};
-    esp_netif_t *nif = net_eth_netif();
-    if (nif != NULL) {
-        esp_netif_get_ip_info(nif, &ipinfo);
+    bool wifi_ip = false;
+    if (!net_eth_get_ip_info(&ipinfo)) {
+        wifi_ip = net_wifi_get_ip_info(&ipinfo);
     }
 
     /* ---- 顶部状态栏（全局，所有页面都显示） ----
@@ -6765,6 +7002,7 @@ static void refresh_cb(lv_timer_t *t)
 
     /* ---- 升级页：正常 / 特殊版本共用同一张全自动页 ---- */
     if (s_cur == APP_UPGRADE) {
+        upg_render_src();       /* 插拔卡 / 切模式后立刻更新来源标注 */
         if (s_special_mode) {
             /* 特殊版本：等进页面挂的那次 /sdcard/special 重扫完成才允许自动起步 */
             if (!s_upg_store_ready && fw_store_generation() != s_upg_scan_gen) {
@@ -6813,6 +7051,14 @@ static void refresh_cb(lv_timer_t *t)
                 snprintf(ibuf, sizeof(ibuf), "%s %s",
                          sp == ETH_SPEED_10M ? "10M" : "100M",
                          dp == ETH_DUPLEX_HALF ? "half" : "full");
+            } else {
+                snprintf(ibuf, sizeof(ibuf), "%s", i18n_t(S_LINK_UP));
+            }
+        } else if (wifi_ip) {
+            /* 以太网没插、WiFi STA 已连上路由器：链路是在线的，别显示 DOWN */
+            const int8_t rssi = net_wifi_rssi();
+            if (rssi > -127) {
+                snprintf(ibuf, sizeof(ibuf), "%s  %d dBm", i18n_t(S_LINK_UP), (int)rssi);
             } else {
                 snprintf(ibuf, sizeof(ibuf), "%s", i18n_t(S_LINK_UP));
             }
@@ -7213,7 +7459,7 @@ static void build_all(void)
     header(s_page[APP_DISC], i18n_t(SET_DISCOVERY), NULL);
     build_disc(s_page[APP_DISC]);
 
-    /* 文件浏览子页：特殊版本模式下的 TF 卡目录树（只读） */
+    /* 文件浏览子页：TF 卡目录树（只读，两种模式都可进入） */
     header(s_page[APP_FILES], i18n_t(SET_FILES), NULL);
     build_files(s_page[APP_FILES]);
 
@@ -7295,6 +7541,9 @@ static void ui_app_rebuild(void)
     s_fwp_btn_kind  = -1;
     s_fwp_bar_shown = -1;
     s_fwp_bar_pct   = -1;
+    s_fwp_prog_us   = 0;
+    s_fwp_prog_pct  = -1;
+    s_fwp_prog_cur  = -2;
     s_fwp_col_shown = 0xFFFFFFFFu;
     for (int i = 0; i < FWP_CMP_N; i++) {
         s_fwp_c_mod[i]    = NULL;
@@ -7336,6 +7585,8 @@ static void ui_app_rebuild(void)
     s_disc_ic_ip      = NULL;
     s_disc_drawn_mode = -1;
     disc_addr_close();
+    /* 固件更新页的内部存储确认弹窗同样挂在 lv_layer_top，重建时显式拆掉 */
+    int_dl_close();
 
     /* 文件浏览子页：行 label 都是新对象，判重缓存归位；扫描状态保留 */
     for (int i = 0; i < FL_ENTRY_MAX; i++) {

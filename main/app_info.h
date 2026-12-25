@@ -13,8 +13,8 @@
 #ifndef APP_INFO_H
 #define APP_INFO_H
 
-/* 产品名，不翻译 */
-#define APP_NAME     "Automatic Firmware Update Tool"
+/* 产品名，不翻译；英文按 Sentence case 只大写句首 */
+#define APP_NAME     "Automatic firmware update tool"
 
 /* 显示用版本号，带 "v" 前缀。界面关于页和网页都直接显示这个串。 */
 #define APP_VERSION  "v1.5"

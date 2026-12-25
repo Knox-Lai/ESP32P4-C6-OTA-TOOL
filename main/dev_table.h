@@ -157,7 +157,7 @@ typedef struct {
      * 紧接着 probe_alive 的 TCP 80 单次失败会立刻把它判离线；TTL 移出表后
      * 下一次 mDNS 又加回来，界面反复"掉线几次"。
      * 宽限期内 miss 照记但不转离线；/device 一旦读通（apply_identity）清 0，
-     * 之后拔线仍按 1 次失败快速判离线。
+     * 之后拔线仍按 APP_DEV_OFFLINE_MISS 次失败快速判离线。
      * 除启动宽限外，/device 超时（TCP 可达、HTTP 慢）也会把截止时刻推到
      * APP_HTTP_SLOW_GRACE_MS 之后（dev_table_note_http_slow），避免一次慢响应
      * 让紧随其后的 TCP 判活失败级联成离线。
@@ -166,7 +166,7 @@ typedef struct {
     /**
      * 判离线的时刻，0 = 在线（或还没判过）。
      * 淘汰按这个时间算，不按 last_seen_ms：last_seen 是"最后一次成功应答"，
-     * 用它会让 TTL 把判灰前的 8 s 也算进去，界面上灰色一闪就没。
+     * 用它会让 TTL 把判灰前的一轮心跳时间也算进去，界面上灰色一闪就没。
      */
     uint32_t offline_since_ms;
 } dev_entry_t;
@@ -337,7 +337,7 @@ void dev_table_note_alive(dev_entry_t *e, uint32_t now_ms);
  * 所以失败后必须在这里排期：
  *   - 仍在线：快档 APP_IDENTIFY_RETRY_MS × APP_IDENTIFY_FAST_TRIES 次，之后
  *     APP_IDENTIFY_SLOW_MS 慢档（覆盖"租约先到、httpd 晚几秒才起"的窗口）；
- *   - 判离线：APP_OFFLINE_PROBE_MS（与 note_miss 的复活复探节奏一致）。
+ *   - 判离线：APP_OFFLINE_PROBE_MS（2 s，与 note_miss 的复活复探节奏一致）。
  */
 void dev_table_note_identify_miss(dev_entry_t *e, uint32_t now_ms);
 
@@ -353,7 +353,7 @@ void dev_table_poll_pass(uint32_t now_ms, dev_poll_cb_t cb);
 void dev_table_refresh_online(uint32_t now_ms);
 
 /**
- * @brief 淘汰离线超过 APP_DEV_OFFLINE_TTL_MS（2.5 s）的条目。
+ * @brief 淘汰离线超过 APP_DEV_OFFLINE_TTL_MS（1.5 s）的条目。
  * @return 本次删掉的个数；0 = 表没动（不会递增 s_gen，UI 不白重建）
  *
  * @note  REST 真机路径下 APP_DISC_LEGACY=0，poll_pass 不编译，要靠 REST 的

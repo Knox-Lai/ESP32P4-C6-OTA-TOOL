@@ -31,11 +31,12 @@ static bool product_supported(const char *p)
     return prod_is_supported(p);
 }
 
-/* 清单放在哪：文档 §2.3 是 firmware/manifest.json；卡根是早期手工摆法；
- * 内部仓库那份给"没插卡也能跑"的场合。按顺序找，第一个读成功的算数。 */
+/* 清单放在哪：卡根 /sdcard/manifest.json 是 fw_sync 的固定缓存位置（优先）；
+ * firmware/manifest.json 为旧位置兼容；内部仓库那份给"没插卡也能跑"的场合。
+ * 按顺序找，第一个读成功的算数。 */
 static const char *const k_mani_paths[] = {
-    FW_STORE_FW_ROOT "/" FW_STORE_MANI_NAME,
     BSP_SD_MOUNT_POINT "/" FW_STORE_MANI_NAME,
+    FW_STORE_FW_ROOT "/" FW_STORE_MANI_NAME,
     FW_STORE_INT_MOUNT "/" FW_STORE_MANI_NAME,
 };
 
@@ -166,7 +167,7 @@ esp_err_t fw_catalog_refresh(void)
         s_mani_path[0] = '\0';
     }
     if (!s_mani_ok) {
-        ESP_LOGW(TAG, "没有可用的清单（找过 %s/manifest.json、卡根、内部仓库）"
+        ESP_LOGW(TAG, "没有可用的清单（找过卡根、%s/manifest.json、内部仓库）"
                       "：只按文件名列固件，没有版本与 MD5", FW_STORE_FW_ROOT);
     }
 

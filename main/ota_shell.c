@@ -876,8 +876,8 @@ static void fw_print_list(void)
     if (n == 0) {
         printf("\r\n[固件] 0 项\r\n"
                "  按文档摆：.bin 放 %s/<product>/，清单放 %s/manifest.json\r\n"
-               "  旧目录 %s 和卡根也认，插卡后自动出现\r\n\r\n",
-               FW_STORE_FW_ROOT, FW_STORE_FW_ROOT, FW_STORE_SD_DIR);
+               "  旧目录 %s 和 firmware/ 里的旧清单也认，插卡后自动出现\r\n\r\n",
+               FW_STORE_FW_ROOT, BSP_SD_MOUNT_POINT, FW_STORE_SD_DIR);
         free(items);
         return;
     }
@@ -1023,7 +1023,7 @@ static void print_manifest_state(void)
         printf("\r\n[清单] 没有：没联网、卡上也没有 %s/" FW_STORE_MANI_NAME "\r\n"
                "        现在只按文件名列固件（版本/MD5 显示 -），升级照样能做：\r\n"
                "        左边选设备、下面选 IOTM/SCM/DCM，点开始即可\r\n",
-               FW_STORE_FW_ROOT);
+               BSP_SD_MOUNT_POINT);
         return;
     }
 
@@ -1050,7 +1050,7 @@ static void fwcat_list(const fw_cat_entry_t *cat, int n, const char *product)
                "  不需要联网：把 .bin 拷到 %s/<product>/ 就能用\r\n"
                "  想要版本/MD5 才需要清单（%s/manifest.json，可联网 fwsync 拉）\r\n"
                "  product = colorscaping / wachome / ventrix\r\n\r\n",
-               FW_STORE_FW_ROOT, FW_STORE_FW_ROOT);
+               FW_STORE_FW_ROOT, BSP_SD_MOUNT_POINT);
         return;
     }
 

@@ -1,6 +1,6 @@
 /**
  * @file  fw_dl.c
- * @brief 从清单下载固件到 TF 卡：清单 link → https → .tmp → MD5 → rename
+ * @brief 从清单下载固件：SD 卡或内部存储，link → https → .tmp → MD5 → rename
  */
 #include "fw_dl.h"
 
@@ -17,12 +17,14 @@
 #include "freertos/task.h"
 
 #include "esp_http_client.h"
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
 #include "dirent.h"
 
+#include "bsp_sdcard.h"     /* bsp_sdcard_mounted()：决定下载落到 SD 还是内部存储 */
 #include "fw_catalog.h"     /* fw_catalog_manifest_path() / fw_catalog_ensure() */
 #include "fw_md5.h"
 #include "prod_cfg.h"       /* 清单过滤白名单 + 产品 key 归一（wachome ↔ gen3fan） */
@@ -35,6 +37,15 @@ static const char *TAG = "fw_dl";
 
 #define DL_TASK_STACK   8192
 #define DL_CHUNK        4096
+/* 落盘合并缓冲：HTTP 每收到一个 TCP 段（~1448 B）就 fwrite 一次，等于每秒
+ * 几百次 FATFS 写 -> 几百次 spi_flash_disable_interrupts_caches_and_other_cpu，
+ * 每次都会让 MIPI-DSI 从 PSRAM 取帧缓冲被打断，界面上就是"下载时一直闪"。
+ * 用 32 KB 全缓冲攒够再落盘，写次数降约 20 倍（与 ota_server.c 的 32 KB
+ * 上传缓冲同一折中：64 KB 单次停顿会超过 80 ms，反而更明显）。
+ * 写 SPI Flash / wear_levelling 的缓冲必须在内部 RAM，故显式 MALLOC_CAP_INTERNAL；
+ * 拿不到就退 8 KB，仍比 1.4 KB 强。只在下载期间持有，结束即释放。 */
+#define DL_IO_BUF_SIZE  (32 * 1024)
+#define DL_IO_BUF_MIN   (8 * 1024)
 
 typedef struct {
     char     product[FW_STORE_PROD_LEN];
@@ -48,6 +59,47 @@ static volatile bool    s_abort = false;
 static volatile bool    s_running = false;
 /* dl_one 里的具体失败原因（中文），外层拼进 s_st.last_err */
 static char             s_detail[96];
+static uint8_t         *s_io_buf = NULL;
+static size_t           s_io_buf_len = 0;
+
+/* 每 10 s 打一次收包/写调用统计，方便和 ui 的 "10 s 内刷新" 对照 */
+static int64_t          s_io_log_us = 0;
+static uint32_t         s_io_bytes = 0;
+static uint32_t         s_io_writes = 0;
+
+static uint8_t *dl_io_buf(size_t *len)
+{
+    if (s_io_buf == NULL) {
+        s_io_buf = heap_caps_malloc(DL_IO_BUF_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        s_io_buf_len = DL_IO_BUF_SIZE;
+        if (s_io_buf == NULL) {
+            s_io_buf = heap_caps_malloc(DL_IO_BUF_MIN, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            s_io_buf_len = DL_IO_BUF_MIN;
+        }
+        if (s_io_buf != NULL) {
+            ESP_LOGI(TAG, "落盘合并缓冲：%u KB（内部 RAM）", (unsigned)(s_io_buf_len / 1024u));
+        } else {
+            ESP_LOGW(TAG, "内部 RAM 不足，落盘不做合并（写盘时屏幕可能更闪）");
+            s_io_buf_len = 0;
+        }
+    }
+    if (len != NULL) {
+        *len = s_io_buf_len;
+    }
+    return s_io_buf;
+}
+
+static void dl_io_buf_free(void)
+{
+    if (s_io_buf != NULL) {
+        heap_caps_free(s_io_buf);
+        s_io_buf = NULL;
+    }
+    s_io_buf_len = 0;
+    s_io_log_us = 0;
+    s_io_bytes = 0;
+    s_io_writes = 0;
+}
 
 /* ---------------- 状态 ---------------- */
 
@@ -174,6 +226,13 @@ static bool is_dir(const char *path)
     return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
 }
 
+/* 下载根目录：插卡走 SD 卡 firmware/，没卡走内部 8 MB storage/fw/。
+ * 和 fw_store_scan() 的两套扫描路径严格一致，否则下完扫不到。 */
+static const char *dl_root(void)
+{
+    return bsp_sdcard_mounted() ? FW_STORE_FW_ROOT : FW_STORE_INT_DIR;
+}
+
 /* 选目标目录：已有同一模块的目录就复用，都没有才按清单 key 新建。
  * 别名/大小写不同的目录也算同一模块（fw_store_module_eq 负责归一）：
  *   panel ↔ ctrl_panel
@@ -181,8 +240,9 @@ static bool is_dir(const char *path)
  * 否则现场卡上已有 LINUX/ 还会再建一个 sls_gateway_linux/，变成两套目录。 */
 static bool pick_dir(char *out, size_t cap, const char *product, const char *key)
 {
+    const char *root = dl_root();
     char parent[FW_STORE_PATH_LEN];
-    if (snprintf(parent, sizeof(parent), "%s/%s", FW_STORE_FW_ROOT, product) >=
+    if (snprintf(parent, sizeof(parent), "%s/%s", root, product) >=
         (int)sizeof(parent)) {
         return false;
     }
@@ -219,7 +279,7 @@ static bool pick_dir(char *out, size_t cap, const char *product, const char *key
     }
 
     /* 都没有：建出来 */
-    (void)mkdir(FW_STORE_FW_ROOT, 0777);
+    (void)mkdir(root, 0777);
     (void)mkdir(parent, 0777);
     if (mkdir(out, 0777) != 0 && errno != EEXIST) {
         ESP_LOGE(TAG, "建不了目录 %s（errno=%d）", out, errno);
@@ -304,6 +364,19 @@ static esp_err_t on_data(esp_http_client_event_t *e)
     fw_md5_update(&c->md5, e->data, (size_t)e->data_len);
 
     c->bytes += (uint32_t)e->data_len;
+    s_io_bytes += (uint32_t)e->data_len;
+    s_io_writes++;
+    const int64_t now = esp_timer_get_time();
+    if (s_io_log_us == 0) {
+        s_io_log_us = now;
+    } else if (now - s_io_log_us >= 10000000) {
+        ESP_LOGI(TAG, "10 s 内收到 %u KB，%u 次 fwrite（%u KB 缓冲合并落盘）",
+                 (unsigned)(s_io_bytes / 1024u), (unsigned)s_io_writes,
+                 (unsigned)(s_io_buf_len / 1024u));
+        s_io_bytes = 0;
+        s_io_writes = 0;
+        s_io_log_us = now;
+    }
     st_lock();
     s_st.sent = c->bytes;
     st_unlock();
@@ -359,9 +432,15 @@ static esp_err_t dl_one(const fw_mf_item_t *it, const char *dir)
 
     FILE *f = fopen(tmp, "wb");
     if (f == NULL) {
-        snprintf(s_detail, sizeof(s_detail), "建不了 .tmp（TF 卡没挂载或写保护）");
-        ESP_LOGE(TAG, "建不了 %s（卡没挂载/写保护？）", tmp);
+        snprintf(s_detail, sizeof(s_detail), "建不了 .tmp（存储介质没挂载或写保护）");
+        ESP_LOGE(TAG, "建不了 %s（介质没挂载/写保护？）", tmp);
         return ESP_ERR_NOT_FOUND;
+    }
+    /* 全缓冲攒够 32 KB 再落盘，减少写盘关 cache 打断 DSI 的次数 */
+    size_t iolen = 0;
+    uint8_t *iobuf = dl_io_buf(&iolen);
+    if (iobuf != NULL && setvbuf(f, (char *)iobuf, _IOFBF, iolen) != 0) {
+        ESP_LOGW(TAG, "%s 设置全缓冲失败，退回默认缓冲", tmp);
     }
 
     dl_ctx_t ctx;
@@ -500,9 +579,33 @@ static void dl_task(void *arg)
         s_st.fail = 1;
         st_unlock();
         free(items);
+        dl_io_buf_free();
         s_running = false;
         vTaskDelete(NULL);
         return;
+    }
+
+    /* 无 SD 卡时下载落到内部 8 MB，只容一款产品：要下另一款，先清掉当前
+     * 产品的固件（含旧平铺副本），再重扫固件库 + 重建目录表 —— 否则不同产品
+     * 的同名 IOTM/DMX 包会被 fw_catalog_has_ver 误判为"已最新"而跳过下载。
+     * 清除结果写进状态，供升级页提示用户。 */
+    if (!bsp_sdcard_mounted() && fw_store_int_mounted() && s_job.product[0] != '\0') {
+        int purged = 0;
+        uint32_t purged_bytes = 0;
+        char old_prod[FW_STORE_PROD_LEN] = "";
+        if (fw_store_int_clear_other(s_job.product, &purged, &purged_bytes,
+                                     old_prod, sizeof(old_prod)) == ESP_OK &&
+            purged > 0) {
+            ESP_LOGI(TAG, "内部存储换产品：已清除 %s 的 %d 个固件（%u KB），改下 %s",
+                     old_prod, purged, (unsigned)(purged_bytes / 1024u), s_job.product);
+            (void)fw_store_scan();
+            (void)fw_catalog_ensure();
+        }
+        st_lock();
+        s_st.purged = purged;
+        s_st.purged_bytes = purged_bytes;
+        snprintf(s_st.purged_product, sizeof(s_st.purged_product), "%s", old_prod);
+        st_unlock();
     }
 
     /* 先把要处理的条目挑出来（产品 + 模块过滤 + 卡上已是最新的跳过）。
@@ -613,6 +716,7 @@ static void dl_task(void *arg)
 
     ESP_LOGI(TAG, "下载结束：成功 %d，跳过 %d，失败 %d%s", ok, skip, fail,
              s_abort ? "（已取消）" : "");
+    dl_io_buf_free();
 
     s_running = false;
     vTaskDelete(NULL);
@@ -674,8 +778,12 @@ esp_err_t fw_dl_start(const char *product, const char *module)
     st_unlock();
 
     s_running = true;
+    /* 优先级必须低于 LVGL 端口任务(3)：下载要做 HTTPS/TLS + 写盘，是持续
+     * 占核的重活。同优先级会和 LVGL 时间片轮转，把单缓冲的一帧刷新打断、
+     * 跨过 VSYNC，界面上就是"下载时经常闪"。降到 2（与 fwp_sync 一致），
+     * 网络等待期间本就让出 CPU，下载吞吐几乎不受影响。 */
     if (xTaskCreate(dl_task, "fw_dl", DL_TASK_STACK, NULL,
-                    tskIDLE_PRIORITY + 3, NULL) != pdPASS) {
+                    tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
         s_running = false;
         st_lock();
         s_st.st = FW_DL_IDLE;

@@ -2063,7 +2063,7 @@ static void mdns_scan_process(mdns_scan_acc_t *acc, mdns_result_t *res, bool bac
              * rest_full=false 说明上次只是 mDNS 兜底识别，还要补全 /device。 */
             /* 应答本身也是存活证据：刷新 last_seen 并清 miss。Ventrix 偶发
              * /device 慢超时后，紧随的 TCP 80 判活会连吃失败，不靠这条真实的
-             * mDNS 应答清 miss 就会被判离线 → 3 s 后移出表 → 反复掉线。 */
+             * mDNS 应答清 miss 就会被判离线 → 1.5 s 后移出表 → 反复掉线。 */
             dev_table_mdns_present(known, now_ms(), false);
             ok = true;
         } else if (tcp_alive(ip_net, 80, 120) &&
@@ -2071,7 +2071,7 @@ static void mdns_scan_process(mdns_scan_acc_t *acc, mdns_result_t *res, bool bac
             /* 先用 120 ms TCP 判活挡一道：设备刚上电时 mDNS 可能先起来、httpd
              * 还没就绪，直接 POST 会卡满 3 s，既拖慢整条发现循环（拔线判活的
              * probe_alive 排在后面），也把其它新设备挡在门外。80 没开时先按
-             * mDNS 兜底入表，下一轮快探（≤500 ms）端口一通就立刻补全 /device ——
+             * mDNS 兜底入表，下一轮快探（约 700 ms 一轮）端口一通就立刻补全 /device ——
              * 和 IP Scan 的 1 s 快探节奏一致。 */
             if (mdns_mac_conflict(r, s_resp, ip_str)) {
                 conflict = true;
@@ -2116,7 +2116,7 @@ static void mdns_scan_process(mdns_scan_acc_t *acc, mdns_result_t *res, bool bac
  *   6) /device 读不到时用 TXT + 实例名兜底（apply_mdns_only）。
  *
  * timeout_ms：完整扫描传 APP_DISC_MDNS_TIMEOUT_MS（3 s）；快速探测传
- * APP_DISC_MDNS_FAST_TIMEOUT_MS（250 ms）。background=true 时只更新设备表，
+ * APP_DISC_MDNS_FAST_TIMEOUT_MS（500 ms）。background=true 时只更新设备表，
  * 不改扫描状态/统计、也不动 s_last_found 的日志节流（避免 UI 状态闪烁）。
  */
 static void scan_mdns_once(uint32_t timeout_ms, bool background)
@@ -2230,7 +2230,7 @@ static bool tcp_alive(uint32_t ip_net, uint16_t port, int timeout_ms);   /* 定�
  * 所以每台先做一次短超时 TCP 判活：不通直接记 miss，不再走 HTTP；
  * TCP 通了但 /device 读失败只说明设备 HTTP 忙，不记离线（否则 IP Scan
  * 刚认出来的设备会因为一次 /device 超时被判掉）。判灰后再过
- * APP_DEV_OFFLINE_TTL_MS（3 s）条目才被 dev_table 删掉。
+ * APP_DEV_OFFLINE_TTL_MS（1.5 s）条目才被 dev_table 删掉。
  */
 static void poll_identified(void)
 {
@@ -2243,7 +2243,7 @@ static void poll_identified(void)
             continue;
         }
 
-        /* 已判离线的按 next_poll_ms 复探（3 s 一次），别占着每轮 8 s 的节拍 */
+        /* 已判离线的按 next_poll_ms 复探（2 s 一次），别占着每轮 8 s 的节拍 */
         if (!snap[i].online && (int32_t)(t - snap[i].next_poll_ms) < 0) {
             continue;
         }
@@ -2314,12 +2314,13 @@ static void poll_identified(void)
     }
 }
 
-/* 轻量在线判活：每 APP_REST_ALIVE_MS（1.2 s）做一次 TCP 80 判活，不读 /device。
+/* 轻量在线判活：每 APP_REST_ALIVE_MS（800 ms）做一次 TCP 80 判活，不读 /device。
  *
- * poll_identified 每 8 s 才一轮。把"活着没"单独拆成 1.2 s 一拍后：
- *   - 连续 APP_DEV_OFFLINE_MISS(2) 次失败约 2.5~3 s 判离线，一次成功即清零 miss；
+ * poll_identified 每 8 s 才一轮。把"活着没"单独拆成 800 ms 一拍后：
+ *   - 连续 APP_DEV_OFFLINE_MISS(2) 次失败约 1.6~2 s 判离线，一次成功即清零 miss；
  *   - 超时放宽到 500 ms，容忍 IP Scan 后的 ARP 解析延迟；
- *   - 已离线设备按 next_poll_ms（2 s）复探，TTL 2.5 s 内可自动救回一次。 */
+ *   - 已离线设备按 next_poll_ms（2 s）复探，但晚于 1.5 s 的淘汰 TTL；
+ *     TTL 内主要靠 mDNS 应答、DHCP 租约或心跳把 online 拉回。 */
 static void probe_alive(void)
 {
     dev_entry_t *snap = s_dsnap;
@@ -2372,11 +2373,12 @@ static void probe_alive(void)
  * 只打 80：真机 REST 就在 80（见 rest_read_device 上面的说明），
  * 443 那条分支删掉之后这一层失败的代价也从 3 s 降到一次 RST 的时间。
  *
- * 每拍（500 ms）由 rest_task 调一次，但**按每个槽自己的 next_poll_ms 到点才发**：
+ * 每拍由 rest_task 调一次（见主循环末尾 200 ms 休眠与 500 ms 快探窗口），
+ * 但**按每个槽自己的 next_poll_ms 到点才发**：
  *   - 租约入表时 next_poll_ms=0 → 下一拍立刻探（不再排在 scan_once 的 2 s
  *     mDNS 超时后面，也不受原 60 s 全局周期约束）；
- *   - 失败后 dev_table_note_identify_miss 排期：1 s 快档 × 3 → 10 s 慢档，
- *     判离线后 8 s 复活复探。设备"先 DHCP、几秒后 httpd 才起"的窗口
+ *   - 失败后 dev_table_note_identify_miss 排期：1 s 快档 × 15 → 10 s 慢档，
+ *     判离线后 2 s 复活复探（晚于 1.5 s TTL）。设备"先 DHCP、几秒后 httpd 才起"的窗口
  *     就靠这几次快探兜住，不再干等一分钟。
  */
 static void probe_unknown(void)
@@ -2816,7 +2818,7 @@ static void rest_task(void *arg)
             }
         }
 
-        /* 未识别槽直探：内部按每槽自己的 next_poll_ms 判到期，所以每拍（500 ms）
+        /* 未识别槽直探：内部按每槽自己的 next_poll_ms 判到期，所以每拍
          * 调一次即可，不再受原来的 60 s 全局周期约束。
          * 必须排在 scan_once **之前**：mDNS 查询会阻塞一个窗口，排在后面会把
          * 租约入表后的第一次直探推后 —— 那时设备 httpd 通常还没起来，这一枪
@@ -2841,10 +2843,11 @@ static void rest_task(void *arg)
         /* 发现扫描：按 设置 → 设备发现 的模式跑 mDNS 或 IP Scan。
          *   - 模式切换（mode_changed）与设置页"立即扫描"（s_scan_req）立刻整轮扫；
          *   - Auto Scan 打开时每 APP_REST_SCAN_MS（30 s）整轮重扫一次；
-         *   - mDNS + Auto Scan 时，两轮完整扫描之间每 APP_DISC_MDNS_FAST_MS（500 ms）
-         *     做一次短窗口（250 ms）快速探测：设备拔插/重新上线后能立刻应答，
-         *     插上到识别约 1 s（与 IP Scan 的快探节奏一致）；快速探测只更新
-         *     设备表，不碰 UI 的扫描状态与统计。IP Scan 是整网段 TCP 探测，不做快速轮。
+         *   - mDNS + Auto Scan 时，两轮完整扫描之间按 APP_DISC_MDNS_FAST_MS（200 ms）
+         *     间隔阈值做一次短窗口（APP_DISC_MDNS_FAST_TIMEOUT_MS = 500 ms）快速探测，
+         *     加上循环末尾 200 ms 休眠，实际约 700 ms 一轮：设备拔插/重新上线后能
+         *     及时应答；快速探测只更新设备表，不碰 UI 的扫描状态与统计。
+         *     IP Scan 是整网段 TCP 探测，不做快速轮。
          *   - Auto Scan 关闭时只有上面两种情况才扫，不自动碰网络。 */
         const disc_mode_t mode_now = disc_cfg_mode();
         const bool mode_changed = (mode_now != last_mode);
@@ -2888,7 +2891,7 @@ static void rest_task(void *arg)
             last_poll = now_ms();
         }
 
-        /* 淘汰离线超过 TTL 的槽（统一 APP_DEV_OFFLINE_TTL_MS = 3 s）。
+        /* 淘汰离线超过 TTL 的槽（统一 APP_DEV_OFFLINE_TTL_MS = 1.5 s）。
          * 私有发现通道默认是关的（APP_DISC_LEGACY=0），poll_pass 不编译，
          * 所以这一拍必须由 REST 这边驱动，否则设备页会一直挂着已关机的设备。
          * 不放在 ota_busy 里挡：升级期间同样要清掉早就离线的其它设备。
@@ -2896,8 +2899,9 @@ static void rest_task(void *arg)
          * 的旧 now 会算出巨大无符号差，把刚判离线的条目立刻删掉。 */
         (void)dev_table_expire(now_ms());
 
-        /* 快速 mDNS 探测（250 ms 窗口）+ 200 ms 休眠 ≈ 450 ms 一拍：
-         * 插上/拔掉设备后状态更新更快；probe_alive 的 1 s 判活粒度也跟着变细。 */
+        /* 200 ms 间隔阈值 + 快速 mDNS 探测（500 ms 窗口）+ 200 ms 休眠 ≈ 700 ms 一拍：
+         * 插上/拔掉设备后状态更新更快；probe_alive 仍按 APP_REST_ALIVE_MS（800 ms）
+         * 独立到点执行，probe_unknown 每拍都会按各槽 next_poll_ms 检查到期。 */
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }

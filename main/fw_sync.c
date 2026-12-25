@@ -211,7 +211,8 @@ static void resolve_url(char *url, size_t cap)
 
     snprintf(url, cap, "%s", FW_SYNC_MANIFEST_URL);
 
-    if (read_url_line(FW_SYNC_URL_PATH, tmp, sizeof(tmp))) {
+    if (read_url_line(FW_SYNC_URL_PATH, tmp, sizeof(tmp)) ||
+        read_url_line(FW_SYNC_URL_PATH_OLD, tmp, sizeof(tmp))) {
         snprintf(url, cap, "%s", tmp);
         return;
     }
@@ -232,9 +233,7 @@ static const char *pick_cache_path(bool *on_sd)
         *on_sd = false;
     }
     if (bsp_sdcard_mounted()) {
-        if (mkdir(FW_STORE_FW_ROOT, 0777) != 0 && errno != EEXIST) {
-            ESP_LOGW(TAG, "建不了 %s：errno=%d", FW_STORE_FW_ROOT, errno);
-        }
+        /* 清单缓存放卡根，不再为它创建 firmware/ 目录 */
         if (on_sd != NULL) {
             *on_sd = true;
         }

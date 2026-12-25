@@ -418,7 +418,7 @@ typedef enum {
     U_KEEP_UPG,           /* "继续升级"（确认框左键） */
     U_CANCEL_UPG,         /* "取消升级"（确认框右键） */
 
-    /* 设置 → 文件（特殊版本模式下的 TF 卡目录浏览器，追加在末尾避免枚举移位）。
+    /* 设置 → 文件（TF 卡目录浏览器，两种模式常驻，追加在末尾避免枚举移位）。
      * 只用现有字库里已有的汉字：文件 / 目录 / 上层 / 空 / 未检测到 / 只读 等。 */
     SET_FILES,            /* 设置页行标题 / 子页标题："文件" */
     FL_PARENT,            /* ".."（返回上一层） */
@@ -433,12 +433,27 @@ typedef enum {
     SET_TIMEZONE,         /* 设置页行标题 / 子页标题："时区" */
     TZ_HINT,              /* 子页说明：切换后立即写回 RTC 并保存 */
 
-    /* 切换到特殊版本时的四条须知确认框（追加在末尾避免枚举移位） */
+    /* 切换到特殊版本时的三条须知确认框（追加在末尾避免枚举移位） */
     MODE_SPECIAL_TITLE,   /* "切换到特殊版本？" */
     MODE_SPECIAL_TIP1,    /* "特殊版本下不论版本高低都可以进行升级" */
     MODE_SPECIAL_TIP2,    /* "固件将来自 SD 卡的 special 目录" */
     MODE_SPECIAL_TIP3,    /* "对应模块的文件夹下只能放一个固件" */
-    MODE_SPECIAL_TIP4,    /* "可在文件下查看 SD 卡文件" */
+
+    /* 无 SD 卡内部存储升级 + 固件来源标注（追加在末尾避免枚举移位） */
+    SRC_SD_FW,            /* "文件来源：SD 卡 firmware" */
+    SRC_SD_SPECIAL,       /* "文件来源：SD 卡 special" */
+    SRC_INT,              /* "文件来源：内部存储" */
+    FW_INT_TIP1,          /* 弹窗分点 1：无卡，固件保存在内部存储 */
+    FW_INT_TIP2,          /* 弹窗分点 2：内部存储仅放一款产品 */
+    FW_INT_TIP3,          /* 弹窗分点 3：切换产品请重新下载 */
+    FW_INT_SWITCH_FMT,    /* "将清除 %s 的固件以下载 %s" */
+    FW_INT_PURGE_FMT,     /* "已清除 %s 的 %d 个固件（%u KB）" */
+    FW_DONE_INT_FMT,      /* "已下载 %d，跳过 %d；%s" */
+    FW_CMP_LOCAL,         /* 对比表"内部"列头（无卡时用） */
+    U_ERR_NO_FW,          /* "没有可用固件" */
+    FW_INT_DL_TITLE,      /* 点击下载时的内部存储确认弹窗标题 */
+    FW_INT_TARGET_FMT,    /* "将下载 %s 的固件" */
+    FW_INT_CONFIRM,       /* 弹窗确认按钮 "继续下载" */
 
     I18N_STR_MAX
 } i18n_str_t;
@@ -527,6 +542,12 @@ typedef enum {
 #define ICO_SIG2        "\xEE\x9A\xA2"   /* e6a2 两格：点 + 内弧     */
 #define ICO_SIG3        "\xEE\x9A\xA3"   /* e6a3 三格：点 + 两条弧   */
 #define ICO_SIG4        "\xEE\x9A\xA4"   /* e6a4 四格：完整 wifi     */
+
+/* e60c xialajiantou（下拉箭头 ▼，文件页目录展开态）；
+ * e60d 由 gen_fonts.py 从 e60c 顺时针旋转 90° 派生（右向箭头 ▶，收起态）。
+ * 两者通过 UI_F_LARGE 字体的 fallback 链落到 ui_icon_24 显示。 */
+#define ICO_CARET_DOWN  "\xEE\x98\x8C"
+#define ICO_CARET_RIGHT "\xEE\x98\x8D"
 
 /* ---------------- API ---------------- */
 

@@ -44,28 +44,24 @@ static const char *TAG = "disp";
 #define LCD_LEDC_CH      LEDC_CHANNEL_1
 #define LCD_LEDC_TIMER   LEDC_TIMER_1
 
-/* 绘缓冲：单帧缓冲 + 局部刷新（LV_DISPLAY_RENDER_MODE_PARTIAL）。
+/* 绘缓冲：双绘制缓冲 + 局部刷新（LV_DISPLAY_RENDER_MODE_PARTIAL）。
  *
- * 为什么不走"双帧缓冲 + avoid_tearing + full_refresh"：
- * 那套配置确实能消除撕裂，但代价是 **LVGL 每次刷新都必须整屏重绘**
- * （两张 FB 交替，内容必须各自完整）。于是任何一个小改动 ——
- * 状态栏的帧率数字每秒变一次 —— 都会放大成一次 1024x600x2 = 1.2 MB
- * 的全屏渲染 + 1.2 MB cache 写回，在 PSRAM 上耗时 20~40 ms，
- * 跨过 2 个以上 VSYNC，屏幕中间出现一条"上半旧、下半新"的横线。
- * 每秒一次，看起来就是"主页在闪"，比原来的局部撕裂更明显。
+ * 要区分两种"双缓冲"，别混为一谈：
+ *   1. 双 framebuffer（avoid_tearing = true，强制 full_refresh = true）：
+ *      DPI 面板拿两张整屏 FB 交替，LVGL 每帧都必须整屏重绘。
+ *      1024x600x2 = 1.2 MB 的渲染 + PSRAM 写回要 20~40 ms，跨过 2 个以上
+ *      VSYNC，屏幕上出现"上半旧、下半新"的横线，秒变一次就是"整屏闪"。
+ *      这条路线已实测失败，不再启用。
+ *   2. 双绘制缓冲（double_buffer = true，full_refresh = false，本配置）：
+ *      LVGL 分配两块 50 行的 partial draw buffer 交替使用，仍然只重绘脏区，
+ *      不会变成整屏刷新。一块在往 FB 拷数据时，LVGL 可以并行在另一块上
+ *      渲染下一块脏区；下载期间 LVGL 线程被 flush 卡住的时间更短，
+ *      因此用来尝试缓解下载时的页面闪动。
  *
- * 现在回到单 FB + 局部刷新：
- *   - 只有脏区（通常几十到几百像素高）被渲染和写入，耗时 < 1 帧；
- *   - 撕裂依然可能存在，但只发生在脏区那几行上，肉眼不可分辨；
- *   - 真正要做的是把"没必要的重绘"全部掐掉（见 ui_app.c 的判重与死区），
- *     主页静止时 LVGL 的刷新定时器会自己 pause，一帧都不刷。
- *
- * 50 行 = 1024 x 50 x 2 B = 100 KB。绘制缓冲放 PSRAM（buff_spiram = true）：
- * 内部 RAM 只有 768 KB、常驻 92% 时这 100 KB 是最大的一块可搬开销；
- * P4 的 PSRAM 支持 DMA（CONFIG_SOC_PSRAM_DMA_CAPABLE=1），且这里
- * buff_dma=false，不会触发 lvgl_port 的 "DMA+SPIRAM 不支持" 断言。
- * 注意：早期双 FB + PSRAM 整屏重绘会闪（20~40 ms）；现在是单 FB +
- * 局部刷新、只刷脏区，风险低，但换缓冲位置后仍需真机确认无闪烁。 */
+ * 50 行 = 1024 x 50 x 2 B = 100 KB/块，双缓冲共 200 KB，全放 PSRAM
+ * （buff_spiram = true）。P4 的 PSRAM 支持 DMA（CONFIG_SOC_PSRAM_DMA_CAPABLE=1），
+ * 且这里 buff_dma=false，不会触发 lvgl_port 的 "DMA+SPIRAM 不支持" 断言。
+ * 真机若仍闪或出现 PSRAM 分配失败，把 double_buffer 改回 false 即可退回原配置。 */
 #define LCD_DRAW_BUF_LINES  50
 
 static i2c_master_bus_handle_t s_i2c_bus = NULL;
@@ -75,8 +71,9 @@ static lv_display_t           *s_disp   = NULL;
 
 /* ---------------- 静止时的刷新与 VSYNC 对齐 ----------------
  *
- * 单帧缓冲 + 局部刷新的固有毛病：CPU 把脏区 memcpy 进 FB 的那一刻，
- * DSI 可能正好在扫描同一片行，屏幕上就出现一条"上半旧、下半新"的接缝。
+ * 单 FB + 局部刷新的固有毛病（双绘制缓冲只并行渲染/传输，仍只有一个 FB）：
+ * CPU 把脏区 memcpy 进 FB 的那一刻，DSI 可能正好在扫描同一片行，
+ * 屏幕上就出现一条"上半旧、下半新"的接缝。
  * 深色壁纸时这条接缝几乎看不出来，换成淡蓝紫的整屏渐变后对比度被放大，
  * 看起来就是"主页一直在闪"。
  *
@@ -734,7 +731,7 @@ esp_err_t bsp_display_init(void)
         .panel_handle   = panel,
         .control_handle = NULL,
         .buffer_size    = BSP_LCD_H_RES * LCD_DRAW_BUF_LINES,
-        .double_buffer  = false,
+        .double_buffer  = true,
         .hres           = BSP_LCD_H_RES,
         .vres           = BSP_LCD_V_RES,
         .monochrome     = false,

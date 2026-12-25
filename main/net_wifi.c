@@ -333,6 +333,9 @@ static volatile bool     s_conn_armed = false;
 static volatile int64_t  s_conn_at_ms = 0;
 /* connect 本身返回错误（多为 WIFI_STATE："还在清理上一条连接"）的连续次数 */
 static volatile int      s_connect_fail = 0;
+/* 连接中探活已经为"已关联但 DHCP 未就绪"延长过一次超时窗口。
+ * 每次进入 CONNECTING 清零（见 set_state），避免一直续命。 */
+static volatile bool     s_link_probe_extended = false;
 
 /* 任务只允许起一次：它自己出错退出后（C6 没响应）再建也还是失败，
  * 反复建只会把内存和日志刷一遍。 */
@@ -378,6 +381,7 @@ static void set_state(net_wifi_state_t st)
     s_state = st;
     if (st == NET_WIFI_CONNECTING) {
         s_conn_since = esp_timer_get_time() / 1000;
+        s_link_probe_extended = false;
     }
     if (st == NET_WIFI_UNAVAILABLE) {
         /* 驱动根本起不来（C6 没烧 slave 固件之类）：挂起的扫描请求永远等不到
@@ -744,11 +748,29 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         }
 
         /* 配置刚下发、connect 还没发出去（见 CONNECT_DELAY_MS）。
-         * 这时候收到的断开只可能是 C6 在收拾旧链路 —— disconnect 和
-         * set_config 都会让它迟一条 ASSOC_LEAVE。本次尝试连一次都还没试过，
-         * 拿它当结果就会误判失败、触发"立即重连"，把排好队的 connect 顶掉。 */
+         * disconnect 和 set_config 会让 C6 迟一条 ASSOC_LEAVE(3/8)，那是
+         * 收拾旧链路的尾巴，本次尝试连一次都还没试过，忽略。
+         * 但其它 reason（15/4/202/204 握手失败、201 找不到 AP 等）是真正的
+         * 连接结果：旧代码一律吞掉，只能干等 CONN_TIMEOUT_MS 才判失败，
+         * 现场表现就是"很容易 timeout"。这里只吞 3/8，其余立即定论。 */
         if (s_conn_armed) {
-            ESP_LOGI(TAG, "关联前的离开事件（reason=%d，%s），忽略", r, disc_hint(r));
+            if (r == 3 || r == 8) {
+                ESP_LOGI(TAG, "关联前的离开事件（reason=%d，%s），忽略", r, disc_hint(r));
+                break;
+            }
+            s_conn_armed  = false;   /* 取消排队中的 connect，别和失败处理打架 */
+            s_imm_retry   = false;
+            s_fail_reason = reason_kind(r);
+            ESP_LOGW(TAG, "关联前收到真失败事件（reason=%d，%s），直接判失败",
+                     r, disc_hint(r));
+            set_state(NET_WIFI_FAILED);
+            if (s_fail_reason == NET_WIFI_ERR_PASSWORD) {
+                s_retry_stop = true;
+                ESP_LOGE(TAG, "密码/加密方式不匹配（reason=%d），不自动重试"
+                              "（重新输入密码或点选网络可再来一轮）", r);
+            } else {
+                ESP_LOGI(TAG, "转入退避重连（最多 %d 次）", RETRY_MAX_TIMES);
+            }
             break;
         }
 
@@ -1261,6 +1283,7 @@ static void wifi_task(void *arg)
     bool    hold_armed = false; /* 失败原因正在"倒计时显示"（见 FAIL_HOLD_MS） */
     int64_t hold_at    = 0;
     int64_t last_tick = esp_timer_get_time() / 1000;
+    int64_t next_conn_probe = 0;
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -1293,6 +1316,7 @@ static void wifi_task(void *arg)
         if (s_conn_armed && now >= s_conn_at_ms) {
             if (s_scanning) {
                 s_conn_at_ms = now + 200;   /* 等扫完这一拍 */
+                s_conn_since = now;         /* connect 还没发，别计入 20 s 超时 */
             } else {
                 do_connect_now();
             }
@@ -1361,6 +1385,38 @@ static void wifi_task(void *arg)
             } else {
                 s_imm_try = 0;
                 ESP_LOGI(TAG, "立即重连（重新下发配置）");
+            }
+        }
+
+        /* 连接中链路探活：hosted（C6）偶发丢 GOT_IP / DISCONNECTED 事件，
+         * C6 其实已经关联甚至 DHCP 已给 IP，host 侧却还停在 CONNECTING，
+         * 只能白等 20 s 超时再重连 —— 现场"很容易 timeout"的一大来源。
+         * 每 2 s 问一次驱动：链路真起来了就补上状态切换；已关联但 DHCP 还没
+         * 给地址则给一次超时宽限，避免把正常 DHCP 过程误杀。 */
+        if (s_state == NET_WIFI_CONNECTING && s_want && !s_conn_armed &&
+            now >= next_conn_probe && now - s_conn_since > 3000) {
+            next_conn_probe = now + 2000;
+            wifi_ap_record_t ap;
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                esp_netif_ip_info_t ipi;
+                if (s_netif != NULL &&
+                    esp_netif_get_ip_info(s_netif, &ipi) == ESP_OK &&
+                    ipi.ip.addr != 0) {
+                    ESP_LOGW(TAG, "连接中探活：链路与 IP 已就绪，补切已连接（GOT_IP 事件丢失）");
+                    snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&ipi.ip));
+                    s_retry        = 0;
+                    s_retry_stop   = false;
+                    s_target_ok    = true;
+                    s_imm_retry    = false;
+                    s_conn_pending = false;
+                    set_state(NET_WIFI_CONNECTED);
+                    wifi_dns_capture();
+                    ESP_LOGI(TAG, "已连接 \"%s\"，IP %s", s_ssid, s_ip);
+                } else if (!s_link_probe_extended) {
+                    s_link_probe_extended = true;
+                    s_conn_since = now;
+                    ESP_LOGI(TAG, "连接中探活：已关联 AP，等 DHCP 地址（延长一次超时窗口）");
+                }
             }
         }
 

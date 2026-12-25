@@ -30,7 +30,7 @@
 #include <string.h>
 
 #include "freertos/FreeRTOS.h"
-#include "freertos/idf_additions.h"   /* xTaskCreateWithCaps：把 worker 栈放 PSRAM */
+#include "freertos/idf_additions.h"   /* 保留：其他 IDF 扩展 API 可能用到 */
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -1621,15 +1621,17 @@ esp_err_t ota_sched_init(void)
             return ESP_ERR_NO_MEM;
         }
         /* 发送 worker 常驻（不在每批里反复建删），阻塞在队列上。
-         * 4 × 8 KB 栈挪 PSRAM：这批任务只在队列上阻塞 + 跑 HTTP 发送，
-         * 不自删、不请求轻睡眠、不喂 DMA；TCB 仍由 IDF 放内部 RAM。 */
+         * 栈必须放内部 RAM，不能挪 PSRAM：无 SD 卡时 worker 要 fopen
+         * /storage/fw/... 读内部 flash 上的固件，WL_Flash::read 会禁用
+         * cache，而 IDF 的 esp_task_stack_is_sane_cache_disabled() 断言
+         * 要求此时 SP 不能在 PSRAM，否则直接 panic 重启。 */
         for (int i = 0; i < SCHED_TX_WORKERS; i++) {
             char name[16];
             snprintf(name, sizeof(name), "ota_tx%d", i);
-            if (xTaskCreateWithCaps(tx_worker_task, name, TX_TASK_STACK, NULL,
-                                    TX_TASK_PRIO, NULL,
-                                    MALLOC_CAP_SPIRAM) != pdPASS) {
-                ESP_LOGE(TAG, "发送 worker 创建失败（%d/%d）", i + 1, SCHED_TX_WORKERS);
+            if (xTaskCreate(tx_worker_task, name, TX_TASK_STACK, NULL,
+                            TX_TASK_PRIO, NULL) != pdPASS) {
+                ESP_LOGE(TAG, "发送 worker 创建失败（内部 RAM 不足 %d/%d）",
+                         i + 1, SCHED_TX_WORKERS);
                 return ESP_ERR_NO_MEM;
             }
         }

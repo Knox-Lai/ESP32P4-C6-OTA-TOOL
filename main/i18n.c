@@ -8,6 +8,9 @@
  *
  * 中文字库是子集：只包含这些字符串里出现过的汉字（见 tools/fontgen）。
  * 所以**改文案后必须重跑 gen_fonts.py 重新生成字库**，否则新加的字会显示成方块。
+ *
+ * 英文文案统一 Sentence case：普通单词只大写句首（如 "Device discovery"、
+ * "Firmware update"），专有名词/缩写（WiFi、mDNS、IP Scan、DHCP、OTA 等）保留原写法。
  */
 #include <stdbool.h>
 #include <stdio.h>
@@ -120,25 +123,25 @@ static const char *const k_str[][2] = {
 /* ST_FAILED         */ { "FAILED",                                   "失败" },
 
 /* SET_TITLE         */ { "Settings",                                 "设置" },
-/* SET_DISPLAY       */ { "DISPLAY",                                  "显示" },
-/* SET_BRIGHTNESS    */ { "BRIGHTNESS",                               "亮度" },
-/* SET_GENERAL       */ { "GENERAL",                                  "通用" },
-/* SET_LANGUAGE      */ { "LANGUAGE",                                 "语言" },
+/* SET_DISPLAY       */ { "Display",                                  "显示" },
+/* SET_BRIGHTNESS    */ { "Brightness",                               "亮度" },
+/* SET_GENERAL       */ { "General",                                  "通用" },
+/* SET_LANGUAGE      */ { "Language",                                 "语言" },
 /* SET_LANG_ZH       */ { "Simplified Chinese",                       "简体中文" },
 /* SET_LANG_EN       */ { "English",                                  "English" },
-/* SET_ABOUT         */ { "ABOUT",                                    "关于" },
+/* SET_ABOUT         */ { "About",                                    "关于" },
 /* SET_ABOUT_HINT    */ { "Serial console: type help for commands.   Swipe from the left third of the screen to go back.",
                                                                         "串口控制台输入 help 查看命令。在屏幕左侧三分之一区域内横滑可返回上一页。" },
 
-/* H_SYS_STATUS      */ { "SYSTEM",                                   "系统状态" },
+/* H_SYS_STATUS      */ { "System",                                   "系统状态" },
 /* H_CPU             */ { "CPU",                                      "CPU" },
-/* H_MEM             */ { "INTERNAL RAM",                              "内部 RAM" },
-/* H_TF              */ { "TF CARD",                                  "TF 卡" },
-/* H_TF_NONE         */ { "not inserted",                             "未插入" },
+/* H_MEM             */ { "Internal RAM",                              "内部 RAM" },
+/* H_TF              */ { "TF card",                                  "TF 卡" },
+/* H_TF_NONE         */ { "Not inserted",                             "未插入" },
 
-/* SET_NETWORK       */ { "NETWORK",                                  "网络" },
+/* SET_NETWORK       */ { "Network",                                  "网络" },
 /* W_WIFI            */ { "WiFi",                                     "WiFi" },
-/* W_AVAILABLE       */ { "AVAILABLE NETWORKS",                       "可用网络" },
+/* W_AVAILABLE       */ { "Available networks",                       "可用网络" },
 /* W_ON              */ { "On",                                       "开启" },
 /* W_OFF             */ { "Off",                                      "关闭" },
 /* W_SCANNING        */ { "Scanning...",                              "扫描中…" },
@@ -148,7 +151,7 @@ static const char *const k_str[][2] = {
 /* W_FAILED          */ { "Failed",                                   "连接失败" },
 /* W_UNAVAILABLE     */ { "Unavailable",                              "不可用" },
 /* W_OPEN            */ { "Open",                                     "开放网络" },
-/* W_PASSWORD        */ { "PASSWORD",                                 "密码" },
+/* W_PASSWORD        */ { "Password",                                 "密码" },
 /* W_CONNECT         */ { "Connect",                                  "连接" },
 /* W_CANCEL          */ { "Cancel",                                   "取消" },
 /* W_DISCONNECT      */ { "Disconnect",                               "断开" },
@@ -156,10 +159,10 @@ static const char *const k_str[][2] = {
 /* W_HINT            */ { "Tap a network to connect.  Saved networks reconnect at power-on.   Wi-Fi is the uplink for firmware downloads; the Ethernet port keeps running its own DHCP server.",
                                                                         "点击网络名称连接；已保存的网络开机会自动重连。WiFi 用于从服务器下载固件，网口上的 DHCP 服务不受影响。" },
 /* W_NO_AP           */ { "No network found.  Scan again.",            "未发现网络，请重新扫描。" },
-/* W_SAVED           */ { "saved",                                    "已保存" },
+/* W_SAVED           */ { "Saved",                                    "已保存" },
 /* W_SCAN            */ { "Scan",                                     "扫描" },
-/* W_KNOWN           */ { "KNOWN NETWORKS",                           "已知网络" },
-/* W_OTHER           */ { "OTHER NETWORKS",                           "其他网络" },
+/* W_KNOWN           */ { "Known networks",                           "已知网络" },
+/* W_OTHER           */ { "Other networks",                           "其他网络" },
 /* W_RETRYING        */ { "Retrying...",                              "正在重试…" },
 
 /* 桌面右侧"设备"卡片：大字只数「已识别且在线」的 OTA 设备 */
@@ -183,30 +186,30 @@ static const char *const k_str[][2] = {
 /* W_FORGET_TITLE    */ { "Forget network",                            "忘记网络" },
 
 /* ---- 设置 → 关于 → 本机固件升级 ---- */
-/* AB_DEVICE         */ { "DEVICE",                                     "设备信息" },
-/* AB_VERSION        */ { "current version",                            "当前版本" },
-/* AB_PRODUCT        */ { "product",                                    "产品名称" },
-/* AB_SELF_OTA       */ { "LOCAL UPDATE",                               "本机固件升级" },
-/* AB_AP_SSID        */ { "hotspot",                                    "无线热点" },
-/* AB_AP_PASS        */ { "password",                                   "热点密码" },
-/* AB_AP_URL         */ { "web page",                                   "网页地址" },
-/* AB_ST_STARTING    */ { "starting hotspot...",                        "正在启动热点…" },
-/* AB_ST_WAIT        */ { "waiting for phone...",                       "等待手机连接…" },
-/* AB_ST_UPLOAD      */ { "receiving firmware...",                      "正在接收固件…" },
-/* AB_ST_VERIFY      */ { "verifying image...",                         "正在校验固件…" },
-/* AB_ST_DONE        */ { "done, rebooting...",                         "升级完成，正在重启…" },
-/* AB_ST_FAIL        */ { "update failed",                              "升级失败" },
-/* AB_ERR_AP         */ { "hotspot failed: WiFi unavailable",           "热点启动失败：WiFi 不可用" },
-/* AB_ERR_HTTP       */ { "web server failed",                          "网页服务启动失败" },
-/* AB_ERR_NO_PART    */ { "no OTA slot available",                      "没有可用的 OTA 分区" },
-/* AB_ERR_BEGIN      */ { "cannot open OTA slot",                       "无法打开 OTA 分区" },
-/* AB_ERR_WRITE      */ { "write failed, try again",                    "写入失败，请重试" },
-/* AB_ERR_IMAGE      */ { "invalid image, not for this device",         "固件不匹配本机" },
+/* AB_DEVICE         */ { "Device",                                     "设备信息" },
+/* AB_VERSION        */ { "Current version",                            "当前版本" },
+/* AB_PRODUCT        */ { "Product",                                    "产品名称" },
+/* AB_SELF_OTA       */ { "Local update",                               "本机固件升级" },
+/* AB_AP_SSID        */ { "Hotspot",                                    "无线热点" },
+/* AB_AP_PASS        */ { "Password",                                   "热点密码" },
+/* AB_AP_URL         */ { "Web page",                                   "网页地址" },
+/* AB_ST_STARTING    */ { "Starting hotspot...",                        "正在启动热点…" },
+/* AB_ST_WAIT        */ { "Waiting for phone...",                       "等待手机连接…" },
+/* AB_ST_UPLOAD      */ { "Receiving firmware...",                      "正在接收固件…" },
+/* AB_ST_VERIFY      */ { "Verifying image...",                         "正在校验固件…" },
+/* AB_ST_DONE        */ { "Done, rebooting...",                         "升级完成，正在重启…" },
+/* AB_ST_FAIL        */ { "Update failed",                              "升级失败" },
+/* AB_ERR_AP         */ { "Hotspot failed: WiFi unavailable",           "热点启动失败：WiFi 不可用" },
+/* AB_ERR_HTTP       */ { "Web server failed",                          "网页服务启动失败" },
+/* AB_ERR_NO_PART    */ { "No OTA slot available",                      "没有可用的 OTA 分区" },
+/* AB_ERR_BEGIN      */ { "Cannot open OTA slot",                       "无法打开 OTA 分区" },
+/* AB_ERR_WRITE      */ { "Write failed, try again",                    "写入失败，请重试" },
+/* AB_ERR_IMAGE      */ { "Invalid image, not for this device",         "固件不匹配本机" },
 /* AB_TIP            */ { "- Join the hotspot and open the address above in a phone browser\n- Pick the .bin file and upload it\n- Do not power off during the update",
                          "• 连接上方热点，用手机浏览器打开地址\n• 选择 .bin 固件文件并上传\n• 升级过程中请勿断电" },
 /* W_UNNAMED         */ { "(no name)",                                  "(无名称)" },
 /* U_FW_TITLE        */ { "Firmware",                                   "固件" },
-/* U_FW_EMPTY        */ { "no .bin on TF card",                         "没有固件文件" },
+/* U_FW_EMPTY        */ { "No .bin on TF card",                         "没有固件文件" },
 /* U_PICK_FMT        */ { "%d selected",                                "已选 %d 台" },
 /* U_START_N         */ { "Start (%d)",                                 "开始升级（%d 台）" },
 /* U_CANCEL          */ { "Cancel",                                     "取消" },
@@ -322,7 +325,7 @@ static const char *const k_str[][2] = {
 /* U_FW_LATEST       */ { "Firmware already up to date",                "已是最新固件" },
 
 /* 设置 → 固件更新。英文列只能写 ASCII，别出现 % 以外的符号。 */
-/* SET_FW            */ { "Firmware Update",                            "固件更新" },
+/* SET_FW            */ { "Firmware update",                            "固件更新" },
 /* FW_NEED_FMT       */ { "Needs update: %d firmware file(s) missing",
                                                                     "需要拉取最新固件：缺 %d 个包" },
 /* FW_BTN_DL         */ { "Download latest firmware",                  "下载最新固件" },
@@ -333,12 +336,12 @@ static const char *const k_str[][2] = {
                                                                     "• 从线上拉取最新固件清单\n• 下载缺少的固件\n• 删除卡上旧版本的固件" },
 
 /* 设置 → 设备发现（mDNS / IP Scan）。英文列只能写 ASCII。 */
-/* SET_DISCOVERY     */ { "Device Discovery",                          "设备发现" },
-/* DISC_SEC_MODE */ { "Discovery Mode",                            "发现方式" },
+/* SET_DISCOVERY     */ { "Device discovery",                          "设备发现" },
+/* DISC_SEC_MODE */ { "Discovery mode",                            "发现方式" },
 /* DISC_LBL_MDNS    */ { "mDNS",                                      "mDNS" },
 /* DISC_LBL_IPSCAN  */ { "IP Scan",                                   "IP Scan" },
-/* DISC_AUTO         */ { "Auto Scan",                                 "自动扫描" },
-/* DISC_SCAN_NOW     */ { "Scan Now",                                  "立即扫描" },
+/* DISC_AUTO         */ { "Auto scan",                                 "自动扫描" },
+/* DISC_SCAN_NOW     */ { "Scan now",                                  "立即扫描" },
 /* DISC_ON           */ { "On",                                        "开启" },
 /* DISC_OFF          */ { "Off",                                       "关闭" },
 /* DISC_SCANNING     */ { "Scanning...",                               "扫描中…" },
@@ -350,10 +353,10 @@ static const char *const k_str[][2] = {
                                                                     "• mDNS 依赖组播，工具与设备需在同一局域网\n• 交换机或 AP 阻断组播时会收不到应答\n• 收不到应答时请切换到 IP Scan" },
 /* DISC_HINT_IPSCAN  */ { "- With a DHCP IP, scans the tool's own subnet over TCP 80 (no multicast or ICMP)\n- Without a DHCP IP, uses the DHCP host address as static IP and runs a DHCP server for devices\n- Both modes scan only the /24 subnet",
                                                                     "• 已从路由器获得 IP 时，直接扫描本机所在网段（TCP 80，不依赖组播与 ICMP）\n• 未获得 DHCP 地址时，用 DHCP 主机地址作静态 IP 并启动 DHCP Server 给直连设备分配\n• 两种模式都只扫描 /24 网段的 TCP 80" },
-/* I_DISC            */ { "DISCOVERY",                                 "设备发现" },
+/* I_DISC            */ { "Discovery",                                 "设备发现" },
 /* I_DISC_FMT        */ { "%s, %d",                                    "%s，%d 台" },
-/* DISC_ADDR_LBL     */ { "DHCP Host Address",                            "DHCP 主机地址" },
-/* DISC_MDNS_ADDR_LBL*/ { "DHCP Address",                                "DHCP 地址" },
+/* DISC_ADDR_LBL     */ { "DHCP host address",                            "DHCP 主机地址" },
+/* DISC_MDNS_ADDR_LBL*/ { "DHCP address",                                "DHCP 地址" },
 /* DISC_ADDR_NONE    */ { "Not assigned",                                "未分配" },
 /* DISC_ADDR_AUTO    */ { "Auto (DHCP)",                               "自动 (DHCP)" },
 /* DISC_ADDR_TIP     */ { "The tool's own address as DHCP host in IP Scan. Used as static IP with a DHCP server only when no router DHCP address is available.",
@@ -377,10 +380,10 @@ static const char *const k_str[][2] = {
 /* SET_UPG_MODE      */ { "Upgrade mode",                              "升级模式" },
 /* MODE_NORMAL       */ { "Normal",                                    "正常版本" },
 /* MODE_SPECIAL      */ { "Special",                                   "特殊版本" },
-/* O_ERR_VERIFY_OFF  */ { "disable verify failed",                     "关闭固件校验失败" },
+/* O_ERR_VERIFY_OFF  */ { "Disable verify failed",                     "关闭固件校验失败" },
 
 /* 设置页"固件"分组 + 固件更新行右侧在线检查结果 */
-/* SET_FIRMWARE      */ { "FIRMWARE",                                  "固件" },
+/* SET_FIRMWARE      */ { "Firmware",                                  "固件" },
 /* FW_CHK_RUNNING    */ { "Checking...",                               "检查中…" },
 /* FW_CHK_AVAIL_FMT  */ { "%d update(s) available",                    "有 %d 个可更新" },
 /* FW_CHK_LATEST     */ { "Up to date",                                "已是最新" },
@@ -393,10 +396,10 @@ static const char *const k_str[][2] = {
 /* U_KEEP_UPG        */ { "Keep upgrading",                             "继续升级" },
 /* U_CANCEL_UPG      */ { "Cancel upgrade",                             "取消升级" },
 
-/* 设置 → 文件（特殊版本模式下的 TF 卡目录浏览器） */
+/* 设置 → 文件（TF 卡目录浏览器，两种模式常驻） */
 /* SET_FILES         */ { "Files",                                      "文件" },
 /* FL_PARENT         */ { "..",                                         ".." },
-/* FL_UPPER          */ { "UP",                                         "上层" },
+/* FL_UPPER          */ { "Up",                                         "上层" },
 /* FL_EMPTY          */ { "Empty folder",                               "空目录" },
 /* FL_NO_SD          */ { "No TF card detected",                        "未检测到 TF 卡" },
 /* FL_HINT           */ { "Read-only browsing. Card files are not modified.",
@@ -404,11 +407,11 @@ static const char *const k_str[][2] = {
 /* FL_COUNT_FMT      */ { "%d items",                                   "%d 项" },
 
 /* 设置 → 时区 */
-/* SET_TIMEZONE      */ { "TIME ZONE",                                  "时区" },
+/* SET_TIMEZONE      */ { "Time zone",                                  "时区" },
 /* TZ_HINT           */ { "Takes effect at once; saved to RTC and NVS.",
                                                                         "切换后立即生效，并保存到 RTC" },
 
-/* 切换到特殊版本时的四条须知确认框 */
+/* 切换到特殊版本时的三条须知确认框 */
 /* MODE_SPECIAL_TITLE */ { "Switch to Special version?",                "切换到特殊版本？" },
 /* MODE_SPECIAL_TIP1  */ { "1. Upgrade allowed regardless of version in Special mode",
                                                                         "1. 特殊版本下不论版本高低都可以进行升级" },
@@ -416,8 +419,26 @@ static const char *const k_str[][2] = {
                                                                         "2. 切换为 special，固件将来自 SD 卡的 special 目录" },
 /* MODE_SPECIAL_TIP3  */ { "3. Put only one firmware file in each module folder",
                                                                         "3. 对应模块的文件夹下只能放一个固件" },
-/* MODE_SPECIAL_TIP4  */ { "4. In Special mode, view SD card files under Files",
-                                                                        "4. 切换到 special 版本，可在文件下查看 SD 卡文件" },
+
+/* 无 SD 卡内部存储升级 + 固件来源标注（英文保持纯 ASCII） */
+/* SRC_SD_FW          */ { "File source: SD card firmware",              "文件来源：SD 卡 firmware" },
+/* SRC_SD_SPECIAL     */ { "File source: SD card special",               "文件来源：SD 卡 special" },
+/* SRC_INT            */ { "File source: Internal storage",              "文件来源：内部存储" },
+/* FW_INT_TIP1        */ { "1. No SD card inserted. Firmware will be saved to internal storage",
+                                                                        "1. 当前没有 SD 卡，固件将保存在内部存储" },
+/* FW_INT_TIP2        */ { "2. Internal storage holds all firmware for only one product",
+                                                                        "2. 内部存储的大小只能够存储一款产品的所有固件" },
+/* FW_INT_TIP3        */ { "3. To switch products, download again",
+                                                                        "3. 如果要切换产品请重新下载" },
+/* FW_INT_SWITCH_FMT  */ { "Will remove %s firmware to download %s",     "将清除 %s 的固件以下载 %s" },
+/* FW_INT_PURGE_FMT   */ { "Removed %s firmware: %d file(s) (%u KB)",
+                                                                        "已清除 %s 的 %d 个固件（%u KB）" },
+/* FW_DONE_INT_FMT    */ { "Downloaded %d, skipped %d; %s",              "已下载 %d，跳过 %d；%s" },
+/* FW_CMP_LOCAL       */ { "Internal",                                   "内部" },
+/* U_ERR_NO_FW        */ { "No firmware available",                      "没有可用固件" },
+/* FW_INT_DL_TITLE    */ { "Internal storage holds one product",         "内部存储仅保留一款产品" },
+/* FW_INT_TARGET_FMT  */ { "Download %s firmware",                       "将下载 %s 的固件" },
+/* FW_INT_CONFIRM     */ { "Download",                                   "继续下载" },
 };
 /* clang-format on */
 
