@@ -388,13 +388,8 @@ static const char *const k_str[][2] = {
 /* FW_CHK_AVAIL_FMT  */ { "%d update(s) available",                    "有 %d 个可更新" },
 /* FW_CHK_LATEST     */ { "Up to date",                                "已是最新" },
 
-/* 升级页：左下角正在推送的固件 + 升级中返回/取消的二次确认 */
+/* 升级页：左下角正在推送的固件（升级中不允许取消/返回） */
 /* U_PUSH_FMT        */ { "Pushing %s %d%%  %s",                        "正在推送 %s %d%% · %s" },  /* %s=固件文件名 %d=百分比 %s=设备名 */
-/* U_CANCEL_TITLE    */ { "Cancel upgrade?",                            "取消升级？" },
-/* U_CANCEL_MSG      */ { "Upgrade in progress. Cancelling will stop the current task.",
-                                                                        "正在升级中，取消会中断当前任务。" },
-/* U_KEEP_UPG        */ { "Keep upgrading",                             "继续升级" },
-/* U_CANCEL_UPG      */ { "Cancel upgrade",                             "取消升级" },
 
 /* 设置 → 文件（TF 卡目录浏览器，两种模式常驻） */
 /* SET_FILES         */ { "Files",                                      "文件" },

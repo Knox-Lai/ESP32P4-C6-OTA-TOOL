@@ -81,14 +81,19 @@ static const sys_tz_t k_tz[] = {
 
 static int s_tz = TZ_DEFAULT;                /* 当前时区索引 */
 
-/* ---- 开机 SNTP 对时（一次性）----
- * 板上没装纽扣电池，RTC 每次断电都会丢时间；开机有 WiFi 就对一次，
+/* ---- SNTP 对时（常驻任务，纯事件驱动）----
+ * 板上没装纽扣电池，RTC 每次断电都会丢时间；开机首次连上 WiFi 对一次，
+ * 之后每次切换网络重新连上再对一次（net_wifi 进入 CONNECTED 时 kick）。
  * 成功后把时间写回 RTC（清 VL），之后即使断网也能靠 RTC 走时。
- * 只做一次：对过时或明确放弃（超时）后不再重试，避免周期对时反复打扰。 */
+ * 不做周期重试：对时失败就保持当前时间，等下一次网络连接。 */
 #define SNTP_SERVER        "ntp.aliyun.com"
-#define SNTP_WAIT_MS       40000    /* 等 WiFi 连上的总时长 */
+#define SNTP_WAIT_MS       40000    /* 开机等首次连上 WiFi 的提示阈值 */
 #define SNTP_SYNC_MS       15000    /* 连上后等 NTP 应答 */
+#define SNTP_KICK_MIN_MS   5000     /* 两次对时的最小间隔，防抖动重连刷 NTP */
+#define SNTP_TASK_WAIT_MS  3600000  /* 通知等待上限（超时不触发对时，仅防永久阻塞） */
 #define SNTP_TASK_STACK    4096
+
+static TaskHandle_t s_sntp_task = NULL;
 
 static const char *const k_wday[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 static const char *const k_mon[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -149,31 +154,32 @@ bool sys_clock_set(int year, int mon, int day, int hour, int min, int sec)
     return true;
 }
 
-/* 等待 WiFi 拿到 IP 后做一次 SNTP，成功后写回系统时钟与 RTC。
- * WiFi 是这台机器的出网通道（以太网是升级通道），所以用 net_wifi_state()
- * 判断；没配 WiFi / 40 s 内没连上就放弃，时钟保持 RTC 或编译时间。 */
-static void sntp_task(void *arg)
+static uint32_t sntp_now_ms(void)
 {
-    (void)arg;
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
 
-    const uint32_t t0 = (uint32_t)(esp_timer_get_time() / 1000ULL);
-    while (net_wifi_state() != NET_WIFI_CONNECTED) {
-        if ((uint32_t)(esp_timer_get_time() / 1000ULL) - t0 >= SNTP_WAIT_MS) {
-            ESP_LOGW(TAG, "%.0f s 内没等到 WiFi 上线，跳过本次对时", SNTP_WAIT_MS / 1000.0f);
-            vTaskDelete(NULL);
-            return;
-        }
-        vTaskDelay(pdMS_TO_TICKS(500));
+/** @brief 由 net_wifi 在进入 CONNECTED 时调用：非阻塞唤醒对时任务 */
+void sys_clock_sntp_kick(void)
+{
+    if (s_sntp_task != NULL) {
+        xTaskNotifyGive(s_sntp_task);
     }
+}
 
+/* 做一轮 SNTP：成功后由 esp_sntp 调 settimeofday，再把本地时间写回 RTC。
+ * WiFi 是这台机器的出网通道（以太网是升级通道），所以只在 CONNECTED 时做。 */
+static bool sntp_sync_once(void)
+{
     ESP_LOGI(TAG, "WiFi 已上线，开始 SNTP 对时（%s）", SNTP_SERVER);
+    esp_sntp_stop();            /* 清掉上一轮可能残留的 lwIP sntp 状态 */
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, SNTP_SERVER);
     esp_sntp_init();
 
-    const uint32_t t1 = (uint32_t)(esp_timer_get_time() / 1000ULL);
+    const uint32_t t1 = sntp_now_ms();
     bool ok = false;
-    while ((uint32_t)(esp_timer_get_time() / 1000ULL) - t1 < SNTP_SYNC_MS) {
+    while (sntp_now_ms() - t1 < SNTP_SYNC_MS) {
         if (esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
             ok = true;
             break;
@@ -183,9 +189,8 @@ static void sntp_task(void *arg)
     esp_sntp_stop();
 
     if (!ok) {
-        ESP_LOGW(TAG, "SNTP 对时超时，保持当前时间");
-        vTaskDelete(NULL);
-        return;
+        ESP_LOGW(TAG, "SNTP 对时超时，保持当前时间（切换网络后会再对时）");
+        return false;
     }
 
     time_t now = time(NULL);
@@ -208,7 +213,41 @@ static void sntp_task(void *arg)
     if (bsp_rtc_present()) {
         bsp_rtc_write(&rt);     /* 写回 RTC，清 VL；失败只记日志不影响系统时钟 */
     }
-    vTaskDelete(NULL);
+    return true;
+}
+
+/* 常驻对时任务：完全由 net_wifi 的联网通知驱动，开机首次连上和每次
+ * 切换网络重新连上各对一次；不做周期重试。 */
+static void sntp_task(void *arg)
+{
+    (void)arg;
+    uint32_t last_try_ms = 0;
+    bool boot_warned = false;
+
+    for (;;) {
+        const bool first = (last_try_ms == 0);
+        const uint32_t wait = first ? SNTP_WAIT_MS : SNTP_TASK_WAIT_MS;
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait)) == 0) {
+            if (first && !boot_warned) {
+                ESP_LOGW(TAG, "%.0f s 内没等到 WiFi 上线，暂不对时",
+                         SNTP_WAIT_MS / 1000.0f);
+                boot_warned = true;
+            }
+            continue;
+        }
+        if (net_wifi_state() != NET_WIFI_CONNECTED) {
+            continue;
+        }
+        const uint32_t now = sntp_now_ms();
+        if (!first && now - last_try_ms < SNTP_KICK_MIN_MS) {
+            vTaskDelay(pdMS_TO_TICKS(SNTP_KICK_MIN_MS - (now - last_try_ms)));
+            if (net_wifi_state() != NET_WIFI_CONNECTED) {
+                continue;
+            }
+        }
+        sntp_sync_once();
+        last_try_ms = sntp_now_ms();
+    }
 }
 
 int sys_tz_count(void)
@@ -379,10 +418,11 @@ void sys_clock_init(void)
         ESP_LOGW(TAG, "系统时钟初值 = 编译时间 %s（RTC 无效，等待 WiFi 对时）", buf);
     }
 
-    /* 3) 有 WiFi 就做一次 SNTP，成功后写回 RTC。
+    /* 3) 起常驻 SNTP 对时任务：开机首次联网与每次切换网络各对一次。
      *    不管初值来自 RTC 还是编译时间都做：开机对一次是硬性要求。 */
     if (xTaskCreate(sntp_task, "sntp", SNTP_TASK_STACK, NULL,
-                    tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
+                    tskIDLE_PRIORITY + 2, &s_sntp_task) != pdPASS) {
+        s_sntp_task = NULL;
         ESP_LOGW(TAG, "SNTP 任务创建失败，时钟保持当前值");
     }
 }

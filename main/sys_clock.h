@@ -3,8 +3,9 @@
  * @brief 系统时钟：状态栏时间 / 日期、RTC、SNTP 对时、可配置时区
  *
  * 时间源优先级：开机先读板载 RX8025 RTC；RTC 无效（没装纽扣电池、
- * VL=1）时退回固件编译时间；随后有 WiFi 就做一次 SNTP 对时，
- * 成功后把权威时间写回 RTC（清 VL），之后断网也能靠 RTC 走时。
+ * VL=1）时退回固件编译时间；随后开机首次连上 WiFi 做一次 SNTP 对时，
+ * 之后每次切换网络重新连上再对一次（不做周期重试），成功后把权威时间
+ * 写回 RTC（清 VL），断网也能靠 RTC 走时。
  *
  * 时区在设置页选，存 NVS（namespace "ui"，key "tz"），默认 UTC+8。
  * POSIX TZ 的偏移方向与日常写法相反（UTC+8 要写 "UTC-8"），
@@ -23,6 +24,10 @@ extern "C" {
 /** @brief 初始化：读 NVS 时区、设 TZ、读 RTC/编译时间做初值，并起后台 SNTP 对时任务。
  *          需在 UI 启动前调用；调用前须先 bsp_i2c_bus_init() 与 nvs_flash_init()。 */
 void sys_clock_init(void);
+
+/** @brief 请求一次 SNTP 对时（非阻塞，由 net_wifi 在连上/切换网络时调用）。
+ *          内部有最小间隔防抖；对时成功会更新系统时钟并写回 RTC。 */
+void sys_clock_sntp_kick(void);
 
 /**
  * @brief 手动设置时间（本地时间，按当前所选时区折算成 UTC）

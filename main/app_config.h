@@ -79,7 +79,7 @@
  * 单次 TCP 判活受 IP Scan 扫描后 ARP 表抖动、设备 httpd 忙/会话回收影响，
  * 取 1 次会在设备刚被识别后立刻判离线；取 2 次即可压掉偶发失败，同时配合
  * 0.8 s 判活节拍约 1.6~2 s 判灰，比原来 3 次×3 s 快一截。 */
-#define APP_DEV_OFFLINE_MISS        2
+#define APP_DEV_OFFLINE_MISS        3
 
 /* ---------------- 发现通道选择 ----------------
  * 两条通道并存，靠下面两个宏切换（可以同时为 1，互不干扰：一个走 UDP 4010，
@@ -134,7 +134,7 @@
  * 0.8 s 一拍 + APP_DEV_OFFLINE_MISS=2 → 约 1.6~2 s 判灰（原来 2 s 一拍约 4 s）；
  * 判活成功会清零 miss，偶发一次失败不会再被累加放大。已离线设备按
  * APP_OFFLINE_PROBE_MS 复探。 */
-#define APP_REST_ALIVE_MS           800
+#define APP_REST_ALIVE_MS           1200
 
 /* 兜底直探（mDNS 收不到组播时，如 WiFi/C6 路径、交换机 IGMP snooping）：
  * 对表内"有 IP 但未识别"的槽直接 POST /device，只试 80 端口。

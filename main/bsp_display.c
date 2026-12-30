@@ -31,7 +31,9 @@
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_jd9165.h"
+#include "esp_lcd_touch.h"
 #include "esp_lcd_touch_gt911.h"
+#include "sdkconfig.h"
 #include "nvs.h"
 
 #include "esp_lvgl_port.h"
@@ -466,6 +468,89 @@ i2c_master_bus_handle_t bsp_i2c_bus_init(void)
     return s_i2c_bus;
 }
 
+/* ---------------- 触摸读容错 ----------------
+ * esp_lvgl_port 2.8 的 lvgl_port_touchpad_read() 对 esp_lcd_touch_read_data() 用了
+ * ESP_ERROR_CHECK：GT911 偶发一次 I2C NACK（0x108 ESP_ERR_INVALID_RESPONSE）就会
+ * abort() → SW_CPU_RESET 整机重启。这里自注册 LVGL 指针输入设备，读失败只记日志并
+ * 释放触摸状态；连续失败时尝试复位 I2C 总线自愈，不主动重启系统。
+ */
+#define TOUCH_ERR_LOG_EVERY      50u     /* 每 50 次失败打一条日志，避免刷屏 */
+#define TOUCH_RESET_AFTER        15u     /* 连续失败 15 次后尝试恢复总线 */
+#define TOUCH_RESET_COOLDOWN_MS  5000u   /* 两次总线复位最小间隔 */
+
+typedef struct {
+    esp_lcd_touch_handle_t handle;
+    uint32_t               err_total;
+    uint32_t               err_streak;
+    uint32_t               last_reset_ms;
+} bsp_touch_ctx_t;
+
+static bsp_touch_ctx_t s_touch_ctx;
+
+static void bsp_touchpad_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    bsp_touch_ctx_t *ctx = (bsp_touch_ctx_t *)lv_indev_get_driver_data(indev);
+    esp_err_t err = ESP_OK;
+    uint8_t touch_cnt = 0;
+    esp_lcd_touch_point_data_t touch_data[CONFIG_ESP_LCD_TOUCH_MAX_POINTS] = {0};
+
+    if (ctx == NULL || ctx->handle == NULL) {
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    err = esp_lcd_touch_read_data(ctx->handle);
+    if (err == ESP_OK) {
+        err = esp_lcd_touch_get_data(ctx->handle, touch_data, &touch_cnt, CONFIG_ESP_LCD_TOUCH_MAX_POINTS);
+    }
+    if (err != ESP_OK) {
+        ctx->err_total++;
+        ctx->err_streak++;
+        if (ctx->err_total == 1 || (ctx->err_total % TOUCH_ERR_LOG_EVERY) == 0) {
+            ESP_LOGW(TAG, "GT911 读失败（%s），累计 %" PRIu32 " 次，连续 %" PRIu32 " 次；已容错跳过",
+                     esp_err_to_name(err), ctx->err_total, ctx->err_streak);
+        }
+        if (ctx->err_streak >= TOUCH_RESET_AFTER) {
+            uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+            if (now - ctx->last_reset_ms >= TOUCH_RESET_COOLDOWN_MS) {
+                ctx->last_reset_ms = now;
+                ctx->err_streak = 0;
+                esp_err_t rst = i2c_master_bus_reset(s_i2c_bus);
+                ESP_LOGW(TAG, "连续触摸读失败，尝试复位 I2C 总线：%s", esp_err_to_name(rst));
+            }
+        }
+        data->state = LV_INDEV_STATE_RELEASED;
+        return;
+    }
+
+    ctx->err_streak = 0;
+    if (touch_cnt > 0) {
+        data->point.x = touch_data[0].x;
+        data->point.y = touch_data[0].y;
+        data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
+}
+
+static lv_indev_t *bsp_touch_add_indev(lv_display_t *disp, esp_lcd_touch_handle_t tp)
+{
+    memset(&s_touch_ctx, 0, sizeof(s_touch_ctx));
+    s_touch_ctx.handle = tp;
+
+    lv_indev_t *indev = NULL;
+    lvgl_port_lock(0);
+    indev = lv_indev_create();
+    if (indev != NULL) {
+        lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(indev, bsp_touchpad_read);
+        lv_indev_set_disp(indev, disp);
+        lv_indev_set_driver_data(indev, &s_touch_ctx);
+    }
+    lvgl_port_unlock();
+    return indev;
+}
+
 static esp_err_t touch_init(lv_display_t *disp)
 {
     if (bsp_i2c_bus_init() == NULL) {
@@ -499,11 +584,8 @@ static esp_err_t touch_init(lv_display_t *disp)
     /* 在把触摸交给 LVGL 之前读一次配置表：此时没有并发轮询，I2C 不会被抢 */
     gt911_autocal(tp_io);
 
-    const lvgl_port_touch_cfg_t touch_cfg = {
-        .disp   = disp,
-        .handle = tp,
-    };
-    if (lvgl_port_add_touch(&touch_cfg) == NULL) {
+    /* 用带容错的读回调替代 lvgl_port_add_touch()，避免单次 I2C NACK 触发 abort 重启 */
+    if (bsp_touch_add_indev(disp, tp) == NULL) {
         ESP_LOGW(TAG, "触摸挂到 LVGL 失败，界面只能看不能点");
         return ESP_FAIL;
     }

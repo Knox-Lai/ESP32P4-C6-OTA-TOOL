@@ -37,7 +37,9 @@ extern "C" {
 #define BSP_I2C_PORT            0
 #define BSP_I2C_SDA_GPIO        7
 #define BSP_I2C_SCL_GPIO        8
-#define BSP_I2C_CLK_HZ          400000
+/* 400 kHz + 仅内部弱上拉时 GT911 偶发 NACK（0x108 ESP_ERR_INVALID_RESPONSE），
+ * 曾导致 lvgl_port 的 ESP_ERROR_CHECK 直接 abort 重启；降到 GT911 官方默认 100 kHz。 */
+#define BSP_I2C_CLK_HZ          100000
 
 /* DSI PHY 的内部 LDO 通道与电压 */
 #define BSP_DSI_LDO_CHAN        3

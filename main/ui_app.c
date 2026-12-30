@@ -214,7 +214,7 @@ static lv_obj_t *s_upg_sb_todo = NULL;   /* 状态栏：待升级 N */
 static lv_obj_t *s_upg_sb_fail = NULL;   /* 状态栏：失败 N */
 static lv_obj_t *s_upg_list    = NULL;   /* 唯一的一张卡：设备行（可滚） */
 static lv_obj_t *s_upg_state   = NULL;   /* 一句话状态 */
-static lv_obj_t *s_upg_btn     = NULL;   /* 取消：只在真的在干活时出现 */
+static lv_obj_t *s_upg_btn     = NULL;   /* 重试：只在出错/停手后出现（升级中不可取消） */
 static lv_obj_t *s_upg_btn_lbl = NULL;
 
 /* 每行四件套：底色进度层 / 在线点 / 设备名 / 右侧一句话状态。
@@ -243,7 +243,7 @@ static bool      s_upg_have_sig  = false;
 static bool      s_upg_scanned   = false;    /* 进页面后有没有主动扫过卡 */
 static bool      s_upg_entered   = false;    /* 本次停留是否已经自动起过一轮 */
 static uint32_t  s_upg_col_shown = 0xFFFFFFFFu;  /* 上次画的状态文字色 */
-static int       s_upg_btn_kind  = 0;        /* 0=隐藏 1=取消 2=重试（判重用） */
+static int       s_upg_btn_kind  = 0;        /* 0=隐藏 2=重试（判重用；不再有取消） */
 static int       s_upg_block_key = 0;        /* 自动起步被拦下的原因（i18n key，0=无） */
 
 /* 计划内容不再留在界面侧：判版、发颗、复核全由 ota_sched 持有，
@@ -269,11 +269,6 @@ static bool     s_upg_store_ready = true;
 static uint32_t s_upg_scan_gen    = 0;
 /* 无卡内部存储下载前的确认弹窗（挂 lv_layer_top，和升级确认框同一套做法） */
 static lv_obj_t *s_fwp_int_modal  = NULL;
-
-/* 升级中"返回/取消"的二次确认框（挂 lv_layer_top，和密码浮层同一套做法） */
-static lv_obj_t *s_upg_modal      = NULL;
-static bool     s_upg_modal_back  = false;  /* 确认后是否顺带退出升级页 */
-static bool     s_upg_force_back  = false;  /* 返回已确认：page_back 不再弹框 */
 
 /* 信息页 */
 static lv_obj_t *s_in_ip, *s_in_mask, *s_in_gw, *s_in_link, *s_in_lease;
@@ -906,8 +901,6 @@ static void sb_restyle(void)
 }
 
 static void upg_on_enter(void);      /* 定义在升级页那一节 */
-static void upg_confirm_cancel(bool back);  /* 升级中返回/取消确认框 */
-static void upg_confirm_close(void);
 static void fw_on_enter(void);       /* 定义在设置 → 固件更新那一节 */
 static void fl_on_enter(void);       /* 定义在设置 → 文件那一节 */
 
@@ -996,12 +989,10 @@ static void page_back(void)
         }
     }
 
-    /* 升级任务进行中：返回（按钮/侧滑）先弹确认，避免误触把升级中断。
-     * 确认框里点"取消升级"后置 s_upg_force_back 再调回来，才真正退出
-     * （退出时下面那段会负责 cancel 后台任务）。 */
-    if (s_cur == APP_UPGRADE && ota_sched_busy() && !s_upg_force_back) {
-        ESP_LOGI(TAG, "升级进行中，返回前先确认");
-        upg_confirm_cancel(true);
+    /* 升级任务进行中：返回键/侧滑一律不放行，也不弹"取消升级"确认框。
+     * 设备端在升级中途被取消会出错，必须等本轮跑完才能退出升级页。 */
+    if (s_cur == APP_UPGRADE && ota_sched_busy()) {
+        ESP_LOGI(TAG, "升级进行中，不允许返回");
         return;
     }
 
@@ -1010,14 +1001,9 @@ static void page_back(void)
 
     const app_id_t leaving = s_cur;
 
-    /* 退出升级页 = 取消正在进行的升级（正常/特殊版本都走 ota_sched）。
-     * 后台任务在块边界检查 abort，会停下当前发送并清理剩余任务；这里先把
-     * 界面状态复位，避免回来后自动再起一轮。 */
+    /* 退出升级页：能走到这里说明本轮已结束（进行中已在上面拦下），
+     * 只复位界面状态，不调用 ota_sched_cancel()。 */
     if (leaving == APP_UPGRADE) {
-        if (ota_sched_busy()) {
-            ota_sched_cancel();
-            ESP_LOGI(TAG, "退出升级页：取消自动升级");
-        }
         s_auto_stage  = AUTO_IDLE;
         s_upg_entered = false;
     }
@@ -2169,16 +2155,6 @@ static lv_obj_t *sb_item(lv_obj_t *parent, int right_off, uint32_t col)
     return l;
 }
 
-/* ---------------- 升级中返回/取消的二次确认 ---------------- */
-
-static void upg_confirm_close(void)
-{
-    if (s_upg_modal != NULL) {
-        lv_obj_delete(s_upg_modal);
-        s_upg_modal = NULL;
-    }
-}
-
 /* 确认弹窗的实心按钮：整颗带底色 + 白字，按下再压暗一档。
  * 原来是白底灰框 + 彩色字，现场一眼扫过去不明显。 */
 static lv_obj_t *upg_confirm_btn(lv_obj_t *parent, int x, int y, int w, int h,
@@ -2198,77 +2174,15 @@ static lv_obj_t *upg_confirm_btn(lv_obj_t *parent, int x, int y, int w, int h,
     return b;
 }
 
-static void upg_confirm_stay_cb(lv_event_t *e)
-{
-    (void)e;
-    upg_confirm_close();
-}
-
-static void upg_confirm_ok_cb(lv_event_t *e)
-{
-    (void)e;
-    const bool back = s_upg_modal_back;
-    upg_confirm_close();
-
-    if (back) {
-        /* 退出升级页：page_back 自己会取消后台任务并复位界面状态 */
-        s_upg_force_back = true;
-        page_back();
-        s_upg_force_back = false;
-        ESP_LOGI(TAG, "确认退出升级页：取消自动升级");
-        return;
-    }
-    if (ota_sched_busy()) {
-        ota_sched_cancel();
-        ESP_LOGI(TAG, "确认取消正在进行的升级");
-    }
-    s_auto_stage = AUTO_IDLE;
-}
-
-/* 弹确认框：back=true 表示"返回操作"被拦下，确认后退出页面；
- * back=false 表示底部"取消"按钮被按下，确认后留在本页。 */
-static void upg_confirm_cancel(bool back)
-{
-    if (s_upg_modal != NULL) {
-        upg_confirm_close();
-    }
-    s_upg_modal_back = back;
-
-    /* 遮罩挂在 lv_layer_top()：吃掉下层点击，也挡住侧滑返回 */
-    lv_obj_t *modal = plain(lv_layer_top());
-    lv_obj_set_pos(modal, 0, 0);
-    lv_obj_set_size(modal, BSP_LCD_H_RES, BSP_LCD_V_RES);
-    lv_obj_set_style_bg_color(modal, lv_color_hex(0x000000), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(modal, LV_OPA_40, LV_PART_MAIN);
-    lv_obj_add_flag(modal, LV_OBJ_FLAG_CLICKABLE);
-    s_upg_modal = modal;
-
-    lv_obj_t *c = card(modal, 212, 190, 600, 220, 24);
-    text(c, i18n_t(U_CANCEL_TITLE), UI_F_LARGE, C_TXT, 28, 18);
-
-    lv_obj_t *msg = text(c, i18n_t(U_CANCEL_MSG), UI_F_BASE, C_SUB, 28, 62);
-    lv_obj_set_width(msg, 544);
-    lv_label_set_long_mode(msg, LV_LABEL_LONG_MODE_WRAP);
-
-    /* 两颗按钮贴左右两边、中间留 24 px；实心蓝/红 + 白字，不用靠近了才看清 */
-    upg_confirm_btn(c, 28, 136, 260, 56, i18n_t(U_KEEP_UPG),
-                    C_BLUE, 0x0062CC, upg_confirm_stay_cb);
-    upg_confirm_btn(c, 312, 136, 260, 56, i18n_t(U_CANCEL_UPG),
-                    0xD93025, 0xA51E15, upg_confirm_ok_cb);
-}
-
-/* 底部那颗按钮：干活时是"取消"，出错/停手后是"重试"。
- *
- * 取消：正在发的包会在块边界停下，已发成功的模块结果保留
- *       （不再复核，未开始的标 CANCELLED）；运行中点它先弹确认框防误触。
- * 重试：清掉上次被拦下的原因（没插卡 / 启动失败），用本地固件再起一轮。 */
+/* 底部那颗按钮只有"重试"一种身份：清掉上次被拦下的原因（没插卡 /
+ * 启动失败 / 某台失败），用本地固件再起一轮。升级中不允许取消，
+ * 按钮在 ota_sched_busy() 期间是隐藏的。 */
 static void upg_btn_cb(lv_event_t *e)
 {
     (void)e;
 
     if (ota_sched_busy()) {
-        upg_confirm_cancel(false);
-        return;
+        return;                     /* 升级中不可取消 */
     }
     if (s_auto_stage != AUTO_IDLE) {
         return;                     /* 正在自动推进：别插一脚 */
@@ -2301,8 +2215,8 @@ static void row_sep(lv_obj_t *parent, int y, int w, int x0);
 /* 升级页布局（1024×600）：
  *   y=12   标题 30
  *   上方统计卡 y=52 高 56
- *   y=120  状态行 44  （「正在升级 2/5 · DeviceName」 + 取消按钮）
- *   y=160  设备卡 424   （行区 336 + 状态行 + 取消；行高 68 / 步进 76，4 台满屏）
+ *   y=120  状态行 44  （「正在升级 2/5 · DeviceName」 + 重试按钮）
+ *   y=160  设备卡 424   （行区 336 + 状态行 + 重试；行高 68 / 步进 76，4 台满屏）
  *   底边留 16
  */
 static uint32_t s_upg_src_col = 0xFFFFFFFFu;
@@ -2364,21 +2278,21 @@ static void build_upgrade(lv_obj_t *page)
     lv_obj_set_style_radius(s_upg_list, 3, LV_PART_SCROLLBAR);
     lv_obj_set_style_bg_opa(s_upg_list, LV_OPA_TRANSP, LV_PART_MAIN);
 
-    /* ③ 底部：左下角小字状态（灰底胶囊）+ 取消/重试
+    /* ③ 底部：左下角小字状态（灰底胶囊）+ 重试按钮
      * （总进度条已去掉：行底色已经表达进度，底部那条按"台"算的条在单台时
-     * 永远是 0 或 100%，没有信息量） */
+     * 永远是 0 或 100%，没有信息量；升级中不允许取消，故无取消按钮） */
     lv_obj_t *stbox = pill(c, 16, 430, 740, 44, 0xF2F2F7, LV_OPA_COVER);
     s_upg_state = text(stbox, i18n_t(U_PREPARING), UI_F_SMALL, C_TXT, 14, 0);
     lv_obj_set_width(s_upg_state, 712);
     lv_label_set_long_mode(s_upg_state, LV_LABEL_LONG_CLIP);
     lv_obj_align(s_upg_state, LV_ALIGN_LEFT_MID, 14, 0);
 
-    /* 取消只在跑的时候露面：平时"全自动"意味着没有可按的东西 */
+    /* 重试只在出错/停手后露面：升级中全自动跑完，没有可按的东西 */
     s_upg_btn = plain(c);
     lv_obj_set_pos(s_upg_btn, 784, 428);
     lv_obj_set_size(s_upg_btn, 184, 48);
     lv_obj_set_style_radius(s_upg_btn, 14, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(s_upg_btn, lv_color_hex(C_RED), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_upg_btn, lv_color_hex(C_BLUE), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(s_upg_btn, LV_OPA_COVER, LV_PART_MAIN);
     /* plain() 会去掉 CLICKABLE（装饰容器一律不可点），按钮要显式加回来 */
     lv_obj_add_flag(s_upg_btn, LV_OBJ_FLAG_CLICKABLE);
@@ -2386,7 +2300,7 @@ static void build_upgrade(lv_obj_t *page)
     lv_obj_add_flag(s_upg_btn, LV_OBJ_FLAG_HIDDEN);
 
     s_upg_btn_lbl = mk_label(s_upg_btn);
-    lv_label_set_text(s_upg_btn_lbl, i18n_t(U_CANCEL));
+    lv_label_set_text(s_upg_btn_lbl, i18n_t(U_RETRY));
     lv_obj_set_style_text_font(s_upg_btn_lbl, UI_F_BASE, LV_PART_MAIN);
     lv_obj_set_style_text_color(s_upg_btn_lbl, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
     lv_obj_center(s_upg_btn_lbl);
@@ -2446,19 +2360,6 @@ static void upg_page_fill(void)
 {
     ota_sched_status_t ss;
     ota_sched_status(&ss);
-
-    /* 确认框还开着但后台任务已经自己结束：收掉弹窗；若是"返回"被拦下的，
-     * 直接继续退出页面，不让用户再点一次。 */
-    if (s_upg_modal != NULL && !ota_sched_busy()) {
-        const bool back = s_upg_modal_back;
-        upg_confirm_close();
-        if (back) {
-            s_upg_force_back = true;
-            page_back();
-            s_upg_force_back = false;
-            return;
-        }
-    }
 
     fw_dl_status_t ds;
     fw_dl_get(&ds);
@@ -2654,15 +2555,14 @@ static void upg_page_fill(void)
         lv_obj_set_style_text_color(s_upg_state, lv_color_hex(st_col), LV_PART_MAIN);
     }
 
-    /* ---- 底部那颗按钮只有两种身份：干活时"取消"，出错/停手后"重试" ----
+    /* ---- 底部按钮只有"重试"一种身份；升级中一律隐藏，不许取消 ----
      * 全自动不等于没有退路：拉取失败、没插卡、某台做坏了，人总得有个
      * 地方再推它一把，否则现场只能拔电重来。 */
-    const bool can_cancel = sched_run;
-    const bool can_retry  = !can_cancel && s_auto_stage == AUTO_IDLE &&
-                            s_upg_entered && s_upg_ready_n > 0 &&
-                            !s_sync_busy && !dl_run && !s_fwp_post_busy &&
-                            !(ss.st == OTA_SCHED_DONE && ss.sess_fail == 0);
-    const int  btn_kind   = can_cancel ? 1 : (can_retry ? 2 : 0);
+    const bool can_retry = !sched_run && s_auto_stage == AUTO_IDLE &&
+                           s_upg_entered && s_upg_ready_n > 0 &&
+                           !s_sync_busy && !dl_run && !s_fwp_post_busy &&
+                           !(ss.st == OTA_SCHED_DONE && ss.sess_fail == 0);
+    const int  btn_kind  = can_retry ? 2 : 0;
 
     if (btn_kind != s_upg_btn_kind) {
         s_upg_btn_kind = btn_kind;
@@ -2670,10 +2570,7 @@ static void upg_page_fill(void)
             lv_obj_add_flag(s_upg_btn, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_remove_flag(s_upg_btn, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_bg_color(s_upg_btn,
-                                      lv_color_hex(btn_kind == 1 ? C_RED : C_BLUE),
-                                      LV_PART_MAIN);
-            set_txt(s_upg_btn_lbl, i18n_t(btn_kind == 1 ? U_CANCEL : U_RETRY));
+            set_txt(s_upg_btn_lbl, i18n_t(U_RETRY));
         }
     }
 }
@@ -3208,7 +3105,7 @@ static void build_bright(lv_obj_t *page)
 static bool wifi_modal_open(void)
 {
     return s_pw_modal != NULL || s_cn_mask != NULL || s_disc_addr_modal != NULL ||
-           s_upg_modal != NULL || s_fwp_int_modal != NULL;
+           s_fwp_int_modal != NULL;
 }
 
 /* 失败原因的一句话文案。
@@ -7025,9 +6922,8 @@ static void refresh_cb(lv_timer_t *t)
 
         upg_page_fill();
     } else {
-        /* 离开页面：下次进来重新扫卡（用户可能刚插上卡），
-         * 顺手把挂在 layer_top 上的浮层收掉，别让它飘在别的页面上。
-         * 正在进行的升级会在 page_back 里被取消（不再后台继续跑）。 */
+        /* 离开页面：下次进来重新扫卡（用户可能刚插上卡）。
+         * 升级进行中 page_back 会拦住返回，不会在这里切走页面。 */
         s_upg_scanned  = false;
         s_upg_only_one = false;
         s_upg_single   = false;
@@ -7523,10 +7419,7 @@ static void ui_app_rebuild(void)
     s_upg_store_ready = true;
     s_upg_scan_gen    = 0;
     /* 确认框挂在 layer_top，重建时 screen 清理不到，必须显式拆掉 */
-    upg_confirm_close();
     mode_special_close();
-    s_upg_modal_back = false;
-    s_upg_force_back = false;
 
     /* 设置页升级模式那一行是新对象，旧指针必须清掉 */
     s_mode_sw      = NULL;

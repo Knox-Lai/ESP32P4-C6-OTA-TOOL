@@ -45,6 +45,7 @@
 #include "lwip/sockets.h"   /* struct ifreq：net_wifi_fill_ifreq */
 
 #include "net_wifi.h"
+#include "sys_clock.h"   /* 联网/切换网络时触发 SNTP 对时 */
 
 static const char *TAG = "wifi";
 
@@ -387,6 +388,11 @@ static void set_state(net_wifi_state_t st)
         /* 驱动根本起不来（C6 没烧 slave 固件之类）：挂起的扫描请求永远等不到
          * 兑现，不清掉的话界面会一直显示"正在搜索…"。 */
         s_scan_wanted = false;
+    }
+    if (st == NET_WIFI_CONNECTED) {
+        /* 每次连上（含切换网络后重新关联）都请求一次 SNTP 对时；
+         * 无外网的网络会对时超时，保持当前时间，等下次切换网络再对。 */
+        sys_clock_sntp_kick();
     }
     ESP_LOGI(TAG, "状态 → %s", net_wifi_state_str());
     notify();
@@ -876,8 +882,9 @@ static void on_ip_event(void *arg, esp_event_base_t base, int32_t id, void *data
     /* 拿到 IP 才算这组凭据真的可用：从现在起 cfg_save() 才允许把它写进
      * KEY_SSID/KEY_PASS 当"开机自动连的目标"（见 cfg_save 的注释）。 */
     s_target_ok  = true;
+    /* 先记下路由器下发的 DNS（对时前解析 NTP 域名要用），再切状态触发 SNTP */
+    wifi_dns_capture();
     set_state(NET_WIFI_CONNECTED);
-    wifi_dns_capture();     /* 记住路由器下发的 DNS，供以太网清表后恢复 */
     ESP_LOGI(TAG, "已连接 \"%s\"，IP %s", s_ssid, s_ip);
 }
 
@@ -1409,8 +1416,8 @@ static void wifi_task(void *arg)
                     s_target_ok    = true;
                     s_imm_retry    = false;
                     s_conn_pending = false;
-                    set_state(NET_WIFI_CONNECTED);
                     wifi_dns_capture();
+                    set_state(NET_WIFI_CONNECTED);
                     ESP_LOGI(TAG, "已连接 \"%s\"，IP %s", s_ssid, s_ip);
                 } else if (!s_link_probe_extended) {
                     s_link_probe_extended = true;
